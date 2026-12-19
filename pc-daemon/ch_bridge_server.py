@@ -13,6 +13,8 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
+import html
+import ipaddress
 import io
 import json
 import logging
@@ -31,7 +33,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 # --- Configuration ---
 BRIDGE_DIR = Path.home() / "CloneHeroBridge"
@@ -48,6 +50,7 @@ REMOTE_SETTINGS_PATH = f"{REMOTE_CH_DIR}/settings.ini"
 # Phone adb address (IP:port or serial). Configure via CH_BRIDGE_PHONE env var or the saved daemon state.
 DEFAULT_PHONE = os.environ.get("CH_BRIDGE_PHONE", "").strip()
 PORT = 18770
+APP_VERSION = "2.4.0"
 MAX_BUNDLE_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -1102,6 +1105,386 @@ def proxy_suno(handler, method: str) -> None:
 
 
 
+
+# --- QR Pairing & Offline APK Hosting ---
+def _is_valid_lan_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return not (addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast)
+
+
+def _is_tailscale_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return addr in ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def _all_local_ipv4s() -> list[str]:
+    found: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in found:
+                found.append(ip)
+    except Exception:
+        pass
+    return found
+
+
+def detect_lan_ip() -> str:
+    """Detect primary LAN IPv4 address via UDP socket route probe with local fallback."""
+    override = os.environ.get("CH_BRIDGE_LAN_IP", "").strip()
+    if override and _is_valid_lan_ipv4(override):
+        return override
+
+    udp_ip: Optional[str] = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.5)
+            s.connect(("8.8.8.8", 80))
+            cand = s.getsockname()[0]
+            if _is_valid_lan_ipv4(cand):
+                udp_ip = cand
+    except Exception:
+        pass
+
+    if udp_ip and not _is_tailscale_ipv4(udp_ip):
+        return udp_ip
+
+    # Fallback: scan local IPv4 addresses, preferring private non-Tailscale LAN IPs
+    local_ips = [ip for ip in _all_local_ipv4s() if _is_valid_lan_ipv4(ip)]
+    for ip in local_ips:
+        if not _is_tailscale_ipv4(ip) and ipaddress.IPv4Address(ip).is_private:
+            return ip
+    for ip in local_ips:
+        if not _is_tailscale_ipv4(ip):
+            return ip
+    if udp_ip:
+        return udp_ip
+    if local_ips:
+        return local_ips[0]
+    return "127.0.0.1"
+
+
+def detect_tailscale_ip() -> Optional[str]:
+    """Optionally detect a Tailscale CGNAT (100.64.0.0/10) IPv4 address."""
+    override = os.environ.get("CH_BRIDGE_TAILSCALE_IP", "").strip()
+    if override and _is_tailscale_ipv4(override):
+        return override
+    for ip in _all_local_ipv4s():
+        if _is_tailscale_ipv4(ip):
+            return ip
+    return None
+
+
+def get_apk_path() -> Optional[Path]:
+    """Locate the bundled CloneHeroCommandCenter.apk if present on disk."""
+    env_path = os.environ.get("CH_BRIDGE_APK_PATH", "").strip()
+    if env_path:
+        p = Path(env_path)
+        return p if p.is_file() else None
+
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here.parent / "app" / "CloneHeroCommandCenter.apk",
+        BRIDGE_DIR / "app" / "CloneHeroCommandCenter.apk",
+        here / "app" / "CloneHeroCommandCenter.apk",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def build_pair_info(port: int = PORT) -> dict[str, Any]:
+    hostname = socket.gethostname()
+    lan_ip = detect_lan_ip()
+    tailscale_ip = detect_tailscale_ip()
+    pair_url = f"http://{lan_ip}:{port}/pair?from=qr"
+    deep_link = f"chbridge://pair?host={quote(lan_ip)}&port={port}&name={quote(hostname)}"
+    apk = get_apk_path()
+    return {
+        "ok": True,
+        "hostname": hostname,
+        "lan_ip": lan_ip,
+        "tailscale_ip": tailscale_ip,
+        "port": port,
+        "pair_url": pair_url,
+        "deep_link": deep_link,
+        "apk_available": apk is not None,
+        "version": APP_VERSION,
+    }
+
+
+def render_pair_html(info: dict[str, Any]) -> str:
+    """Render a self-contained, 100% offline dark-mode HTML QR pairing & APK page."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import qr_svg
+
+    pair_url = str(info["pair_url"])
+    deep_link = str(info["deep_link"])
+    hostname = html.escape(str(info["hostname"]))
+    lan_ip = html.escape(str(info["lan_ip"]))
+    ts_ip = html.escape(str(info["tailscale_ip"])) if info.get("tailscale_ip") else None
+    port = int(info["port"])
+    version = html.escape(str(info.get("version", APP_VERSION)))
+    apk_available = bool(info.get("apk_available"))
+
+    svg_qr = qr_svg.qr_to_svg(pair_url, quiet_zone=4, module_px=7)
+    esc_pair_url = html.escape(pair_url, quote=True)
+    esc_deep_link = html.escape(deep_link, quote=True)
+
+    if apk_available:
+        apk_btn = (
+            '<a class="btn btn-primary" href="/download/app.apk">'
+            '1. Install Android App (.apk)'
+            '</a>'
+            '<p class="hint">Android will ask once to allow <strong>Install unknown apps</strong> for your browser.</p>'
+        )
+    else:
+        apk_btn = (
+            '<div class="btn btn-disabled">1. Android APK Not Found on This PC</div>'
+            '<p class="hint">Place <code>CloneHeroCommandCenter.apk</code> in the <code>app/</code> folder or set <code>CH_BRIDGE_APK_PATH</code>.</p>'
+        )
+
+    ts_row = f'<div class="meta-row"><span>Tailscale IP</span><code>{ts_ip}</code></div>' if ts_ip else ""
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clone Hero Command Center — Pair Phone</title>
+<style>
+  :root {{
+    --bg: #0f1117;
+    --card: #181c26;
+    --card2: #232836;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --green: #22c55e;
+    --green-dark: #071a0e;
+    --sky: #38bdf8;
+    --sky-dark: #071824;
+    --border: rgba(148, 163, 184, 0.18);
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(circle at top, #182235 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px 14px;
+  }}
+  .wrap {{
+    width: 100%;
+    max-width: 480px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 24px 20px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  }}
+  .badge {{
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--green);
+    background: rgba(34, 197, 94, 0.14);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    border-radius: 999px;
+    padding: 4px 10px;
+    margin-bottom: 10px;
+  }}
+  h1 {{
+    margin: 0 0 6px 0;
+    font-size: 22px;
+    line-height: 1.25;
+  }}
+  .sub {{
+    margin: 0 0 18px 0;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1.45;
+  }}
+  .qr-box {{
+    background: #ffffff;
+    border-radius: 16px;
+    padding: 14px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    margin: 0 auto 14px auto;
+    max-width: 290px;
+  }}
+  .qr-box svg {{
+    width: 100%;
+    height: auto;
+    max-width: 260px;
+    display: block;
+  }}
+  .url-row {{
+    display: flex;
+    gap: 8px;
+    margin-bottom: 18px;
+  }}
+  .url-input {{
+    flex: 1;
+    min-width: 0;
+    background: var(--card2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+  }}
+  .btn-copy {{
+    background: var(--card2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+    white-space: nowrap;
+  }}
+  .btn-copy:hover {{ border-color: var(--sky); color: var(--sky); }}
+  .actions {{
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 18px;
+  }}
+  .btn {{
+    display: block;
+    width: 100%;
+    text-align: center;
+    text-decoration: none;
+    padding: 14px 16px;
+    border-radius: 12px;
+    font-weight: 700;
+    font-size: 15px;
+    transition: transform 0.08s ease, opacity 0.15s ease;
+  }}
+  .btn:active {{ transform: scale(0.98); }}
+  .btn-primary {{
+    background: var(--green);
+    color: var(--green-dark);
+  }}
+  .btn-secondary {{
+    background: var(--sky);
+    color: var(--sky-dark);
+  }}
+  .btn-disabled {{
+    background: var(--card2);
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    cursor: not-allowed;
+  }}
+  .hint {{
+    margin: -2px 0 6px 0;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.4;
+    text-align: center;
+  }}
+  .meta {{
+    background: rgba(15, 17, 23, 0.55);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-size: 13px;
+  }}
+  .meta-row {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 0;
+    color: var(--muted);
+  }}
+  .meta-row code {{
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+  }}
+  .steps {{
+    margin: 14px 0 0 0;
+    padding-left: 18px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.55;
+  }}
+</style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="badge">CLONE HERO COMMAND CENTER v{version}</div>
+    <h1>Pair Your Android Phone</h1>
+    <p class="sub">Scan this QR code with your phone camera on the same Wi-Fi to install the app and auto-connect to <strong>{hostname}</strong>.</p>
+
+    <div class="qr-box">{svg_qr}</div>
+
+    <div class="url-row">
+      <input id="pairUrl" class="url-input" type="text" readonly value="{esc_pair_url}">
+      <button id="copyBtn" class="btn-copy" type="button" onclick="copyPairUrl()">Copy URL</button>
+    </div>
+
+    <div class="actions">
+      {apk_btn}
+      <a class="btn btn-secondary" href="{esc_deep_link}">2. Connect App to This PC</a>
+      <p class="hint">Already installed? Tap above to auto-pair without typing any IP address.</p>
+    </div>
+
+    <div class="meta">
+      <div class="meta-row"><span>PC Name</span><code>{hostname}</code></div>
+      <div class="meta-row"><span>LAN IP</span><code>{lan_ip}:{port}</code></div>
+      {ts_row}
+    </div>
+
+    <ol class="steps">
+      <li>Make sure your phone and PC are on the same Wi-Fi network.</li>
+      <li>Scan the QR code above with your phone camera to open this page on your phone.</li>
+      <li>Tap <strong>Install Android App</strong>, then tap <strong>Connect App to This PC</strong>.</li>
+    </ol>
+  </main>
+  <script>
+    function copyPairUrl() {{
+      var el = document.getElementById("pairUrl");
+      var btn = document.getElementById("copyBtn");
+      el.select();
+      el.setSelectionRange(0, 99999);
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        navigator.clipboard.writeText(el.value).then(function() {{
+          btn.textContent = "Copied!";
+          setTimeout(function() {{ btn.textContent = "Copy URL"; }}, 1800);
+        }}).catch(function() {{
+          document.execCommand("copy");
+          btn.textContent = "Copied!";
+          setTimeout(function() {{ btn.textContent = "Copy URL"; }}, 1800);
+        }});
+      }} else {{
+        document.execCommand("copy");
+        btn.textContent = "Copied!";
+        setTimeout(function() {{ btn.textContent = "Copy URL"; }}, 1800);
+      }}
+    }}
+  </script>
+</body>
+</html>
+"""
+
+
 class BridgeHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         log.info("%s - %s", self.address_string(), format % args)
@@ -1159,6 +1542,38 @@ class BridgeHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         req_phone = qs.get("phone", [None])[0]
+
+        # --- QR Pairing & APK Hosting endpoints ---
+        if parsed.path == "/api/pair-info":
+            port = self.server.server_address[1] if hasattr(self, "server") and self.server else PORT
+            self._send_json(200, build_pair_info(port=port))
+            return
+
+        if parsed.path == "/pair":
+            port = self.server.server_address[1] if hasattr(self, "server") and self.server else PORT
+            html_body = render_pair_html(build_pair_info(port=port)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(html_body)
+            return
+
+        if parsed.path == "/download/app.apk":
+            apk_path = get_apk_path()
+            if apk_path is None or not apk_path.is_file():
+                self._send_json(404, {"ok": False, "error": "CloneHeroCommandCenter.apk not found on this PC"})
+                return
+            data = apk_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Disposition", 'attachment; filename="CloneHeroCommandCenter.apk"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
 
         # --- Phone Bridge endpoints ---
         if parsed.path == "/status":

@@ -90,3 +90,10 @@ advert/audio_bed*.wav
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Release installer & binary artifacts (attached to GitHub Releases, never committed)
+dist-release/
+*.exe
+*.apk
+__pycache__/
+*.pyc

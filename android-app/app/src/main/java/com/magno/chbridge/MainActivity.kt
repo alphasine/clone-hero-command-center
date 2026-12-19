@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
@@ -55,6 +56,18 @@ enum class CalibrationPreset(val key: String, val phoneLabel: String, val pcLabe
     CUSTOM("custom", "Custom", "Custom", 0, 0)
 }
 
+
+data class PairRequest(
+    val host: String,
+    val port: Int,
+    val name: String?,
+    val target: String? = null
+)
+
+object PairInbox {
+    var pending by mutableStateOf<PairRequest?>(null)
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -72,7 +85,7 @@ class MainActivity : ComponentActivity() {
             onSurfaceVariant = Color(0xFF94A3B8),
             error = Color(0xFFEF4444)
         )
-        handleShareIntent(intent)
+        handleIncomingIntent(intent)
         setContent {
             MaterialTheme(colorScheme = darkScheme) {
                 Surface(
@@ -87,7 +100,33 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        handlePairIntent(intent)
         handleShareIntent(intent)
+    }
+
+    private fun handlePairIntent(intent: Intent?) {
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (!uri.scheme.equals("chbridge", ignoreCase = true) || !uri.host.equals("pair", ignoreCase = true)) return
+        val host = uri.getQueryParameter("host")?.trim().orEmpty()
+        if (host.isBlank()) return
+        val port = uri.getQueryParameter("port")?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 18770
+        val name = uri.getQueryParameter("name")?.trim()?.ifBlank { null }
+        val target = uri.getQueryParameter("target")?.trim()?.lowercase()?.ifBlank { null }
+        val url = "http://$host:$port"
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val useMsi = target == "msi" || (target == null && name?.contains("msi", ignoreCase = true) == true)
+        prefs.edit()
+            .putString(if (useMsi) "msi_url" else "pc_url", url)
+            .putString("target_device", if (useMsi) TargetDevice.MSI.key else TargetDevice.DESKTOP.key)
+            .apply()
+        PairInbox.pending = PairRequest(host = host, port = port, name = name, target = if (useMsi) "msi" else "desktop")
+        Log.i(TAG, "Deep-link pair request: $url (name=" + (name ?: "PC") + ", target=" + (if (useMsi) "msi" else "desktop") + ")")
     }
 
     private fun handleShareIntent(intent: Intent?) {
@@ -206,6 +245,28 @@ fun CloneHeroBridgeScreen() {
             refreshAllStatuses()
             delay(3500L)
         }
+    }
+
+    val pairPending = PairInbox.pending
+    LaunchedEffect(pairPending) {
+        val req = pairPending ?: return@LaunchedEffect
+        val newUrl = "http://" + req.host + ":" + req.port
+        val useMsi = req.target == "msi"
+        if (useMsi) {
+            msiUrl = newUrl
+            prefs.edit().putString("msi_url", newUrl).putString("target_device", TargetDevice.MSI.key).apply()
+            selectedDevice = TargetDevice.MSI
+        } else {
+            desktopUrl = newUrl
+            prefs.edit().putString("pc_url", newUrl).putString("target_device", TargetDevice.DESKTOP.key).apply()
+            selectedDevice = TargetDevice.DESKTOP
+        }
+        val label = req.name ?: req.host
+        val msg = "Paired with " + label + " (" + req.host + ":" + req.port + ")"
+        showBanner(msg, isError = false)
+        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        PairInbox.pending = null
+        refreshAllStatuses()
     }
 
     val currentPcStatus = when (selectedDevice) {

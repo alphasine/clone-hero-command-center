@@ -1,6 +1,15 @@
+import json
+import os
 import sys
-sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ch_bridge_server as srv
+import qr_svg
 
 SAMPLE_INI = """[audio]
 whammy_sfx = 1
@@ -13,6 +22,7 @@ audio = -7
 framerate = 60
 """
 
+# --- 1. Existing settings.ini calibration offset tests ---
 parsed = srv.parse_settings_ini_offsets(SAMPLE_INI)
 assert parsed == {"audio_offset": -7, "video_offset": 0}, f"Unexpected parse: {parsed}"
 
@@ -31,5 +41,103 @@ assert srv.parse_settings_ini_offsets(updated_crlf) == {"audio_offset": -12, "vi
 no_sec = "[audio]\nwhammy_sfx = 1\n"
 added = srv.update_settings_ini_offsets(no_sec, audio_offset=10, video_offset=20)
 assert srv.parse_settings_ini_offsets(added) == {"audio_offset": 10, "video_offset": 20}
+
+# --- 2. LAN IP & Tailscale IP helper tests ---
+assert srv._is_valid_lan_ipv4("192.168.1.50") is True
+assert srv._is_valid_lan_ipv4("10.0.0.12") is True
+assert srv._is_valid_lan_ipv4("127.0.0.1") is False
+assert srv._is_valid_lan_ipv4("169.254.10.20") is False
+assert srv._is_valid_lan_ipv4("not-an-ip") is False
+
+assert srv._is_tailscale_ipv4("100.64.0.1") is True
+assert srv._is_tailscale_ipv4("100.127.255.254") is True
+assert srv._is_tailscale_ipv4("192.168.1.10") is False
+
+old_lan_env = os.environ.get("CH_BRIDGE_LAN_IP")
+try:
+    os.environ["CH_BRIDGE_LAN_IP"] = "192.168.50.77"
+    assert srv.detect_lan_ip() == "192.168.50.77"
+    os.environ.pop("CH_BRIDGE_LAN_IP", None)
+    detected = srv.detect_lan_ip()
+    assert isinstance(detected, str) and len(detected.split(".")) == 4
+    assert not detected.startswith("169.254.")
+finally:
+    if old_lan_env is not None:
+        os.environ["CH_BRIDGE_LAN_IP"] = old_lan_env
+    else:
+        os.environ.pop("CH_BRIDGE_LAN_IP", None)
+
+# --- 3. Pure-Python offline QR SVG generator tests ---
+svg_out = qr_svg.qr_to_svg("http://192.168.1.50:18770/pair?from=qr")
+assert svg_out.startswith("<svg ") and svg_out.endswith("</svg>")
+assert "<rect " in svg_out
+
+# --- 4. Live HTTP endpoint tests (/api/pair-info, /pair, /download/app.apk) ---
+server = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.BridgeHandler)
+port = server.server_address[1]
+t = threading.Thread(target=server.serve_forever, daemon=True)
+t.start()
+
+old_apk_env = os.environ.get("CH_BRIDGE_APK_PATH")
+try:
+    base = f"http://127.0.0.1:{port}"
+
+    # 4a. APK missing -> apk_available=False and /download/app.apk returns 404
+    os.environ["CH_BRIDGE_APK_PATH"] = "/nonexistent/CloneHeroCommandCenter.apk"
+    with urllib.request.urlopen(f"{base}/api/pair-info", timeout=5) as resp:
+        assert resp.status == 200
+        info = json.loads(resp.read().decode("utf-8"))
+        assert info["ok"] is True
+        assert info["port"] == port
+        assert info["version"] == "2.4.0"
+        assert info["apk_available"] is False
+        assert info["pair_url"].endswith(f":{port}/pair?from=qr")
+        assert info["deep_link"].startswith("chbridge://pair?host=")
+        assert f"&port={port}&name=" in info["deep_link"]
+
+    try:
+        urllib.request.urlopen(f"{base}/download/app.apk", timeout=5)
+        raise AssertionError("Expected 404 when APK is missing")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+
+    # 4b. APK present -> apk_available=True, /download/app.apk serves exact bytes & headers
+    fake_apk_bytes = b"PK\x03\x04fake-apk-payload-for-unit-test"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        apk_file = Path(tmpdir) / "CloneHeroCommandCenter.apk"
+        apk_file.write_bytes(fake_apk_bytes)
+        os.environ["CH_BRIDGE_APK_PATH"] = str(apk_file)
+
+        with urllib.request.urlopen(f"{base}/api/pair-info", timeout=5) as resp:
+            info2 = json.loads(resp.read().decode("utf-8"))
+            assert info2["apk_available"] is True
+
+        with urllib.request.urlopen(f"{base}/download/app.apk", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "application/vnd.android.package-archive"
+            disp = resp.headers.get("Content-Disposition") or ""
+            assert 'filename="CloneHeroCommandCenter.apk"' in disp
+            assert resp.read() == fake_apk_bytes
+
+        # 4c. /pair renders dark-mode offline HTML with inline SVG QR, APK link, and deep link
+        with urllib.request.urlopen(f"{base}/pair?from=qr", timeout=5) as resp:
+            assert resp.status == 200
+            ctype = resp.headers.get("Content-Type") or ""
+            assert "text/html" in ctype
+            body = resp.read().decode("utf-8")
+            assert "<svg " in body
+            assert "/download/app.apk" in body
+            assert "chbridge://pair?host=" in body
+            assert "Install Android App" in body
+            assert "Connect App to This PC" in body
+            # Zero external CDN scripts
+            assert "https://" not in body and "http://cdn" not in body
+finally:
+    server.shutdown()
+    server.server_close()
+    if old_apk_env is not None:
+        os.environ["CH_BRIDGE_APK_PATH"] = old_apk_env
+    else:
+        os.environ.pop("CH_BRIDGE_APK_PATH", None)
 
 print("ALL PC DAEMON UNIT TESTS PASSED")

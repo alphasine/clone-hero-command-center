@@ -13,6 +13,19 @@ folder is then synced automatically to your Desktop PC, gaming laptop, and phone
 
 ---
 
+## Quick Install (Windows + Phone QR Pairing)
+
+The fastest way to get started is the single Windows installer on the **[GitHub Releases](https://github.com/alphasine/clone-hero-command-center/releases/latest)** page:
+
+1. Download and run **`CloneHeroCommandCenter-Setup.exe`** on your Windows PC (requires Python 3 on PATH).
+2. The installer sets up the PC Bridge Daemon, Suno2CH v3, Windows Firewall rule (TCP `18770`, Private Wi-Fi), login auto-start, and Desktop/Start Menu shortcuts.
+3. When installation finishes, your browser automatically opens **`http://localhost:18770/pair`** with a **100% offline QR code**.
+4. **Scan the QR code** with your Android phone on the same Wi-Fi network:
+   - Tap **1. Install Android App (.apk)** (Android asks once to allow *Install unknown apps* for your browser).
+   - Tap **2. Connect App to This PC** (`chbridge://pair`) to auto-pair with zero IP typing.
+
+> You can reopen the QR pairing screen anytime from the Desktop or Start Menu shortcut **"Clone Hero Command Center — Pair Phone (QR)"**. Want to bundle starter songs into your own custom installer build? Drop song folders into `installer/starter-songs/` and run `installer/build_installer.sh`.
+
 ## Before vs. now
 
 | The old way | With Command Center + Suno2CH v3 |
