@@ -1,0 +1,92 @@
+# ---- Local config & secrets ----
+config.json
+**/config.json
+.env
+.env.*
+*.pem
+*.key
+*.keystore
+*.jks
+local.properties
+
+# ---- Android / Gradle ----
+.gradle/
+.kotlin/
+build/
+**/build/
+captures/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+.idea/
+*.iml
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+*.egg-info/
+
+# ---- Node ----
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# ---- Model weights & caches (download separately) ----
+*.onnx
+*.npz
+*.pt
+*.pth
+*.bin
+*.safetensors
+autochart_models/
+autochart_cache/
+**/autochart_models/
+**/autochart_cache/
+node/
+
+# ---- Audio, songs & game data (never commit copyrighted or personal libraries) ----
+*.mp3
+*.wav
+*.ogg
+*.opus
+*.flac
+*.m4a
+*.sng
+Songs/
+songs/
+output/
+outputs/
+uploads/
+test_audio/
+msi-transfer/
+scoredata.bin
+songcache.bin
+CloneHero*/
+
+# ---- Archives, backups, logs ----
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.bak
+*.bak*
+*.pre_*
+*.log
+server.log
+
+# ---- Advert render intermediates ----
+advert/seq/
+advert/frames/
+advert/test/
+advert/*.v1.*
+advert/audio_bed*.wav
+
+# ---- OS ----
+.DS_Store
+Thumbs.db
+desktop.ini

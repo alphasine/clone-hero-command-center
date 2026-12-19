@@ -1,0 +1,1441 @@
+#!/usr/bin/env python3
+"""Clone Hero Bridge PC Daemon for Windows PCs (Desktop & Gaming Laptop).
+
+Pure Python stdlib HTTP daemon listening on 0.0.0.0:18770 (Tailscale + LAN).
+Supports:
+  - Phone Bridge mode: WiitarThing, scrcpy (--gamepad=uhid), adb Space, phone settings.ini calibration
+  - Native PC HDMI mode: WiitarThing, local Clone Hero.exe, local Space key, local settings.ini calibration
+  - Cross-Device Sync: manifest, zip bundle export/import with automatic backups, peer push, song count
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import parse_qs, urlparse
+
+# --- Configuration ---
+BRIDGE_DIR = Path.home() / "CloneHeroBridge"
+SCRCPY_DIR = BRIDGE_DIR / "scrcpy" / "scrcpy-win64-v5.1"
+ADB_EXE = SCRCPY_DIR / "adb.exe"
+SCRCPY_EXE = SCRCPY_DIR / "scrcpy.exe"
+SONGS_DIR = BRIDGE_DIR / "Songs"
+SYNC_BACKUPS_DIR = BRIDGE_DIR / "sync_backups"
+STATE_FILE = BRIDGE_DIR / "daemon_state.json"
+LOG_FILE = BRIDGE_DIR / "ch_bridge_daemon.log"
+
+REMOTE_CH_DIR = "/sdcard/Documents/Clone Hero"
+REMOTE_SETTINGS_PATH = f"{REMOTE_CH_DIR}/settings.ini"
+# Phone adb address (IP:port or serial). Configure via CH_BRIDGE_PHONE env var or the saved daemon state.
+DEFAULT_PHONE = os.environ.get("CH_BRIDGE_PHONE", "").strip()
+PORT = 18770
+MAX_BUNDLE_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
+
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
+PHONE_RE = re.compile(r"^[0-9A-Za-z._:-]{3,80}$")
+
+
+def _find_exe(root: Path, filename: str) -> Path:
+    direct = root / filename
+    if direct.exists():
+        return direct
+    if root.exists():
+        for p in root.rglob(filename):
+            return p
+    return direct
+
+
+def get_wiitar_exe() -> Path:
+    return _find_exe(BRIDGE_DIR / "WiitarThing", "WiitarThing.exe")
+
+
+def get_clone_hero_exe() -> Path:
+    p = _find_exe(BRIDGE_DIR / "CloneHero", "Clone Hero.exe")
+    if p.exists():
+        return p
+    pf = Path(r"C:\Program Files\Clone Hero\Clone Hero.exe")
+    if pf.exists():
+        return pf
+    return p
+
+
+def get_my_documents() -> Path:
+    if os.name == "nt":
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf)
+            if buf.value:
+                return Path(buf.value)
+        except Exception:
+            pass
+    return Path.home() / "Documents"
+
+
+def get_pc_ch_docs() -> Path:
+    return get_my_documents() / "Clone Hero"
+
+
+def get_pc_ch_local() -> Path:
+    return Path.home() / "AppData" / "LocalLow" / "srylain Inc_" / "Clone Hero"
+
+
+def get_pc_settings_path() -> Path:
+    return get_pc_ch_docs() / "settings.ini"
+
+
+# --- Logging ---
+def setup_logging() -> logging.Logger:
+    logger = logging.getLogger("ch_bridge")
+    logger.setLevel(logging.INFO)
+    if logger.handlers:
+        return logger
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+            LOG_FILE.write_text("", encoding="utf-8")
+        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
+    except Exception:
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setFormatter(fmt)
+        logger.addHandler(sh)
+    return logger
+
+
+log = setup_logging()
+
+# --- Shared State ---
+_state_lock = threading.Lock()
+_scrcpy_target: Optional[str] = None
+_cal_cache: dict[str, Any] = {"ts": 0.0, "phone": None, "data": None}
+_song_count_cache: dict[str, Any] = {"ts": 0.0, "count": 0}
+
+
+def load_state() -> dict[str, Any]:
+    try:
+        if STATE_FILE.exists():
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception as exc:
+        log.warning("Failed to load state: %s", exc)
+    return {"phone": DEFAULT_PHONE}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except Exception as exc:
+        log.warning("Failed to save state: %s", exc)
+
+
+def get_target_phone(requested: Optional[str] = None) -> str:
+    if requested:
+        phone = requested.strip()
+        if PHONE_RE.match(phone):
+            return phone
+    st = load_state()
+    phone = str(st.get("phone") or DEFAULT_PHONE).strip()
+    return phone if PHONE_RE.match(phone) else DEFAULT_PHONE
+
+
+# --- INI Parsing / Updating (Clone Hero v1.1 [offsets] section) ---
+def parse_settings_ini_offsets(text: str) -> dict[str, Optional[int]]:
+    """Parse [offsets] audio & video integer values from Clone Hero settings.ini."""
+    in_offsets = False
+    audio: Optional[int] = None
+    video: Optional[int] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_offsets = line[1:-1].strip().lower() == "offsets"
+            continue
+        if in_offsets and "=" in line:
+            key, val = line.split("=", 1)
+            key = key.strip().lower()
+            val = val.strip()
+            if key == "audio":
+                try:
+                    audio = int(float(val))
+                except ValueError:
+                    pass
+            elif key == "video":
+                try:
+                    video = int(float(val))
+                except ValueError:
+                    pass
+    return {"audio_offset": audio, "video_offset": video}
+
+
+def update_settings_ini_offsets(text: str, audio_offset: int, video_offset: int) -> str:
+    """Update [offsets] audio and video keys in-place, preserving all other lines."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    out: list[str] = []
+    in_offsets = False
+    found_section = False
+    wrote_audio = False
+    wrote_video = False
+
+    def flush_missing() -> None:
+        nonlocal wrote_audio, wrote_video
+        if not wrote_video:
+            out.append(f"video = {video_offset}")
+            wrote_video = True
+        if not wrote_audio:
+            out.append(f"audio = {audio_offset}")
+            wrote_audio = True
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_offsets:
+                flush_missing()
+            section_name = stripped[1:-1].strip().lower()
+            in_offsets = section_name == "offsets"
+            if in_offsets:
+                found_section = True
+            out.append(raw_line)
+            continue
+
+        if in_offsets and "=" in stripped and not stripped.startswith(("#", ";")):
+            key, _ = stripped.split("=", 1)
+            k_low = key.strip().lower()
+            if k_low == "audio":
+                out.append(f"audio = {audio_offset}")
+                wrote_audio = True
+                continue
+            if k_low == "video":
+                out.append(f"video = {video_offset}")
+                wrote_video = True
+                continue
+
+        out.append(raw_line)
+
+    if in_offsets:
+        flush_missing()
+    elif not found_section:
+        if out and out[-1].strip() != "":
+            out.append("")
+        out.append("[offsets]")
+        out.append(f"video = {video_offset}")
+        out.append(f"audio = {audio_offset}")
+
+    trailing_nl = text.endswith("\n") or text.endswith("\r\n")
+    result = newline.join(out)
+    if trailing_nl or not result.endswith(newline):
+        result += newline
+    return result
+
+
+# --- Windows / Process / XInput Helpers ---
+def _run_hidden(cmd: list[str], timeout: float = 10.0, cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        cwd=str(cwd) if cwd else None,
+        creationflags=CREATE_NO_WINDOW,
+    )
+
+
+def is_process_running(image_name: str) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        res = _run_hidden(["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"], timeout=5.0)
+        return image_name.lower() in (res.stdout or "").lower()
+    except Exception as exc:
+        log.warning("tasklist failed for %s: %s", image_name, exc)
+        return False
+
+
+def count_xinput_controllers() -> int:
+    if os.name != "nt":
+        return 0
+    xinput = None
+    for dll_name in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+        try:
+            xinput = getattr(ctypes.windll, dll_name)
+            break
+        except Exception:
+            continue
+    if xinput is None:
+        return 0
+
+    class XINPUT_GAMEPAD(ctypes.Structure):
+        _fields_ = [
+            ("wButtons", ctypes.c_ushort),
+            ("bLeftTrigger", ctypes.c_ubyte),
+            ("bRightTrigger", ctypes.c_ubyte),
+            ("sThumbLX", ctypes.c_short),
+            ("sThumbLY", ctypes.c_short),
+            ("sThumbRX", ctypes.c_short),
+            ("sThumbRY", ctypes.c_short),
+        ]
+
+    class XINPUT_STATE(ctypes.Structure):
+        _fields_ = [
+            ("dwPacketNumber", ctypes.c_uint32),
+            ("Gamepad", XINPUT_GAMEPAD),
+        ]
+
+    connected = 0
+    for idx in range(4):
+        st = XINPUT_STATE()
+        try:
+            if xinput.XInputGetState(idx, ctypes.byref(st)) == 0:
+                connected += 1
+        except Exception:
+            pass
+    return connected
+
+
+def adb_is_connected(phone: str) -> bool:
+    if not ADB_EXE.exists():
+        return False
+    try:
+        res = _run_hidden([str(ADB_EXE), "devices"], timeout=5.0)
+        for line in (res.stdout or "").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == phone and parts[1] == "device":
+                return True
+    except Exception as exc:
+        log.warning("adb devices failed: %s", exc)
+    return False
+
+
+def adb_connect(phone: str) -> tuple[bool, str]:
+    if not ADB_EXE.exists():
+        return False, f"adb.exe not found at {ADB_EXE}"
+    try:
+        res = _run_hidden([str(ADB_EXE), "connect", phone], timeout=8.0)
+        out = ((res.stdout or "") + " " + (res.stderr or "")).strip()
+        ok = adb_is_connected(phone)
+        return ok, out
+    except Exception as exc:
+        return False, str(exc)
+
+
+# --- Phone Calibration ---
+def read_calibration(phone: str, use_cache: bool = False) -> Optional[dict[str, Optional[int]]]:
+    now = time.monotonic()
+    with _state_lock:
+        if (
+            use_cache
+            and _cal_cache["phone"] == phone
+            and _cal_cache["data"] is not None
+            and (now - _cal_cache["ts"]) < 5.0
+        ):
+            return dict(_cal_cache["data"])
+
+    if not ADB_EXE.exists() or not adb_is_connected(phone):
+        return None
+
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix="ch_settings_", suffix=".ini")
+        os.close(fd)
+        res = _run_hidden([str(ADB_EXE), "-s", phone, "pull", REMOTE_SETTINGS_PATH, tmp_path], timeout=8.0)
+        if res.returncode != 0 or not os.path.exists(tmp_path):
+            log.warning("adb pull settings.ini failed: %s %s", res.stdout, res.stderr)
+            return None
+        text = Path(tmp_path).read_text(encoding="utf-8", errors="replace")
+        parsed = parse_settings_ini_offsets(text)
+        with _state_lock:
+            _cal_cache["ts"] = time.monotonic()
+            _cal_cache["phone"] = phone
+            _cal_cache["data"] = dict(parsed)
+        return parsed
+    except Exception as exc:
+        log.warning("read_calibration failed: %s", exc)
+        return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def write_calibration(phone: str, audio_offset: int, video_offset: int) -> tuple[bool, str, Optional[dict[str, Optional[int]]]]:
+    if not ADB_EXE.exists():
+        return False, "adb.exe not found", None
+    if not adb_is_connected(phone):
+        ok, msg = adb_connect(phone)
+        if not ok:
+            return False, f"Phone not connected via adb: {msg}", None
+
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix="ch_settings_edit_", suffix=".ini")
+        os.close(fd)
+        res = _run_hidden([str(ADB_EXE), "-s", phone, "pull", REMOTE_SETTINGS_PATH, tmp_path], timeout=8.0)
+        if res.returncode != 0:
+            return False, f"Failed to pull settings.ini: {(res.stderr or res.stdout).strip()}", None
+
+        original = Path(tmp_path).read_text(encoding="utf-8", errors="replace")
+        updated = update_settings_ini_offsets(original, audio_offset, video_offset)
+        Path(tmp_path).write_text(updated, encoding="utf-8")
+
+        push_res = _run_hidden([str(ADB_EXE), "-s", phone, "push", tmp_path, REMOTE_SETTINGS_PATH], timeout=8.0)
+        if push_res.returncode != 0:
+            return False, f"Failed to push settings.ini: {(push_res.stderr or push_res.stdout).strip()}", None
+
+        parsed = parse_settings_ini_offsets(updated)
+        with _state_lock:
+            _cal_cache["ts"] = time.monotonic()
+            _cal_cache["phone"] = phone
+            _cal_cache["data"] = dict(parsed)
+        return True, "Calibration updated", parsed
+    except Exception as exc:
+        return False, str(exc), None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+# --- Local PC Calibration ---
+def read_pc_calibration() -> dict[str, Optional[int]]:
+    sp = get_pc_settings_path()
+    if not sp.exists():
+        return {"audio_offset": 0, "video_offset": 0}
+    try:
+        text = sp.read_text(encoding="utf-8", errors="replace")
+        parsed = parse_settings_ini_offsets(text)
+        return {
+            "audio_offset": parsed["audio_offset"] if parsed["audio_offset"] is not None else 0,
+            "video_offset": parsed["video_offset"] if parsed["video_offset"] is not None else 0,
+        }
+    except Exception as exc:
+        log.warning("read_pc_calibration failed: %s", exc)
+        return {"audio_offset": 0, "video_offset": 0}
+
+
+def write_pc_calibration(audio_offset: int, video_offset: int) -> tuple[bool, str, dict[str, Optional[int]]]:
+    sp = get_pc_settings_path()
+    try:
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        original = sp.read_text(encoding="utf-8", errors="replace") if sp.exists() else ""
+        updated = update_settings_ini_offsets(original, audio_offset, video_offset)
+        sp.write_text(updated, encoding="utf-8")
+        return True, "PC calibration updated", parse_settings_ini_offsets(updated)
+    except Exception as exc:
+        return False, str(exc), {"audio_offset": audio_offset, "video_offset": video_offset}
+
+
+# --- Song Counting ---
+def count_local_songs(use_cache: bool = True) -> int:
+    now = time.monotonic()
+    with _state_lock:
+        if use_cache and (now - _song_count_cache["ts"]) < 15.0:
+            return int(_song_count_cache["count"])
+    count = 0
+    if SONGS_DIR.exists():
+        try:
+            for root, _dirs, files in os.walk(SONGS_DIR):
+                lower_files = {f.lower() for f in files}
+                if "song.ini" in lower_files or "notes.chart" in lower_files or "notes.mid" in lower_files:
+                    count += 1
+                else:
+                    for f in lower_files:
+                        if f.endswith(".sng"):
+                            count += 1
+        except Exception as exc:
+            log.warning("count_local_songs error: %s", exc)
+    with _state_lock:
+        _song_count_cache["ts"] = time.monotonic()
+        _song_count_cache["count"] = count
+    return count
+
+
+def count_phone_songs(phone: str) -> Optional[int]:
+    if not ADB_EXE.exists() or not adb_is_connected(phone):
+        return None
+    try:
+        cmd = [
+            str(ADB_EXE), "-s", phone, "shell",
+            f"find '{REMOTE_CH_DIR}/Songs' -type f \\( -iname 'song.ini' -o -iname '*.sng' \\) 2>/dev/null | wc -l",
+        ]
+        res = _run_hidden(cmd, timeout=12.0)
+        if res.returncode == 0:
+            val = (res.stdout or "").strip().split()
+            if val and val[0].isdigit():
+                return int(val[0])
+    except Exception as exc:
+        log.warning("count_phone_songs error: %s", exc)
+    return None
+
+
+# --- WiitarThing / scrcpy / Clone Hero Process Controls ---
+def ensure_wiitarthing_running() -> tuple[bool, bool]:
+    """Ensure WiitarThing.exe is running. Returns (running, newly_started)."""
+    if is_process_running("WiitarThing.exe"):
+        return True, False
+    wiitar = get_wiitar_exe()
+    if not wiitar.exists():
+        log.error("WiitarThing.exe missing at %s", wiitar)
+        return False, False
+    try:
+        subprocess.Popen(
+            [str(wiitar)],
+            cwd=str(wiitar.parent),
+            creationflags=DETACHED_PROCESS,
+            close_fds=True,
+        )
+        time.sleep(1.0)
+        return is_process_running("WiitarThing.exe"), True
+    except Exception as exc:
+        log.error("Failed to launch WiitarThing: %s", exc)
+        return False, False
+
+
+def stop_scrcpy() -> None:
+    global _scrcpy_target
+    if os.name == "nt":
+        try:
+            _run_hidden(["taskkill", "/F", "/IM", "scrcpy.exe"], timeout=5.0)
+        except Exception:
+            pass
+    _scrcpy_target = None
+
+
+def start_bridge(phone: str) -> dict[str, Any]:
+    global _scrcpy_target
+    state = load_state()
+    state["phone"] = phone
+    save_state(state)
+
+    wiitar_ok, _ = ensure_wiitarthing_running()
+    adb_ok, adb_msg = adb_connect(phone)
+
+    scrcpy_running = is_process_running("scrcpy.exe")
+    if scrcpy_running and _scrcpy_target and _scrcpy_target != phone:
+        stop_scrcpy()
+        scrcpy_running = False
+
+    scrcpy_msg = "already running"
+    if adb_ok and not scrcpy_running:
+        if SCRCPY_EXE.exists():
+            try:
+                subprocess.Popen(
+                    [str(SCRCPY_EXE), "-s", phone, "--gamepad=uhid", "--no-audio", "--no-video"],
+                    cwd=str(SCRCPY_DIR),
+                    creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+                _scrcpy_target = phone
+                time.sleep(0.8)
+                scrcpy_running = is_process_running("scrcpy.exe")
+                scrcpy_msg = "started" if scrcpy_running else "exited early"
+            except Exception as exc:
+                scrcpy_msg = f"launch error: {exc}"
+        else:
+            scrcpy_msg = f"scrcpy.exe not found at {SCRCPY_EXE}"
+    elif not adb_ok:
+        scrcpy_msg = f"skipped (adb offline: {adb_msg})"
+
+    status = build_status(phone)
+    status["message"] = (
+        f"WiitarThing={'ok' if wiitar_ok else 'missing'}, "
+        f"adb={'connected' if adb_ok else 'offline'}, scrcpy={scrcpy_msg}"
+    )
+    return status
+
+
+def start_pc_clone_hero() -> dict[str, Any]:
+    """Stop scrcpy (if running), ensure WiitarThing is running, and launch local Clone Hero.exe."""
+    if is_process_running("scrcpy.exe"):
+        stop_scrcpy()
+    wiitar_ok, _ = ensure_wiitarthing_running()
+
+    ch_exe = get_clone_hero_exe()
+    ch_running = is_process_running("Clone Hero.exe")
+    ch_msg = "already running"
+    if not ch_running:
+        if ch_exe.exists():
+            try:
+                subprocess.Popen(
+                    [str(ch_exe)],
+                    cwd=str(ch_exe.parent),
+                    creationflags=DETACHED_PROCESS,
+                    close_fds=True,
+                )
+                time.sleep(1.2)
+                ch_running = is_process_running("Clone Hero.exe")
+                ch_msg = "launched" if ch_running else "starting"
+            except Exception as exc:
+                ch_msg = f"launch error: {exc}"
+        else:
+            ch_msg = f"Clone Hero.exe not found at {ch_exe}"
+
+    st = build_pc_status()
+    st["message"] = f"WiitarThing={'ok' if wiitar_ok else 'missing'}, Clone Hero={ch_msg}"
+    return st
+
+
+def stop_pc_clone_hero(stop_wiitarthing: bool = False) -> dict[str, Any]:
+    if os.name == "nt":
+        try:
+            _run_hidden(["taskkill", "/F", "/IM", "Clone Hero.exe"], timeout=5.0)
+        except Exception:
+            pass
+        if stop_wiitarthing:
+            try:
+                _run_hidden(["taskkill", "/F", "/IM", "WiitarThing.exe"], timeout=5.0)
+            except Exception:
+                pass
+    time.sleep(0.3)
+    st = build_pc_status()
+    st["message"] = "Stopped Clone Hero" + (" & WiitarThing" if stop_wiitarthing else "")
+    return st
+
+
+def focus_pc_clone_hero_and_send_space(delay_sec: float = 0.5) -> tuple[bool, str]:
+    if delay_sec > 0:
+        time.sleep(delay_sec)
+    if os.name != "nt":
+        return False, "Windows only"
+    if not is_process_running("Clone Hero.exe"):
+        return False, "Clone Hero is not running on this PC"
+    ps = r"""
+Add-Type -AssemblyName Microsoft.VisualBasic
+Add-Type -AssemblyName System.Windows.Forms
+$proc = Get-Process -Name "Clone Hero" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($proc) {
+    try { [Microsoft.VisualBasic.Interaction]::AppActivate($proc.Id) } catch {}
+    Start-Sleep -Milliseconds 350
+    [System.Windows.Forms.SendKeys]::SendWait(" ")
+    Write-Output "SENT"
+} else {
+    Write-Output "NOT_RUNNING"
+}
+"""
+    try:
+        res = _run_hidden(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], timeout=6.0)
+        out = (res.stdout or "").strip()
+        if "SENT" in out:
+            return True, "Focused Clone Hero and sent Space to open Controls"
+        return False, f"Could not focus Clone Hero ({out or res.stderr.strip()})"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def trigger_wii_sync() -> dict[str, Any]:
+    running, newly_started = ensure_wiitarthing_running()
+    if newly_started:
+        time.sleep(0.8)
+    auto_clicked = False
+    detail = "WiitarThing open"
+
+    if running and os.name == "nt":
+        ps_script = r"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$proc = Get-Process -Name WiitarThing -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($proc -and $proc.MainWindowHandle -ne 0) {
+    $win = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::NameProperty, "Sync"
+    )
+    $btn = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    if ($btn) {
+        $pat = $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $pat.Invoke()
+        Write-Output "CLICKED"
+    } else {
+        Write-Output "NO_BUTTON"
+    }
+} else {
+    Write-Output "NO_WINDOW"
+}
+"""
+        try:
+            res = _run_hidden(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+                timeout=5.0,
+            )
+            out = (res.stdout or "").strip()
+            if "CLICKED" in out:
+                auto_clicked = True
+                detail = "Clicked Sync in WiitarThing — press the red SYNC button inside the Wii Remote battery cover."
+            else:
+                detail = f"WiitarThing is open ({out or 'ready'}) — click Sync in WiitarThing and press the red SYNC button on the Wii Remote."
+        except Exception as exc:
+            detail = f"WiitarThing is open (UI click skipped: {exc}) — click Sync in WiitarThing and press red SYNC on the Wii Remote."
+
+    return {
+        "ok": running,
+        "wiitarthing_running": running,
+        "auto_clicked": auto_clicked,
+        "message": detail,
+    }
+
+
+def send_space_keyevent(phone: str, delay_sec: float) -> None:
+    if delay_sec > 0:
+        time.sleep(delay_sec)
+    if not adb_is_connected(phone):
+        adb_connect(phone)
+    try:
+        res = _run_hidden([str(ADB_EXE), "-s", phone, "shell", "input", "keyevent", "62"], timeout=6.0)
+        log.info("open-controls keyevent 62 rc=%s phone=%s", res.returncode, phone)
+    except Exception as exc:
+        log.warning("open-controls failed: %s", exc)
+
+
+# --- Status Builders ---
+def build_status(phone: Optional[str] = None) -> dict[str, Any]:
+    target = get_target_phone(phone)
+    adb_ok = adb_is_connected(target)
+    cal = read_calibration(target, use_cache=True) if adb_ok else None
+    return {
+        "ok": True,
+        "hostname": socket.gethostname(),
+        "wiitarthing_running": is_process_running("WiitarThing.exe"),
+        "scrcpy_running": is_process_running("scrcpy.exe"),
+        "xinput_count": count_xinput_controllers(),
+        "adb_target": target,
+        "adb_connected": adb_ok,
+        "calibration": cal,
+    }
+
+
+def build_pc_status() -> dict[str, Any]:
+    score_path = get_pc_ch_local() / "scoredata.bin"
+    score_mtime = score_path.stat().st_mtime if score_path.exists() else None
+    return {
+        "ok": True,
+        "hostname": socket.gethostname(),
+        "wiitarthing_running": is_process_running("WiitarThing.exe"),
+        "clone_hero_running": is_process_running("Clone Hero.exe"),
+        "xinput_count": count_xinput_controllers(),
+        "calibration": read_pc_calibration(),
+        "song_count": count_local_songs(use_cache=True),
+        "score_mtime": score_mtime,
+    }
+
+
+# --- Cross-Device Sync Helpers ---
+def _file_meta(path: Path) -> Optional[dict[str, Any]]:
+    if not path.exists() or not path.is_file():
+        return None
+    st = path.stat()
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return {"size": st.st_size, "mtime": st.st_mtime, "sha256": h.hexdigest()}
+
+
+def build_sync_manifest(phone: Optional[str] = None) -> dict[str, Any]:
+    ch_docs = get_pc_ch_docs()
+    ch_local = get_pc_ch_local()
+    files: dict[str, Any] = {}
+
+    score = _file_meta(ch_local / "scoredata.bin")
+    if score:
+        files["LocalLow/scoredata.bin"] = score
+
+    profiles = _file_meta(ch_docs / "profiles.ini")
+    if profiles:
+        files["Documents/profiles.ini"] = profiles
+
+    for sub in ("Setlists", "Custom"):
+        sdir = ch_docs / sub
+        if sdir.exists():
+            for item in sorted(sdir.rglob("*")):
+                if item.is_file():
+                    rel = item.relative_to(ch_docs).as_posix()
+                    meta = _file_meta(item)
+                    if meta:
+                        files[f"Documents/{rel}"] = meta
+
+    newest_mtime = max((m["mtime"] for m in files.values()), default=0.0)
+    score_mtime = files.get("LocalLow/scoredata.bin", {}).get("mtime", 0.0)
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "hostname": socket.gethostname(),
+        "score_mtime": score_mtime,
+        "newest_mtime": newest_mtime,
+        "file_count": len(files),
+        "song_count": count_local_songs(use_cache=True),
+        "files": files,
+    }
+
+    if phone:
+        target = get_target_phone(phone)
+        if adb_is_connected(target):
+            out["phone"] = {
+                "adb_target": target,
+                "connected": True,
+                "song_count": count_phone_songs(target),
+            }
+        else:
+            out["phone"] = {"adb_target": target, "connected": False}
+    return out
+
+
+def create_sync_bundle_bytes() -> bytes:
+    """Create a zip bundle of scoredata.bin, profiles.ini, Setlists/, Custom/.
+    Never includes settings.ini or TouchControllerLayouts.
+    """
+    ch_docs = get_pc_ch_docs()
+    ch_local = get_pc_ch_local()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        score = ch_local / "scoredata.bin"
+        if score.exists() and score.is_file():
+            zf.write(score, "LocalLow/scoredata.bin")
+        profiles = ch_docs / "profiles.ini"
+        if profiles.exists() and profiles.is_file():
+            zf.write(profiles, "Documents/profiles.ini")
+        for sub in ("Setlists", "Custom"):
+            sdir = ch_docs / sub
+            if sdir.exists():
+                for item in sorted(sdir.rglob("*")):
+                    if item.is_file():
+                        rel = item.relative_to(ch_docs).as_posix()
+                        zf.write(item, f"Documents/{rel}")
+    return buf.getvalue()
+
+
+def _safe_rel_path(name: str) -> Optional[str]:
+    norm = name.replace("\\", "/").lstrip("/")
+    if not norm or norm.endswith("/") or ".." in norm.split("/"):
+        return None
+    low = norm.lower()
+    # Never allow settings.ini or TouchControllerLayouts
+    if "settings.ini" in low or "touchcontrollerlayouts" in low:
+        return None
+    if norm == "LocalLow/scoredata.bin" or norm == "Documents/profiles.ini":
+        return norm
+    if norm.startswith("Documents/Setlists/") or norm.startswith("Documents/Custom/"):
+        return norm
+    return None
+
+
+def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
+    if len(raw_zip) > MAX_BUNDLE_BYTES:
+        return {"ok": False, "error": "Bundle too large"}
+    ch_docs = get_pc_ch_docs()
+    ch_local = get_pc_ch_local()
+    ch_docs.mkdir(parents=True, exist_ok=True)
+    ch_local.mkdir(parents=True, exist_ok=True)
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    backup_dir = SYNC_BACKUPS_DIR / ts
+    applied: list[str] = []
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+            for info in zf.infolist():
+                safe = _safe_rel_path(info.filename)
+                if not safe:
+                    continue
+                if safe.startswith("LocalLow/"):
+                    rel = safe[len("LocalLow/"):]
+                    dst = ch_local / rel
+                else:
+                    rel = safe[len("Documents/"):]
+                    dst = ch_docs / rel
+
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists() and dst.is_file():
+                    b_dst = backup_dir / safe
+                    b_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dst, b_dst)
+                    shutil.copy2(dst, dst.with_suffix(dst.suffix + ".bak"))
+
+                data = zf.read(info.filename)
+                dst.write_bytes(data)
+                applied.append(safe)
+    except zipfile.BadZipFile:
+        return {"ok": False, "error": "Invalid zip bundle"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    return {
+        "ok": True,
+        "hostname": socket.gethostname(),
+        "applied_count": len(applied),
+        "applied": applied,
+        "backup_dir": str(backup_dir) if backup_dir.exists() else None,
+        "message": f"Applied {len(applied)} files to {socket.gethostname()}",
+    }
+
+
+def push_docs_to_phone(phone: str) -> tuple[bool, str]:
+    """Push profiles.ini, Setlists/, and Custom/ safely to phone via ADB (never settings.ini or TouchControllerLayouts)."""
+    if not ADB_EXE.exists():
+        return False, "adb.exe not available on this PC"
+    if not adb_is_connected(phone):
+        ok, msg = adb_connect(phone)
+        if not ok:
+            return False, f"Phone offline ({msg})"
+
+    ch_docs = get_pc_ch_docs()
+    pushed: list[str] = []
+    # Backup profiles.ini on phone before overwriting
+    _run_hidden(
+        [
+            str(ADB_EXE), "-s", phone, "shell",
+            f"if [ -f '{REMOTE_CH_DIR}/profiles.ini' ]; then cp '{REMOTE_CH_DIR}/profiles.ini' '{REMOTE_CH_DIR}/profiles.ini.bak'; fi",
+        ],
+        timeout=6.0,
+    )
+
+    prof = ch_docs / "profiles.ini"
+    if prof.exists():
+        res = _run_hidden([str(ADB_EXE), "-s", phone, "push", str(prof), f"{REMOTE_CH_DIR}/profiles.ini"], timeout=10.0)
+        if res.returncode == 0:
+            pushed.append("profiles.ini")
+
+    for sub in ("Setlists", "Custom"):
+        sdir = ch_docs / sub
+        if sdir.exists():
+            _run_hidden([str(ADB_EXE), "-s", phone, "shell", f"mkdir -p '{REMOTE_CH_DIR}/{sub}'"], timeout=6.0)
+            for item in sorted(sdir.rglob("*")):
+                if item.is_file():
+                    rel = item.relative_to(sdir).as_posix()
+                    remote_dst = f"{REMOTE_CH_DIR}/{sub}/{rel}"
+                    remote_parent = os.path.dirname(remote_dst)
+                    _run_hidden([str(ADB_EXE), "-s", phone, "shell", f"mkdir -p '{remote_parent}'"], timeout=5.0)
+                    res = _run_hidden([str(ADB_EXE), "-s", phone, "push", str(item), remote_dst], timeout=10.0)
+                    if res.returncode == 0:
+                        pushed.append(f"{sub}/{rel}")
+
+    return True, f"Pushed {len(pushed)} files to phone ({', '.join(pushed[:5])})"
+
+
+def push_bundle_to_peer(peer_url: str, bundle: bytes) -> tuple[bool, str]:
+    url = peer_url.strip().rstrip("/") + "/sync/apply-bundle"
+    req = urllib.request.Request(
+        url,
+        data=bundle,
+        method="POST",
+        headers={"Content-Type": "application/zip"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(body) if body else {}
+            if resp.status == 200 and data.get("ok", True):
+                return True, str(data.get("message") or f"Synced to {peer_url}")
+            return False, str(data.get("error") or f"HTTP {resp.status}")
+    except Exception as exc:
+        return False, f"Peer sync failed ({peer_url}): {exc}"
+
+
+def fetch_peer_manifest(peer_url: str) -> Optional[dict[str, Any]]:
+    url = peer_url.strip().rstrip("/") + "/sync/manifest"
+    try:
+        with urllib.request.urlopen(url, timeout=6) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        log.warning("fetch_peer_manifest failed (%s): %s", peer_url, exc)
+    return None
+
+
+def fetch_peer_bundle(peer_url: str) -> Optional[bytes]:
+    url = peer_url.strip().rstrip("/") + "/sync/bundle"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            if resp.status == 200:
+                return resp.read()
+    except Exception as exc:
+        log.warning("fetch_peer_bundle failed (%s): %s", peer_url, exc)
+    return None
+
+
+# --- HTTP Handler ---
+# --- Suno2CH reverse proxy: /suno/<path> -> http://127.0.0.1:18771/<path> ---
+SUNO2CH_UPSTREAM = ("127.0.0.1", 18771)
+SUNO_PROXY_MAX_BODY = 120 * 1024 * 1024
+_HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+                "transfer-encoding", "upgrade", "host", "content-length"}
+
+
+def _is_suno_path(path: str) -> bool:
+    return path == "/suno" or path.startswith("/suno/")
+
+
+def _read_chunked_body(rfile, max_body: int) -> bytes:
+    """Read an HTTP/1.1 chunked request body and return the decoded bytes."""
+    out = bytearray()
+    while True:
+        line = rfile.readline(65536)
+        if not line:
+            raise ValueError("unexpected end of stream")
+        size_txt = line.split(b";", 1)[0].strip()
+        try:
+            size = int(size_txt, 16)
+        except ValueError:
+            raise ValueError("bad chunk size")
+        if size < 0:
+            raise ValueError("bad chunk size")
+        if size == 0:
+            # trailers (if any) until the terminating empty line
+            while True:
+                t = rfile.readline(65536)
+                if t in (b"\r\n", b"\n", b""):
+                    break
+            break
+        if len(out) + size > max_body:
+            raise ValueError("too_large")
+        remaining = size
+        while remaining > 0:
+            buf = rfile.read(min(remaining, 256 * 1024))
+            if not buf:
+                raise ValueError("unexpected end of chunk")
+            out += buf
+            remaining -= len(buf)
+        rfile.read(2)  # CRLF after chunk data
+    return bytes(out)
+
+
+def proxy_suno(handler, method: str) -> None:
+    import http.client
+
+    parsed = urlparse(handler.path)
+    upstream_path = parsed.path[len("/suno"):] or "/"
+    if parsed.query:
+        upstream_path += "?" + parsed.query
+    chunked = "chunked" in (handler.headers.get("Transfer-Encoding") or "").lower()
+    try:
+        length = int(handler.headers.get("Content-Length") or "0")
+    except ValueError:
+        length = 0
+    if length > SUNO_PROXY_MAX_BODY:
+        handler._send_json(413, {"ok": False, "error": "Upload too large (max 120 MB)"})
+        return
+    if chunked:
+        # OkHttp streams multipart file uploads with Transfer-Encoding: chunked (no
+        # Content-Length). Decode the chunks so the multipart body reaches Suno2CH.
+        try:
+            body = _read_chunked_body(handler.rfile, SUNO_PROXY_MAX_BODY)
+        except ValueError as exc:
+            if str(exc) == "too_large":
+                handler._send_json(413, {"ok": False, "error": "Upload too large (max 120 MB)"})
+            else:
+                handler._send_json(400, {"ok": False, "error": "Malformed chunked upload: " + str(exc)})
+            return
+        if not body:
+            body = None
+    else:
+        body = handler.rfile.read(length) if length > 0 else None
+    headers = {k: v for k, v in handler.headers.items() if k.lower() not in _HOP_HEADERS}
+    if body is not None:
+        headers["Content-Length"] = str(len(body))
+    conn = http.client.HTTPConnection(*SUNO2CH_UPSTREAM, timeout=900)
+    try:
+        conn.request(method, upstream_path, body=body, headers=headers)
+        resp = conn.getresponse()
+        handler.send_response(resp.status)
+        sent_acao = False
+        for k, v in resp.getheaders():
+            if k.lower() in _HOP_HEADERS:
+                continue
+            if k.lower() == "access-control-allow-origin":
+                sent_acao = True
+            handler.send_header(k, v)
+        if not sent_acao:
+            handler.send_header("Access-Control-Allow-Origin", "*")
+        data_len = resp.getheader("Content-Length")
+        if data_len is None:
+            data = resp.read()
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            if method != "HEAD":
+                handler.wfile.write(data)
+            return
+        handler.send_header("Content-Length", data_len)
+        handler.end_headers()
+        if method != "HEAD":
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+    except Exception as exc:
+        try:
+            handler._send_json(502, {"ok": False, "error": "Suno2CH server unavailable on port 18771: " + str(exc)})
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
+
+
+class BridgeHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        log.info("%s - %s", self.address_string(), format % args)
+
+    def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_bytes(self, code: int, content_type: str, data: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_raw_body(self, max_len: int = 65536) -> bytes:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0 or length > max_len:
+            return b""
+        return self.rfile.read(length)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw = self._read_raw_body(65536)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def do_DELETE(self) -> None:
+        if _is_suno_path(urlparse(self.path).path):
+            proxy_suno(self, "DELETE")
+            return
+        self._send_json(404, {"ok": False, "error": "Not found"})
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        if _is_suno_path(urlparse(self.path).path):
+            proxy_suno(self, "GET")
+            return
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        req_phone = qs.get("phone", [None])[0]
+
+        # --- Phone Bridge endpoints ---
+        if parsed.path == "/status":
+            self._send_json(200, build_status(req_phone))
+            return
+
+        if parsed.path == "/calibration":
+            target = get_target_phone(req_phone)
+            cal = read_calibration(target, use_cache=False)
+            if cal is None:
+                self._send_json(503, {"ok": False, "error": "Could not read settings.ini via adb", "adb_target": target})
+            else:
+                self._send_json(200, {"ok": True, "adb_target": target, **cal})
+            return
+
+        # --- Native PC HDMI endpoints ---
+        if parsed.path == "/pc/status":
+            self._send_json(200, build_pc_status())
+            return
+
+        if parsed.path == "/pc/calibration":
+            cal = read_pc_calibration()
+            self._send_json(200, {"ok": True, "hostname": socket.gethostname(), **cal})
+            return
+
+        # --- Cross-Device Sync endpoints ---
+        if parsed.path == "/sync/manifest":
+            self._send_json(200, build_sync_manifest(req_phone))
+            return
+
+        if parsed.path == "/sync/bundle":
+            bundle = create_sync_bundle_bytes()
+            self._send_bytes(200, "application/zip", bundle)
+            return
+
+        if parsed.path == "/sync/songs-status":
+            local_count = count_local_songs(use_cache=False)
+            phone_count = count_phone_songs(get_target_phone(req_phone)) if req_phone else None
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "hostname": socket.gethostname(),
+                    "songs_dir": str(SONGS_DIR),
+                    "song_count": local_count,
+                    "phone_song_count": phone_count,
+                },
+            )
+            return
+
+        self._send_json(404, {"ok": False, "error": "Not found"})
+
+    def do_POST(self) -> None:
+        if _is_suno_path(urlparse(self.path).path):
+            proxy_suno(self, "POST")
+            return
+        parsed = urlparse(self.path)
+
+        # --- Sync apply-bundle (accepts raw zip or JSON with bundle_b64) ---
+        if parsed.path == "/sync/apply-bundle":
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            raw = self._read_raw_body(MAX_BUNDLE_BYTES)
+            if not raw:
+                self._send_json(400, {"ok": False, "error": "Empty bundle body"})
+                return
+            if "application/json" in ctype:
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                    raw = base64.b64decode(obj["bundle_b64"])
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": f"Invalid JSON bundle: {exc}"})
+                    return
+            res = apply_sync_bundle_bytes(raw)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        body = self._read_json_body()
+        req_phone = body.get("phone") if isinstance(body.get("phone"), str) else None
+
+        # --- Phone Bridge endpoints ---
+        if parsed.path == "/start":
+            target = get_target_phone(req_phone)
+            self._send_json(200, start_bridge(target))
+            return
+
+        if parsed.path == "/stop":
+            target = get_target_phone(req_phone)
+            stop_scrcpy()
+            if body.get("stop_wiitarthing") is True and os.name == "nt":
+                try:
+                    _run_hidden(["taskkill", "/F", "/IM", "WiitarThing.exe"], timeout=5.0)
+                except Exception:
+                    pass
+            st = build_status(target)
+            st["message"] = "Stopped scrcpy bridge"
+            self._send_json(200, st)
+            return
+
+        if parsed.path == "/sync-wii":
+            self._send_json(200, trigger_wii_sync())
+            return
+
+        if parsed.path == "/open-controls":
+            target = get_target_phone(req_phone)
+            try:
+                delay_sec = float(body.get("delay_sec", 3.0))
+            except (TypeError, ValueError):
+                delay_sec = 3.0
+            delay_sec = max(0.0, min(15.0, delay_sec))
+            threading.Thread(target=send_space_keyevent, args=(target, delay_sec), daemon=True).start()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "adb_target": target,
+                    "delay_sec": delay_sec,
+                    "message": f"Sending Space to Clone Hero in {delay_sec:.1f}s",
+                },
+            )
+            return
+
+        if parsed.path == "/calibration":
+            target = get_target_phone(req_phone)
+            try:
+                audio = int(body["audio_offset"])
+                video = int(body["video_offset"])
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "audio_offset and video_offset integers are required"})
+                return
+            if not (-500 <= audio <= 500 and -500 <= video <= 500):
+                self._send_json(400, {"ok": False, "error": "Offsets must be between -500 and 500 ms"})
+                return
+            ok, msg, cal = write_calibration(target, audio, video)
+            self._send_json(
+                200 if ok else 503,
+                {
+                    "ok": ok,
+                    "message": msg,
+                    "adb_target": target,
+                    "audio_offset": cal["audio_offset"] if cal else audio,
+                    "video_offset": cal["video_offset"] if cal else video,
+                },
+            )
+            return
+
+        # --- Native PC HDMI endpoints ---
+        if parsed.path == "/pc/start":
+            self._send_json(200, start_pc_clone_hero())
+            return
+
+        if parsed.path == "/pc/stop":
+            stop_wii = body.get("stop_wiitarthing") is True
+            self._send_json(200, stop_pc_clone_hero(stop_wiitarthing=stop_wii))
+            return
+
+        if parsed.path == "/pc/open-controls":
+            try:
+                delay_sec = float(body.get("delay_sec", 0.5))
+            except (TypeError, ValueError):
+                delay_sec = 0.5
+            delay_sec = max(0.0, min(10.0, delay_sec))
+            ok, msg = focus_pc_clone_hero_and_send_space(delay_sec)
+            self._send_json(200 if ok else 409, {"ok": ok, "message": msg, "hostname": socket.gethostname()})
+            return
+
+        if parsed.path == "/pc/calibration":
+            try:
+                audio = int(body["audio_offset"])
+                video = int(body["video_offset"])
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "audio_offset and video_offset integers are required"})
+                return
+            if not (-500 <= audio <= 500 and -500 <= video <= 500):
+                self._send_json(400, {"ok": False, "error": "Offsets must be between -500 and 500 ms"})
+                return
+            ok, msg, cal = write_pc_calibration(audio, video)
+            self._send_json(
+                200 if ok else 500,
+                {
+                    "ok": ok,
+                    "message": msg,
+                    "hostname": socket.gethostname(),
+                    "audio_offset": cal.get("audio_offset", audio),
+                    "video_offset": cal.get("video_offset", video),
+                },
+            )
+            return
+
+        # --- Cross-Device Sync endpoints ---
+        if parsed.path == "/sync/push-peer":
+            peer_url = str(body.get("peer_url") or "").strip()
+            push_phone = bool(body.get("push_phone", False))
+            smart = bool(body.get("smart", True))
+            results: list[str] = []
+            all_ok = True
+
+            local_manifest = build_sync_manifest()
+            local_score_mtime = float(local_manifest.get("score_mtime") or 0.0)
+
+            if peer_url:
+                peer_manifest = fetch_peer_manifest(peer_url) if smart else None
+                peer_score_mtime = float((peer_manifest or {}).get("score_mtime") or 0.0)
+                if smart and peer_manifest and peer_score_mtime > local_score_mtime + 1.0:
+                    # Peer has newer scores — pull from peer onto this PC first
+                    peer_bundle = fetch_peer_bundle(peer_url)
+                    if peer_bundle:
+                        applied = apply_sync_bundle_bytes(peer_bundle)
+                        if applied.get("ok"):
+                            results.append(f"Pulled newer saves from {peer_manifest.get('hostname', 'peer')} ({applied.get('applied_count', 0)} files)")
+                        else:
+                            all_ok = False
+                            results.append(f"Pull from peer failed: {applied.get('error')}")
+                    else:
+                        all_ok = False
+                        results.append(f"Could not download bundle from {peer_url}")
+                else:
+                    # Local is newer or equal — push local bundle to peer
+                    bundle = create_sync_bundle_bytes()
+                    ok_p, msg_p = push_bundle_to_peer(peer_url, bundle)
+                    if not ok_p:
+                        all_ok = False
+                    results.append(msg_p)
+
+            if push_phone:
+                target = get_target_phone(req_phone)
+                ok_ph, msg_ph = push_docs_to_phone(target)
+                if not ok_ph:
+                    all_ok = False
+                results.append(msg_ph)
+
+            if not results:
+                results.append("No peer_url or push_phone specified")
+                all_ok = False
+
+            self._send_json(
+                200 if all_ok else 207,
+                {
+                    "ok": all_ok,
+                    "hostname": socket.gethostname(),
+                    "message": " | ".join(results),
+                    "details": results,
+                },
+            )
+            return
+
+        self._send_json(404, {"ok": False, "error": "Not found"})
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def create_server() -> ReusableThreadingHTTPServer:
+    for attempt in range(15):
+        try:
+            srv = ReusableThreadingHTTPServer(("0.0.0.0", PORT), BridgeHandler)
+            log.info("Listening on 0.0.0.0:%d (host=%s)", PORT, socket.gethostname())
+            return srv
+        except OSError as exc:
+            if attempt < 14:
+                log.warning("Bind 0.0.0.0:%d failed (%s); retrying in 2s...", PORT, exc)
+                time.sleep(2.0)
+    raise RuntimeError(f"Could not bind port {PORT}")
+
+
+def main() -> None:
+    log.info("Starting Clone Hero Bridge daemon on %s...", socket.gethostname())
+    srv = create_server()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        log.info("Clone Hero Bridge daemon stopped.")
+
+
+if __name__ == "__main__":
+    main()

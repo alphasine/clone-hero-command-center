@@ -1,0 +1,35 @@
+{
+  "_comment": "Copy to %USERPROFILE%\\CloneHeroBridge\\config.json (or set CHCC_CONFIG) and fill in your own addresses. Never commit config.json.",
+  "peers": {
+    "desktop": "<YOUR_PC_IP>",
+    "laptop": "<YOUR_GAMING_LAPTOP_IP>"
+  },
+  "phone_adb_serial": "<YOUR_PHONE_ADB_SERIAL_OR_IP:PORT>",
+  "ports": {
+    "bridge": 18770,
+    "suno2ch": 18771
+  },
+  "paths": {
+    "bridge_dir": "%USERPROFILE%\\CloneHeroBridge",
+    "songs_dir": "%USERPROFILE%\\CloneHeroBridge\\Songs",
+    "suno_originals_dir": "%USERPROFILE%\\CloneHeroBridge\\Songs\\Suno Originals",
+    "autochart_models_dir": "%USERPROFILE%\\CloneHeroBridge\\Suno2CH\\autochart_models"
+  },
+  "android_app_settings": {
+    "desktop_bridge_url": "http://<YOUR_PC_IP>:18770",
+    "laptop_bridge_url": "http://<YOUR_GAMING_LAPTOP_IP>:18770",
+    "phone_adb_addr": "<YOUR_PHONE_IP>:5555"
+  },
+  "env_overrides": {
+    "CH_BRIDGE_PHONE": "Phone adb address used by pc-daemon/ch_bridge_server.py",
+    "SUNO2CH_DESKTOP_TS": "Desktop PC address for peer sync (overrides peers.desktop)",
+    "SUNO2CH_MSI_TS": "Gaming laptop address for peer sync (overrides peers.laptop)",
+    "SUNO2CH_PHONE_SERIAL": "Preferred phone adb serial (overrides phone_adb_serial)",
+    "SUNO2CH_ROLE": "Force 'desktop' or 'msi' role instead of detecting from hostname",
+    "SUNO2CH_PORT": "Suno2CH server port (default 18771)",
+    "SUNO2CH_SONGS_DIR": "Output folder for generated songs",
+    "SUNO2CH_AUTOCHART_MODELS": "Folder holding Fretformer 3 model files",
+    "SUNO2CH_AUTOCHART_HW": "auto | cuda | dml | cpu",
+    "SUNO2CH_NODE_BIN": "Path to node executable if not on PATH"
+  }
+}

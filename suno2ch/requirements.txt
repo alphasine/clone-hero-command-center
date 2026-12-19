@@ -1,0 +1,14 @@
+torch
+torchaudio
+demucs
+librosa
+numpy
+scipy
+soundfile
+pillow
+fastapi
+uvicorn
+python-multipart
+httpx
+basic-pitch
+onnxruntime

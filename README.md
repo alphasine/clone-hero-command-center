@@ -1,0 +1,162 @@
+# Clone Hero Command Center + Suno2CH v3
+
+**Turn any song into a playable Clone Hero chart from your phone — in one tap.**
+
+Paste a Suno link (or drop an MP3) in the Android app or the phone web UI. Your own PC's GPU
+auto-charts it locally with **Fretformer 3** (Autochart 0.3.1) into all four native difficulties
+(Easy, Medium, Hard, Expert) in **5-fret Guitar Hero style with zero open notes**. The finished song
+folder is then synced automatically to your Desktop PC, gaming laptop, and phone.
+
+> 🎬 Watch the 32-second advert: [\`advert/clone_hero_command_center_ad.mp4\`](advert/clone_hero_command_center_ad.mp4)
+
+![Advert contact sheet](advert/frames_preview/contact_sheet.png)
+
+---
+
+## Before vs. now
+
+| The old way | With Command Center + Suno2CH v3 |
+|---|---|
+| Walk to the PC, hunt for chart packs or chart by hand in a desktop editor | Paste a Suno link or pick an MP3 on your phone |
+| Run separate stem-separation and charting tools, tweak settings | Local GPU Fretformer 3 charts all 4 difficulties automatically |
+| Fix open notes / odd chords that don't play well on a 5-fret controller | 5-fret GH style enforced; open notes (\`N 7\`) remapped to Green; checked by \`validate_chart.py\` |
+| Copy song folders to each device over USB | Automatic sync to Desktop, gaming laptop and phone |
+| Launch Clone Hero and controller tools separately on each device | 1-tap launch, controller bridge, calibration and library sync from the phone |
+
+## Features
+
+- **Android Command Center app** (\`android-app/\`): pick a target device (Phone / Desktop / Gaming laptop),
+  1-tap *Connect & Play*, start/stop the controller bridge, edit audio/video calibration offsets,
+  smart-sync scores, profiles and setlists across devices (never overwrites calibration), and a
+  **Suno2CH Studio** section to submit songs and watch progress. Also accepts *Share → audio / Suno link*.
+- **PC Bridge Daemon** (\`pc-daemon/\`): tiny Python-stdlib HTTP server on port **18770** that launches
+  Clone Hero, handles the controller bridge (WiitarThing / scrcpy / adb), calibration, cross-device sync
+  bundles, and reverse-proxies \`/suno/*\` to Suno2CH.
+- **Suno2CH v3** (\`suno2ch/\`): phone web UI + FastAPI server on port **18771**. Downloads/receives audio,
+  separates stems, runs the headless Autochart / Fretformer 3 runner on Node.js + \`onnxruntime-node\`,
+  writes \`notes.chart\`, \`song.ini\`, \`song.ogg\` (+ \`guitar.ogg\`, cover art), validates the chart, and syncs it.
+  Falls back to the built-in Python charting pipeline if the Node/Fretformer runtime isn't installed.
+- **Advert** (\`advert/\`): the motion-graphics product video and its HTML source.
+
+## Repository map
+
+\`\`\`
+.
+├── android-app/          Android Command Center app (Kotlin + Jetpack Compose, Gradle wrapper)
+│   └── app/src/main/java/com/magno/chbridge/   MainActivity.kt, BridgeApi.kt, SunoCh.kt
+├── pc-daemon/            Windows PC Bridge daemon (port 18770) + setup + hidden auto-start launcher
+│   ├── ch_bridge_server.py
+│   ├── setup_pc_clonehero.py
+│   ├── Start_CH_Bridge_Daemon.vbs
+│   └── test_ch_bridge.py
+├── suno2ch/              Suno2CH v3 converter + phone server (port 18771)
+│   ├── suno2ch.py            conversion pipeline (CLI)
+│   ├── phone_server.py       FastAPI server + web UI + 3-device sync
+│   ├── mobile_ui.html        phone web UI
+│   ├── validate_chart.py     chart rule checker
+│   ├── autochart_runner.cjs  headless Autochart 0.3.1 / Fretformer 3 runner
+│   ├── autochart_runtime/    Autochart 0.3.1 engine source (no node_modules, no model weights)
+│   ├── install_on_pc.ps1     Windows installer for Suno2CH
+│   └── requirements.txt
+├── advert/               ad.html, clone_hero_command_center_ad.mp4, frames_preview/contact_sheet.png
+├── docs/                 ARCHITECTURE.md (ports, data flow, chart rules)
+├── licenses/             Autochart AGPL-3.0 license, Fretformer 3 model license, notices
+├── config.example.json   template for your device addresses and paths
+├── AGENTS.md             guide for AI agents working on this repo
+└── README.md
+\`\`\`
+
+## Quickstart
+
+### Prerequisites
+- A Windows PC (NVIDIA GPU recommended) with **Python 3.11**, **Node.js 18+**, and **ffmpeg**.
+- **Clone Hero** installed on each device you play on (download from the official Clone Hero site).
+- Android phone with the Command Center app; devices on the same LAN, or connected through a VPN such as Tailscale.
+- Optional: scrcpy/adb platform-tools and WiitarThing for the controller bridge (the setup script downloads them).
+
+### 1. PC Bridge Daemon (port 18770)
+\`\`\`powershell
+mkdir %USERPROFILE%\CloneHeroBridge
+copy pc-daemon\ch_bridge_server.py %USERPROFILE%\CloneHeroBridge\
+python %USERPROFILE%\CloneHeroBridge\setup_pc_clonehero.py     # optional: Clone Hero, WiitarThing, drivers
+python %USERPROFILE%\CloneHeroBridge\ch_bridge_server.py        # run in foreground
+\`\`\`
+- To auto-start hidden at logon, put a shortcut to \`pc-daemon\Start_CH_Bridge_Daemon.vbs\` in \`shell:startup\`.
+- Optional: set the phone adb address with \`set CH_BRIDGE_PHONE=<YOUR_PHONE_IP>:5555\`.
+- Allow inbound TCP 18770 in Windows Firewall if other devices need to reach it.
+- Test: \`python pc-daemon\test_ch_bridge.py\`
+
+### 2. Suno2CH v3 (port 18771)
+\`\`\`powershell
+cd suno2ch
+powershell -ExecutionPolicy Bypass -File install_on_pc.ps1
+\`\`\`
+The installer creates \`%USERPROFILE%\CloneHeroBridge\Suno2CH\`, a Python venv (\`requirements.txt\` lists the
+same packages), a firewall rule for 18771, and a logon scheduled task \`Suno2CH_Server\`.
+
+Then add the Fretformer 3 runtime pieces that are **not** in this repo:
+\`\`\`powershell
+cd %USERPROFILE%\CloneHeroBridge\Suno2CH
+copy <repo>\suno2ch\autochart_runner.cjs .
+xcopy /E /I <repo>\suno2ch\autochart_runtime autochart_runtime
+cd autochart_runtime
+npm install            # installs mediabunny, onnxruntime-node, tar, yauzl
+cd ..
+node autochart_runner.cjs --install-only --models autochart_models --hardware auto
+\`\`\`
+\`--install-only\` downloads the Fretformer 3 model pack from the Autochart model host on Hugging Face.
+Review the model license first (see **Attribution & licenses**). Without these pieces Suno2CH still works
+using its built-in Python charting fallback.
+
+Configure cross-device sync (optional): copy \`config.example.json\` to
+\`%USERPROFILE%\CloneHeroBridge\config.json\` and fill in your Desktop and laptop addresses and phone adb serial.
+On the laptop set \`SUNO2CH_ROLE=msi\` (or include "msi" in its hostname) so it knows which peer is which.
+
+Open the phone UI at \`http://<YOUR_PC_IP>:18770/suno/\` (through the bridge proxy) or \`http://<YOUR_PC_IP>:18771/\`.
+
+CLI usage:
+\`\`\`bash
+python suno2ch.py "https://suno.com/song/<uuid>" -o ./output --density balanced
+python validate_chart.py "./output/<Artist - Title>"
+\`\`\`
+
+### 3. Android Command Center app
+\`\`\`bash
+cd android-app
+./gradlew assembleDebug          # Windows: gradlew.bat assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+\`\`\`
+Requires JDK 17+ and Android SDK 36. No APKs are committed; attach built APKs to **GitHub Releases** if you
+want ready-to-install downloads.
+
+On first launch open **Settings** in the app and enter your own addresses:
+- Desktop Bridge URL: \`http://<YOUR_PC_IP>:18770\`
+- Gaming laptop Bridge URL: \`http://<YOUR_GAMING_LAPTOP_IP>:18770\`
+- Phone adb address: \`<YOUR_PHONE_IP>:5555\`
+
+## Chart rules (5-fret GH style)
+- Guitar only, 5 frets: Green 0, Red 1, Yellow 2, Blue 3, Orange 4.
+- **Zero open notes**: any \`N 7\` is remapped to \`N 0\` (Green).
+- Only playable 2- and 3-note chords.
+- All four difficulties written: Easy, Medium, Hard, Expert.
+- \`validate_chart.py <song_dir>\` checks these rules plus audio/chart consistency.
+
+## Privacy
+This repository contains **no personal addresses, device serials, or credentials**. All device endpoints are
+placeholders or read from environment variables / a local \`config.json\` (git-ignored). Do not commit
+\`config.json\`, APKs, model weights, song libraries, or score/profile data.
+
+## Attribution & licenses
+- **Built with Autochart.** The charting engine in \`suno2ch/autochart_runtime/\` is source from
+  **Autochart 0.3.1** ([dvar0/autochart](https://github.com/dvar0/autochart)), licensed
+  **AGPL-3.0-or-later** — see [\`licenses/AUTOCHART-AGPL-3.0.txt\`](licenses/AUTOCHART-AGPL-3.0.txt) and
+  [\`licenses/AUTOCHART-NOTICE.txt\`](licenses/AUTOCHART-NOTICE.txt). Because Suno2CH calls this code,
+  distributing Suno2CH together with it must comply with the AGPL (keep source and notices available).
+- **Fretformer 3 model weights** are **not** included. They are licensed under the
+  **Fretformer 3 Model License 1.0**: **non-commercial use only**, keep the "Built with Autochart" credit.
+  See [\`licenses/FRETFORMER-3-LICENSE-MODELS.md\`](licenses/FRETFORMER-3-LICENSE-MODELS.md) and the notices in
+  \`suno2ch/autochart_runtime/engine/licenses/\`. Some companion models carry CC BY-NC terms.
+- **Clone Hero** is a separate third-party game and is not included or redistributed here.
+- Only chart music you have the right to use.
+- No license has been chosen yet for the original Command Center / PC daemon / Suno2CH wrapper code; until one
+  is added, default copyright applies.

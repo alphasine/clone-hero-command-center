@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""Suno2CH Mobile Phone Upload Web Server (Companion to Clone Hero Bridge on port 18771)."""
+
+from __future__ import annotations
+
+import sys
+
+import configparser
+import json
+import os
+import shutil
+import socket
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+import torch
+import uvicorn
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+
+import suno2ch
+import validate_chart
+
+# Under pythonw.exe on Windows sys.stdout/sys.stderr are None; uvicorn logging calls
+# sys.stderr.isatty() and crashes. Redirect both to server.log next to this script.
+if sys.stdout is None or sys.stderr is None:
+    _log_f = open(Path(__file__).resolve().parent / "server.log", "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _log_f
+    if sys.stderr is None:
+        sys.stderr = _log_f
+
+PORT = int(os.environ.get("SUNO2CH_PORT", "18771"))
+DEFAULT_SONGS_DIR = Path.home() / "CloneHeroBridge" / "Songs" / "Suno Originals"
+SONGS_DIR = Path(os.environ.get("SUNO2CH_SONGS_DIR", str(DEFAULT_SONGS_DIR)))
+UPLOAD_CACHE_DIR = Path(os.environ.get("SUNO2CH_UPLOAD_DIR", str(Path(__file__).parent / "uploads")))
+BRIDGE_STATUS_URL = os.environ.get("CH_BRIDGE_URL", "http://127.0.0.1:18770/status")
+UI_HTML_PATH = Path(__file__).parent / "mobile_ui.html"
+
+SONGS_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="Suno2CH Phone Studio", version="1.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+_jobs_lock = threading.Lock()
+_jobs: dict[str, dict[str, Any]] = {}
+_worker_lock = threading.Lock()
+
+
+def _check_bridge_online() -> bool:
+    try:
+        with urllib.request.urlopen(BRIDGE_STATUS_URL, timeout=1.2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _update_job(job_id: str, **kwargs: Any) -> None:
+    with _jobs_lock:
+        if job_id in _jobs:
+            _jobs[job_id].update(kwargs)
+            _jobs[job_id]["updated_at"] = time.time()
+
+
+def _run_chart_job(
+    job_id: str,
+    source: str,
+    suno_url_for_meta: Optional[str],
+    title: Optional[str],
+    artist: Optional[str],
+    album: Optional[str],
+    density: str,
+    cleanup_file: Optional[Path] = None,
+) -> None:
+    def progress_cb(stage: str, pct: int, msg: str) -> None:
+        _update_job(job_id, stage=stage, pct=pct, message=msg)
+
+    try:
+        _update_job(job_id, status="queued", stage="queued", pct=2, message="Waiting for audio worker...")
+        with _worker_lock:
+            _update_job(job_id, status="running", stage="starting", pct=5, message="Starting Suno2CH pipeline...")
+            if not Path(source).exists() and suno2ch.is_suno_playlist_url(source):
+                urls = suno2ch.fetch_suno_playlist(source)
+                if not urls:
+                    raise RuntimeError("No songs found in that Suno playlist URL.")
+                results = []
+                for idx, u in enumerate(urls, 1):
+                    def sub_cb(st: str, p: int, m: str, i: int = idx, n: int = len(urls)) -> None:
+                        overall = int(((i - 1) + (p / 100.0)) * 100.0 / n)
+                        _update_job(job_id, stage=st, pct=overall, message=f"[{i}/{n}] {m}")
+                    res = suno2ch.chart_song(
+                        u, SONGS_DIR, artist_override=artist, album_override=album,
+                        density=density, progress_cb=sub_cb,
+                    )
+                    try:
+                        res["sync"] = sync_song(res["folder_name"])
+                    except Exception as sync_exc:
+                        res["sync"] = {"error": str(sync_exc)}
+                    results.append(res)
+                _update_job(
+                    job_id, status="done", stage="done", pct=100,
+                    message=f"Charted {len(results)} songs to Clone Hero!",
+                    result={"playlist_count": len(results), "songs": results},
+                )
+            else:
+                res = suno2ch.chart_song(
+                    source,
+                    SONGS_DIR,
+                    title_override=title,
+                    artist_override=artist,
+                    album_override=album,
+                    density=density,
+                    suno_url_for_meta=suno_url_for_meta,
+                    progress_cb=progress_cb,
+                )
+                val = validate_chart.validate_package(Path(res["song_dir"]))
+                res["validation"] = val
+                _update_job(job_id, stage="syncing", pct=97, message="Syncing to Desktop, MSI and Phone...")
+                try:
+                    res["sync"] = sync_song(res["folder_name"])
+                except Exception as sync_exc:
+                    res["sync"] = {"error": str(sync_exc)}
+                _update_job(
+                    job_id,
+                    status="done",
+                    stage="done",
+                    pct=100,
+                    message=f"Ready in Clone Hero! ({res['title']} · {res['bpm']} BPM)",
+                    result=res,
+                    sync=res.get("sync"),
+                )
+    except Exception as exc:
+        _update_job(job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
+    finally:
+        if cleanup_file and cleanup_file.exists():
+            try:
+                cleanup_file.unlink()
+            except Exception:
+                pass
+
+
+def _list_charted_songs() -> list[dict[str, Any]]:
+    songs: list[dict[str, Any]] = []
+    if not SONGS_DIR.exists():
+        return songs
+    for d in sorted(SONGS_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if not d.is_dir():
+            continue
+        ini_p = d / "song.ini"
+        chart_p = d / "notes.chart"
+        if not ini_p.exists() or not chart_p.exists():
+            continue
+        cfg = configparser.ConfigParser(interpolation=None)
+        try:
+            cfg.read(ini_p, encoding="utf-8")
+            s = cfg["song"] if "song" in cfg else {}
+        except Exception:
+            s = {}
+        songs.append({
+            "folder": d.name,
+            "name": s.get("name", d.name),
+            "artist": s.get("artist", "Suno2CH"),
+            "album": s.get("album", "Suno Originals"),
+            "diff_guitar": s.get("diff_guitar", "3"),
+            "song_length_ms": int(s.get("song_length", "0") or 0),
+            "has_cover": (d / "album.png").exists(),
+            "mtime": d.stat().st_mtime,
+        })
+    return songs
+
+
+@app.get("/api/health")
+def api_health() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "hostname": socket.gethostname(),
+        "port": PORT,
+        "songs_dir": str(SONGS_DIR),
+        "device": "cuda" if torch.cuda.is_available() else "cpu",
+        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "bridge_online": _check_bridge_online(),
+        "song_count": len(_list_charted_songs()),
+        "engine": "v3-fretformer3" if suno2ch.autochart_available() else "v2-python",
+        "autochart_ready": suno2ch.autochart_available(),
+    }
+
+
+@app.get("/api/songs")
+def api_songs() -> dict[str, Any]:
+    return {"songs": _list_charted_songs(), "songs_dir": str(SONGS_DIR)}
+
+
+@app.get("/api/songs/{folder}/cover")
+def api_song_cover(folder: str):
+    target = (SONGS_DIR / folder / "album.png").resolve()
+    if not str(target).startswith(str(SONGS_DIR.resolve())) or not target.exists():
+        raise HTTPException(status_code=404, detail="Cover not found")
+    return FileResponse(target, media_type="image/png")
+
+
+@app.delete("/api/songs/{folder}")
+def api_delete_song(folder: str) -> dict[str, Any]:
+    target = (SONGS_DIR / folder).resolve()
+    if not str(target).startswith(str(SONGS_DIR.resolve())) or target == SONGS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid folder")
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Song not found")
+    shutil.rmtree(target)
+    return {"ok": True, "deleted": folder}
+
+
+@app.post("/api/chart")
+async def api_chart(
+    file: Optional[UploadFile] = File(default=None),
+    suno_url: str = Form(default=""),
+    title: str = Form(default=""),
+    artist: str = Form(default=""),
+    album: str = Form(default=""),
+    density: str = Form(default="auto"),
+) -> JSONResponse:
+    density = density if density in ("auto", "chill", "balanced", "shred") else "auto"
+    suno_url = suno_url.strip()
+    title_o = title.strip() or None
+    artist_o = artist.strip() or None
+    album_o = album.strip() or None
+
+    cleanup_path: Optional[Path] = None
+    source: str = ""
+    meta_url: Optional[str] = None
+
+    if file is not None and file.filename:
+        ext = Path(file.filename).suffix.lower() or ".mp3"
+        if ext not in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"):
+            raise HTTPException(status_code=400, detail=f"Unsupported audio format: {ext}")
+        saved = UPLOAD_CACHE_DIR / f"{uuid.uuid4().hex}{ext}"
+        with open(saved, "wb") as out:
+            shutil.copyfileobj(file.file, out)
+        source = str(saved)
+        cleanup_path = saved
+        meta_url = suno_url if suno_url else None
+        if not title_o and not meta_url:
+            title_o = Path(file.filename).stem.replace("_", " ").strip()
+    elif suno_url:
+        source = suno_url
+    else:
+        raise HTTPException(status_code=400, detail="Please upload an audio file or paste a Suno link.")
+
+    job_id = uuid.uuid4().hex[:10]
+    with _jobs_lock:
+        _jobs[job_id] = {
+            "job_id": job_id, "status": "queued", "stage": "queued", "pct": 0,
+            "message": "Queued...", "created_at": time.time(), "updated_at": time.time(),
+            "result": None, "error": None,
+        }
+
+    t = threading.Thread(
+        target=_run_chart_job,
+        args=(job_id, source, meta_url, title_o, artist_o, album_o, density, cleanup_path),
+        daemon=True,
+    )
+    t.start()
+    return JSONResponse({"ok": True, "job_id": job_id})
+
+
+@app.get("/api/jobs/{job_id}")
+def api_job_status(job_id: str) -> dict[str, Any]:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+# ===================== All-device sync (Desktop <-> Gaming Laptop <-> Phone) =====================
+import io
+import zipfile
+
+# Peer PC addresses for cross-device song sync. Leave empty to disable peer sync.
+# Prefer config.json (see /config.example.json); env vars override it.
+def _load_config() -> dict:
+    for cand in (os.environ.get("CHCC_CONFIG", ""), str(Path.home() / "CloneHeroBridge" / "config.json"),
+                 str(Path(__file__).resolve().parent / "config.json")):
+        if cand and Path(cand).is_file():
+            try:
+                return json.loads(Path(cand).read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return {}
+
+_CFG = _load_config()
+_PEERS = _CFG.get("peers", {}) if isinstance(_CFG.get("peers", {}), dict) else {}
+DESKTOP_TS = os.environ.get("SUNO2CH_DESKTOP_TS", str(_PEERS.get("desktop", ""))).strip()
+MSI_TS = os.environ.get("SUNO2CH_MSI_TS", str(_PEERS.get("laptop", ""))).strip()
+PHONE_SERIAL = os.environ.get("SUNO2CH_PHONE_SERIAL", str(_CFG.get("phone_adb_serial", ""))).strip()
+
+
+def _real(value: str) -> str:
+    """Treat unfilled <PLACEHOLDER> values from config.example.json as unset."""
+    return "" if value.startswith("<") else value
+
+
+DESKTOP_TS = _real(DESKTOP_TS)
+MSI_TS = _real(MSI_TS)
+PHONE_SERIAL = _real(PHONE_SERIAL)
+PHONE_SONGS_DIR = "/sdcard/Documents/Clone Hero/Songs"
+BRIDGE_DIR_PC = Path.home() / "CloneHeroBridge"
+_sync_lock = threading.Lock()
+
+
+def _role() -> str:
+    forced = os.environ.get("SUNO2CH_ROLE", "").strip().lower()
+    if forced in ("desktop", "msi"):
+        return forced
+    return "msi" if "msi" in socket.gethostname().lower() else "desktop"
+
+
+def _peer_role() -> str:
+    return "desktop" if _role() == "msi" else "msi"
+
+
+def _peer_base() -> str:
+    ip = DESKTOP_TS if _peer_role() == "desktop" else MSI_TS
+    if not ip:
+        return ""
+    return f"http://{ip}:18770/suno"
+
+
+def _safe_song_dir(folder: str) -> Path:
+    target = (SONGS_DIR / folder).resolve()
+    if not str(target).startswith(str(SONGS_DIR.resolve())) or target == SONGS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid folder")
+    return target
+
+
+def _zip_song(folder: str) -> bytes:
+    src = _safe_song_dir(folder)
+    if not src.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(src.rglob("*")):
+            if f.is_file():
+                z.write(f, str(Path(folder) / f.relative_to(src)))
+    return buf.getvalue()
+
+
+def _extract_song_zip(data: bytes) -> str:
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=400, detail="Not a valid zip")
+    names = [n for n in z.namelist() if not n.endswith("/")]
+    if not names:
+        raise HTTPException(status_code=400, detail="Empty zip")
+    for n in names:
+        parts = Path(n.replace("\\", "/")).parts
+        if n.startswith(("/", "\\")) or ".." in parts or (len(n) > 1 and n[1] == ":"):
+            raise HTTPException(status_code=400, detail=f"Unsafe path in zip: {n}")
+    tops = {Path(n.replace("\\", "/")).parts[0] for n in names}
+    has_top_dir = all(len(Path(n.replace("\\", "/")).parts) > 1 for n in names) and len(tops) == 1
+    if not has_top_dir:
+        raise HTTPException(status_code=400, detail="Zip must contain one song folder")
+    folder = next(iter(tops))
+    chart_names = [Path(n).name.lower() for n in names]
+    if "notes.chart" not in chart_names and not any(c.endswith(".sng") for c in chart_names):
+        raise HTTPException(status_code=400, detail="Zip does not contain notes.chart")
+    dest = _safe_song_dir(folder)
+    tmp = SONGS_DIR / f".incoming_{uuid.uuid4().hex}"
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        for n in names:
+            rel = Path(*Path(n.replace("\\", "/")).parts[1:])
+            out = tmp / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(n) as srcf, open(out, "wb") as dstf:
+                shutil.copyfileobj(srcf, dstf)
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.move(str(tmp), str(dest))
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+    return folder
+
+
+def _find_adb() -> Optional[Path]:
+    cands = [
+        BRIDGE_DIR_PC / "scrcpy" / "scrcpy-win64-v5.1" / "adb.exe",
+        BRIDGE_DIR_PC / "platform-tools" / "adb.exe",
+    ]
+    for c in cands:
+        if c.exists():
+            return c
+    found = shutil.which("adb")
+    return Path(found) if found else None
+
+
+def _adb_run(adb: Path, args: list[str], timeout: float = 120.0):
+    import subprocess
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000
+    return subprocess.run([str(adb), *args], capture_output=True, text=True, timeout=timeout, **kwargs)
+
+
+def _adb_phone_serial(adb: Path) -> Optional[str]:
+    try:
+        out = _adb_run(adb, ["devices"], timeout=10).stdout or ""
+    except Exception:
+        return None
+    serials = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            serials.append(parts[0])
+    for sr in serials:
+        if PHONE_SERIAL and PHONE_SERIAL in sr:
+            return sr
+    return serials[0] if serials else None
+
+
+def _push_phone(folder: str) -> str:
+    adb = _find_adb()
+    if not adb:
+        return "offline: adb not found on this PC"
+    serial = _adb_phone_serial(adb)
+    if not serial:
+        return "offline: phone not connected via adb"
+    src = _safe_song_dir(folder)
+    if not src.is_dir():
+        return "error: song folder missing"
+    remote = f"{PHONE_SONGS_DIR}/Suno Originals/{folder}"
+    try:
+        r = _adb_run(adb, ["-s", serial, "shell", f"mkdir -p '{remote}'"], timeout=20)
+        if r.returncode != 0:
+            return "offline: " + ((r.stderr or r.stdout).strip()[:160] or "mkdir failed")
+        pushed = 0
+        for f in sorted(src.iterdir()):
+            if f.is_file():
+                r = _adb_run(adb, ["-s", serial, "push", str(f), f"{remote}/{f.name}"], timeout=180)
+                if r.returncode != 0:
+                    return "error: push " + f.name + " failed: " + ((r.stderr or r.stdout).strip()[:160])
+                pushed += 1
+        chk = _adb_run(adb, ["-s", serial, "shell", f"ls -1 '{remote}'"], timeout=20)
+        names = set((chk.stdout or "").split())
+        if "notes.chart" in names and ("song.ogg" in names or "guitar.ogg" in names):
+            return "ok"
+        return f"error: pushed {pushed} files but verify failed ({' '.join(sorted(names))[:120]})"
+    except Exception as exc:
+        return "error: " + str(exc)[:160]
+
+
+def _http_json(url: str, data: Optional[bytes] = None, method: str = "GET", ctype: Optional[str] = None, timeout: float = 120.0) -> dict[str, Any]:
+    req = urllib.request.Request(url, data=data, method=method)
+    if ctype:
+        req.add_header("Content-Type", ctype)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def _phone_has_song(folder: str) -> Optional[bool]:
+    adb = _find_adb()
+    if not adb:
+        return None
+    serial = _adb_phone_serial(adb)
+    if not serial:
+        return None
+    try:
+        r = _adb_run(adb, ["-s", serial, "shell", f"ls -1 '{PHONE_SONGS_DIR}/Suno Originals/{folder}'"], timeout=20)
+        return "notes.chart" in set((r.stdout or "").split())
+    except Exception:
+        return None
+
+
+def sync_song(folder: str, propagate: bool = True, sync_phone: bool = True) -> dict[str, Any]:
+    """Push a chart folder to the peer PC and the phone. Returns per-device results."""
+    with _sync_lock:
+        me, peer = _role(), _peer_role()
+        result: dict[str, Any] = {me: "local", peer: None, "phone": None}
+        phone_done = False
+        if propagate:
+            try:
+                data = _zip_song(folder)
+                url = _peer_base() + "/api/songs/import?propagate=0&sync_phone=" + ("1" if sync_phone else "0")
+                resp = _http_json(url, data=data, method="POST", ctype="application/zip", timeout=300)
+                result[peer] = "ok" if resp.get("ok") else "error: " + str(resp)[:160]
+                if (resp.get("phone") or "") == "ok":
+                    result["phone"] = "ok"
+                    phone_done = True
+                elif resp.get("phone"):
+                    result["phone"] = resp.get("phone")
+            except Exception as exc:
+                result[peer] = "offline: " + str(exc)[:140]
+        if sync_phone and not phone_done:
+            local_phone = _push_phone(folder)
+            if local_phone == "ok":
+                result["phone"] = "ok"
+            elif result.get("phone") is None or str(result.get("phone")).startswith("offline"):
+                result["phone"] = local_phone
+        elif not sync_phone:
+            result["phone"] = "skipped"
+        if result.get("phone") is None:
+            result["phone"] = "offline: no adb path to phone"
+        result["from"] = me
+        return result
+
+
+@app.get("/api/songs/{folder}/zip")
+def api_song_zip(folder: str):
+    from fastapi.responses import Response
+    data = _zip_song(folder)
+    return Response(content=data, media_type="application/zip")
+
+
+@app.post("/api/songs/import")
+async def api_song_import(request: Request, propagate: int = 0, sync_phone: int = 0) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+    data = await request.body()
+    if len(data) > 120 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Zip too large")
+    folder = _extract_song_zip(data)
+    out: dict[str, Any] = {"ok": True, "folder": folder, "host": socket.gethostname()}
+    if sync_phone:
+        out["phone"] = await run_in_threadpool(_push_phone, folder)
+    if propagate:
+        out["sync"] = await run_in_threadpool(sync_song, folder, True, bool(sync_phone))
+    return out
+
+
+@app.post("/api/songs/{folder}/sync")
+async def api_song_sync(folder: str) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+    if not _safe_song_dir(folder).is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    sync = await run_in_threadpool(sync_song, folder, True, True)
+    return {"ok": True, "folder": folder, "sync": sync}
+
+
+@app.get("/api/songs/{folder}/phone-presence")
+async def api_phone_presence(folder: str) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+    return {"folder": folder, "phone": await run_in_threadpool(_phone_has_song, folder)}
+
+
+@app.get("/api/songs/{folder}/presence")
+async def api_song_presence(folder: str) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+
+    def check() -> dict[str, Any]:
+        import urllib.parse
+        me, peer = _role(), _peer_role()
+        res: dict[str, Any] = {me: _safe_song_dir(folder).is_dir()}
+        try:
+            j = _http_json(_peer_base() + "/api/songs", timeout=8)
+            res[peer] = any(sng.get("folder") == folder for sng in j.get("songs", []))
+        except Exception:
+            res[peer] = None
+        local_phone = _phone_has_song(folder)
+        if local_phone is None:
+            try:
+                j = _http_json(_peer_base() + "/api/songs/" + urllib.parse.quote(folder) + "/phone-presence", timeout=30)
+                local_phone = j.get("phone")
+            except Exception:
+                local_phone = None
+        res["phone"] = local_phone
+        return res
+
+    return {"folder": folder, "presence": await run_in_threadpool(check)}
+
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    return HTMLResponse(UI_HTML_PATH.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info", log_config=None)

@@ -1,0 +1,384 @@
+{
+  "schemaVersion": 1,
+  "engineVersion": "2026.06.16-cross-platform-runtime",
+  "targetMatrix": "../config/supported-targets.json",
+  "sharedComponents": {
+    "mdBeat": "md-beat-1",
+    "beatThis": "beat-this-ft4-1"
+  },
+  "entry": {
+    "command": "node",
+    "args": [
+      "{engineRoot}/bin/autochart-engine.cjs"
+    ]
+  },
+  "generators": [
+    {
+      "id": "autochart.fretformer.v1-onnx",
+      "label": "Fretformer 1",
+      "titleTag": "Fretformer",
+      "availability": "installed",
+      "description": "Fully-local ONNX chart engine (Demucs separation -> Beat This detection -> transcriber) running entirely on onnxruntime-node. GPU-accelerated via WebGPU with automatic CPU fallback; no Python at runtime.",
+      "status": "stable",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "difficulties": [
+          "easy",
+          "medium",
+          "hard",
+          "expert"
+        ],
+        "sustains": "never-strip",
+        "usesStemCache": true,
+        "descriptorKnobs": true
+      },
+      "models": {
+        "onnxFolder": "fretformer-v1"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu",
+        "devices": {
+          "linux": { "demucs": "cpu" },
+          "darwin": { "demucs": "cpu" },
+          "win32": { "demucs": "cpu" }
+        }
+      }
+    },
+    {
+      "id": "autochart.fretformer.v2-onnx",
+      "label": "Fretformer 2",
+      "titleTag": "Fretformer 2",
+      "badge": "New",
+      "description": "Six-stem separation, style knobs, and solo and section markers. Comes with Inpaint.",
+      "status": "stable",
+      "availability": "installed",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "difficulties": [
+          "easy",
+          "medium",
+          "hard",
+          "expert"
+        ],
+        "sustains": "never-strip",
+        "usesStemCache": true,
+        "descriptorKnobs": ["speed", "chords", "hopos", "taps", "movement"],
+        "structureMarkers": ["solos", "sections"]
+      },
+      "separation": {
+        "model": "htdemucs_6s",
+        "stemSet": "htdemucs_6s",
+        "cacheSubdir": "stems_htdemucs_6s",
+        "stems": ["drums", "bass", "vocals", "guitar", "other"]
+      },
+      "models": {
+        "onnxFolder": "fretformer-v2"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu",
+        "devices": {
+          "linux": { "demucs": "cpu" },
+          "darwin": { "demucs": "cpu" },
+          "win32": { "demucs": "cpu" }
+        }
+      }
+    },
+    {
+      "id": "autochart.fretformer.v2-inpaint-onnx",
+      "label": "Fretformer 2 Inpaint",
+      "titleTag": "Fretformer 2 Inpaint",
+      "badge": "New",
+      "description": "Fretformer 2's Inpaint model: rewrites picked bars, and can also write whole charts. Comes with Fretformer 2.",
+      "status": "experimental",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "difficulties": [
+          "easy",
+          "medium",
+          "hard",
+          "expert"
+        ],
+        "sustains": "never-strip",
+        "usesStemCache": true,
+        "descriptorKnobs": ["speed", "chords", "hopos", "taps", "movement"],
+        "structureMarkers": ["solos", "sections"],
+        "inpaint": true
+      },
+      "separation": {
+        "model": "htdemucs_6s",
+        "stemSet": "htdemucs_6s",
+        "cacheSubdir": "stems_htdemucs_6s",
+        "stems": ["drums", "bass", "vocals", "guitar", "other"]
+      },
+      "models": {
+        "onnxFolder": "fretformer-v2-inpaint"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu",
+        "devices": {
+          "linux": { "demucs": "cpu" },
+          "darwin": { "demucs": "cpu" },
+          "win32": { "demucs": "cpu" }
+        }
+      }
+    },
+    {
+      "id": "autochart.fretformer.v2-lite-onnx",
+      "label": "Fretformer 2 Lite",
+      "titleTag": "Fretformer 2 Lite",
+      "badge": "Lite",
+      "description": "For slower computers: skips stem separation, so it follows the melody less closely. Has its own Inpaint model.",
+      "status": "experimental",
+      "availability": "installed",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "difficulties": [
+          "easy",
+          "medium",
+          "hard",
+          "expert"
+        ],
+        "sustains": "never-strip",
+        "usesStemCache": false,
+        "descriptorKnobs": ["speed", "chords", "hopos", "taps", "movement"],
+        "structureMarkers": ["solos", "sections"],
+        "inpaint": true
+      },
+      "separation": {
+        "model": "htdemucs_6s",
+        "stemSet": "htdemucs_6s",
+        "cacheSubdir": "stems_htdemucs_6s",
+        "stems": ["drums", "bass", "vocals", "guitar", "other"]
+      },
+      "models": {
+        "onnxFolder": "fretformer-v2-lite"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu"
+      }
+    },
+    {
+      "id": "autochart.fretformer.v3-guitar-onnx",
+      "label": "Fretformer 3",
+      "titleTag": "Fretformer 3",
+      "badge": "3",
+      "description": "Drafts the whole song at once on the fast stem model and the Diffusion beat finder, then redraws the weakest bars, with style knobs, notes-per-second, star power, solos, sections and inpaint.",
+      "status": "stable",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "difficulties": [
+          "easy",
+          "medium",
+          "hard",
+          "expert"
+        ],
+        "sustains": "never-strip",
+        "usesStemCache": true,
+        "descriptorKnobs": ["speed", "chords", "hopos", "taps", "movement"],
+        "npsKnob": true,
+        "autoKnobs": ["speed"],
+        "mdTiming": true,
+        "structureMarkers": ["solos", "sections"],
+        "starPower": true,
+        "liveScore": true,
+        "inpaint": true
+      },
+      "separation": {
+        "model": "mel-stems",
+        "stemSet": "mel_stems",
+        "cacheSubdir": "stems_mel_stems",
+        "stems": ["drums", "bass", "vocals", "guitar", "other", "piano"]
+      },
+      "models": {
+        "onnxFolder": "f3-guitar-1"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu"
+      }
+    },
+    {
+      "id": "autochart.fretformer.v3-drums-onnx",
+      "label": "Fretformer 3 Drums",
+      "titleTag": "Drums",
+      "badge": "3",
+      "description": "Pro drums model: kick, snare, toms and cymbals with 2x kick, ghost notes and accents, and rolls where the audio calls for them, drafted every beat together and the weakest bars redrawn. Fills are placed bar by bar first, so they end on the downbeat with a crash. Uses Fretformer 3's stem model and beat finder.",
+      "status": "stable",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "instrument": "drums",
+        "difficulties": [
+          "easy",
+          "medium",
+          "hard",
+          "expert"
+        ],
+        "usesStemCache": true,
+        "mdTiming": true,
+        "liveScore": true,
+        "inpaint": true
+      },
+      "separation": {
+        "model": "mel-stems",
+        "stemSet": "mel_stems",
+        "cacheSubdir": "stems_mel_stems",
+        "stems": ["drums", "bass", "vocals", "guitar", "other", "piano"]
+      },
+      "models": {
+        "onnxFolder": "f3-drums-1"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu"
+      }
+    },
+    {
+      "id": "autochart.fretformer.v3-bass-onnx",
+      "label": "Fretformer 3 Bass",
+      "titleTag": "Bass",
+      "badge": "3",
+      "description": "The bass part with Fretformer 3's notes and style knobs, drafted every beat together and the weakest bars redrawn. Uses Fretformer 3's stem model and beat finder.",
+      "status": "stable",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "instrument": "bass",
+        "difficulties": [
+          "easy",
+          "medium",
+          "hard",
+          "expert"
+        ],
+        "sustains": "never-strip",
+        "usesStemCache": true,
+        "descriptorKnobs": ["speed", "chords", "hopos", "taps", "movement"],
+        "npsKnob": true,
+        "autoKnobs": ["speed"],
+        "mdTiming": true,
+        "structureMarkers": ["solos"],
+        "liveScore": true,
+        "inpaint": true
+      },
+      "separation": {
+        "model": "mel-stems",
+        "stemSet": "mel_stems",
+        "cacheSubdir": "stems_mel_stems",
+        "stems": ["drums", "bass", "vocals", "guitar", "other", "piano"]
+      },
+      "models": {
+        "onnxFolder": "f3-bass-1"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu"
+      }
+    },
+    {
+      "id": "autochart.fretformer.v3-vocals-small-onnx",
+      "label": "Vocals Small",
+      "titleTag": "Vocals",
+      "badge": "Beta",
+      "description": "A smaller vocals model that writes the same parts with words, about half the download, and decodes roughly two to three times faster, most of all on the CPU. Its words are a little less accurate, more so when you don't paste the lyrics. Uses Fretformer 3's stem model and beat finder.",
+      "status": "experimental",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "instrument": "vocals",
+        "difficulties": [
+          "expert"
+        ],
+        "usesStemCache": true,
+        "mdTiming": true,
+        "liveScore": true,
+        "sampling": false,
+        "lyrics": true,
+        "lyricsLanguages": ["en", "es", "pt"]
+      },
+      "separation": {
+        "model": "mel-stems",
+        "stemSet": "mel_stems",
+        "cacheSubdir": "stems_mel_stems",
+        "stems": ["drums", "bass", "vocals", "guitar", "other", "piano"]
+      },
+      "models": {
+        "onnxFolder": "vocals-0.6b-1"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu"
+      }
+    },
+    {
+      "id": "autochart.fretformer.v3-vocals-large-onnx",
+      "label": "Vocals Large",
+      "titleTag": "Vocals",
+      "badge": "Beta",
+      "description": "Rock Band style vocals with words: it hears the singer, reads the lyrics you paste, writes each line, then the notes with their syllables, and places every syllable where it is sung. Slides, talky parts and phrases. The most accurate words, with a larger download and slower decoding than the small model. Uses Fretformer 3's stem model and beat finder.",
+      "status": "experimental",
+      "platforms": [
+        "linux",
+        "darwin",
+        "win32"
+      ],
+      "capabilities": {
+        "instrument": "vocals",
+        "difficulties": [
+          "expert"
+        ],
+        "usesStemCache": true,
+        "mdTiming": true,
+        "liveScore": true,
+        "sampling": false,
+        "lyrics": true,
+        "lyricsLanguages": ["en", "es", "pt"]
+      },
+      "separation": {
+        "model": "mel-stems",
+        "stemSet": "mel_stems",
+        "cacheSubdir": "stems_mel_stems",
+        "stems": ["drums", "bass", "vocals", "guitar", "other", "piano"]
+      },
+      "models": {
+        "onnxFolder": "vocals-1.7b-1"
+      },
+      "runtime": {
+        "backend": "onnxruntime-node",
+        "executionProvider": "cpu"
+      }
+    }
+  ]
+}

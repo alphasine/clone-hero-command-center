@@ -1,0 +1,12 @@
+{
+  "name": "suno2ch-autochart-runtime",
+  "private": true,
+  "version": "0.3.1",
+  "type": "module",
+  "dependencies": {
+    "mediabunny": "^1.66.8",
+    "onnxruntime-node": "^1.27.0",
+    "tar": "^8.1.5",
+    "yauzl": "^3.2.0"
+  }
+}

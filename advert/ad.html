@@ -1,0 +1,478 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1920px;height:1080px;overflow:hidden;background:#07090f}
+body{font-family:Inter,"Noto Sans",sans-serif;color:#f3f6fc;-webkit-font-smoothing:antialiased}
+#stage{position:absolute;inset:0;overflow:hidden;background:#07090f}
+.glow{position:absolute;border-radius:50%;filter:blur(60px);pointer-events:none}
+#vig{position:absolute;inset:0;background:radial-gradient(ellipse at center,rgba(7,9,15,0) 45%,rgba(0,0,0,.62) 100%);pointer-events:none}
+#grid{position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.028) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.028) 1px,transparent 1px);background-size:64px 64px;mask-image:radial-gradient(ellipse at center,#000 30%,transparent 80%)}
+.scene{position:absolute;inset:0;will-change:opacity,transform}
+.eyebrow{font-size:26px;font-weight:700;letter-spacing:.32em;text-transform:uppercase}
+.G{color:#22c55e}.R{color:#ef4444}.Y{color:#eab308}.B{color:#3b82f6}.O{color:#f97316}
+.grad{background:linear-gradient(92deg,#22c55e 0%,#eab308 30%,#f97316 55%,#ef4444 75%,#3b82f6 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.gem{border-radius:50%;position:relative;box-shadow:inset 0 -6px 10px rgba(0,0,0,.35),inset 0 5px 8px rgba(255,255,255,.45)}
+.gem:after{content:"";position:absolute;left:22%;top:14%;width:30%;height:22%;border-radius:50%;background:rgba(255,255,255,.55);filter:blur(1px)}
+
+/* ---------- Scene 1 ---------- */
+#s1 .eyebrow{position:absolute;top:118px;left:0;right:0;text-align:center;color:#ef4444}
+#s1 h1{position:absolute;top:168px;left:0;right:0;text-align:center;font-size:78px;font-weight:800;letter-spacing:-.03em;line-height:1.05}
+.pain{position:absolute;top:400px;width:392px;height:420px;border-radius:28px;background:linear-gradient(160deg,rgba(255,255,255,.07),rgba(255,255,255,.02));border:1px solid rgba(255,255,255,.1);box-shadow:0 30px 80px rgba(0,0,0,.5);padding:44px 36px;backdrop-filter:blur(10px)}
+.pain .ico{width:96px;height:96px;border-radius:24px;display:flex;align-items:center;justify-content:center;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.35)}
+.pain .ico svg{width:52px;height:52px;stroke:#fca5a5;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.pain .ttl{margin-top:34px;font-size:34px;white-space:nowrap;font-weight:800;letter-spacing:-.02em;line-height:1.15;position:relative;display:inline-block}
+.pain .sub{margin-top:14px;font-size:24px;color:#93a1be;line-height:1.35;font-weight:500}
+.pain .strike{position:absolute;left:-6px;top:52%;height:6px;border-radius:3px;background:#ef4444;box-shadow:0 0 18px #ef4444}
+.pain .x{position:absolute;right:24px;top:24px;width:50px;height:50px;border-radius:50%;background:#ef4444;display:flex;align-items:center;justify-content:center;box-shadow:0 0 30px rgba(239,68,68,.7)}
+.pain .x svg{width:28px;height:28px;stroke:#fff;stroke-width:3.4;fill:none;stroke-linecap:round}
+
+/* ---------- Phone ---------- */
+.phone{position:absolute;width:470px;height:960px;border-radius:68px;background:linear-gradient(160deg,#2a3142,#0c0f17 40%,#1a2030);padding:14px;box-shadow:0 60px 140px rgba(0,0,0,.75),0 0 0 2px rgba(255,255,255,.08),0 0 90px rgba(124,92,255,.25)}
+.screen{position:absolute;inset:14px;border-radius:56px;overflow:hidden;background:#0b0f19}
+.notch{position:absolute;top:28px;left:50%;transform:translateX(-50%);width:130px;height:34px;border-radius:20px;background:#05070c;z-index:5}
+.ui{position:absolute;inset:0;padding:86px 26px 0;font-family:Inter,Roboto,sans-serif}
+.ui h2{font-size:34px;font-weight:800;letter-spacing:-.02em}
+.ui .sub{color:#93a1be;font-size:21px;margin-top:4px;font-weight:500}
+.dots{display:flex;gap:9px;margin-top:12px}
+.dots i{width:18px;height:18px;border-radius:50%;display:block}
+.badge{position:absolute;right:26px;top:92px;font-size:17px;font-weight:700;padding:8px 14px;border-radius:999px;color:#86efac;border:1px solid #166534;background:#052e16}
+.ucard{background:#131a2a;border:1px solid #24304a;border-radius:24px;padding:22px;margin-top:24px}
+.lbl{font-size:18px;font-weight:600;color:#93a1be;margin-bottom:10px}
+.dz{border:3px dashed #2e3b5a;border-radius:20px;padding:26px 14px;text-align:center;background:#0b0f19}
+.dz strong{font-size:22px;display:block}
+.dz span{font-size:17px;color:#93a1be;display:block;margin-top:6px}
+.inp{height:58px;border-radius:16px;border:2px solid #24304a;background:#0b0f19;display:flex;align-items:center;padding:0 18px;font-size:20px;color:#f3f6fc;overflow:hidden;white-space:nowrap}
+.pills{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.pill{padding:14px 0;border-radius:14px;border:1px solid #24304a;background:#0b0f19;color:#93a1be;font-weight:700;font-size:20px;text-align:center}
+.pill.on{background:linear-gradient(135deg,#7c5cff,#5b3df5);color:#fff;border-color:transparent}
+.cta{margin-top:4px;height:70px;border-radius:18px;background:linear-gradient(135deg,#7c5cff,#22d3ee);color:#060914;font-weight:800;font-size:24px;display:flex;align-items:center;justify-content:center}
+.pbar{height:16px;border-radius:999px;background:#0b0f19;border:1px solid #24304a;overflow:hidden}
+.pbar i{display:block;height:100%;background:linear-gradient(90deg,#7c5cff,#22d3ee)}
+.hw{position:relative;height:330px;margin-top:18px;border-radius:20px;overflow:hidden;background:linear-gradient(180deg,#05070d,#0e1322);border:1px solid #24304a}
+.difftabs{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:16px}
+.dt{padding:12px 0;border-radius:12px;text-align:center;font-weight:800;font-size:19px;border:1px solid #24304a;color:#93a1be;background:#0b0f19}
+
+/* ---------- Scene 2 copy ---------- */
+.copy{position:absolute}
+.big{font-weight:850;font-weight:800;letter-spacing:-.035em;line-height:1.02}
+.lines .ln{display:flex;align-items:center;gap:20px;font-size:40px;font-weight:600;color:#dbe3f4;margin-top:26px}
+.lines .ln b{width:16px;height:16px;border-radius:50%;display:block;flex:none}
+
+/* badges */
+.cbadge{display:inline-flex;align-items:center;gap:14px;padding:18px 28px;border-radius:999px;font-size:30px;font-weight:700;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(8px);white-space:nowrap}
+.cbadge i{width:18px;height:18px;border-radius:50%;display:block}
+
+/* devices */
+.dev{position:absolute;border-radius:30px;background:linear-gradient(160deg,#161c2c,#0c101a);border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(12px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px}
+.dev .nm{font-size:34px;font-weight:800;letter-spacing:-.01em}
+.dev .st{font-size:22px;font-weight:600;color:#86efac;display:flex;align-items:center;gap:10px}
+.dev svg.ic{stroke:#dbe3f4;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.hub{position:absolute;border-radius:36px;background:linear-gradient(160deg,rgba(124,92,255,.28),rgba(34,211,238,.10));border:1px solid rgba(167,139,250,.55);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;backdrop-filter:blur(10px)}
+.cmp{position:absolute;top:300px;width:760px;height:520px;border-radius:36px;padding:54px 56px}
+.cmp h3{font-size:30px;font-weight:800;letter-spacing:.28em;text-transform:uppercase}
+.cmp ul{list-style:none;margin-top:40px}
+.cmp li{font-size:40px;font-weight:600;margin-top:30px;display:flex;align-items:center;gap:22px;line-height:1.15}
+.cmp li svg{width:40px;height:40px;flex:none;fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+</style></head>
+<body>
+<div id="stage">
+ <div id="grid"></div>
+ <div class="glow" id="g1"></div><div class="glow" id="g2"></div><div class="glow" id="g3"></div>
+
+ <!-- ================= SCENE 1 ================= -->
+ <div class="scene" id="s1">
+  <div class="eyebrow" id="s1e">The old way</div>
+  <h1 id="s1h">Remember what it used to take<br>just to play <span class="grad">one new song?</span></h1>
+  <div class="pain" id="p0" style="left:96px">
+   <div class="ico"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M9 10.5l2 2 4-4"/></svg></div>
+   <div class="ttl">Walk to the PC<div class="strike"></div></div>
+   <div class="sub">Head over and launch the game on the TV by hand.</div>
+   <div class="x"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></div>
+  </div>
+  <div class="pain" id="p1" style="left:528px">
+   <div class="ico"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/><path d="M8 10.5h5M10.5 8v5"/></svg></div>
+   <div class="ttl">Hunt &amp; hand-chart<div class="strike"></div></div>
+   <div class="sub">Dig through forums, then chart it by hand in Moonscraper.</div>
+   <div class="x"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></div>
+  </div>
+  <div class="pain" id="p2" style="left:960px">
+   <div class="ico"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><path d="M9 14h6M13 12l2 2-2 2"/></svg></div>
+   <div class="ttl">Folders &amp; USB cables<div class="strike"></div></div>
+   <div class="sub">Copy the song folder by hand onto every device.</div>
+   <div class="x"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></div>
+  </div>
+  <div class="pain" id="p3" style="left:1392px">
+   <div class="ico"><svg viewBox="0 0 24 24"><path d="M4 12h16"/><circle cx="8" cy="12" r="2.2"/><circle cx="16" cy="12" r="2.2"/><path d="M12 4v3M12 17v3M3 6l3 2M21 6l-3 2"/></svg></div>
+   <div class="ttl">Broken charts<div class="strike"></div></div>
+   <div class="sub">Fight open notes and mismatched tempos.</div>
+   <div class="x"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></div>
+  </div>
+ </div>
+
+ <!-- ================= SCENE 2 ================= -->
+ <div class="scene" id="s2">
+  <div class="copy" style="left:880px;top:250px;width:940px">
+   <div class="eyebrow" id="s2e" style="color:#22d3ee">Introducing</div>
+   <div class="big" id="s2h" style="font-size:104px;margin-top:22px">Meet Clone Hero<br><span class="grad">Command Center</span></div>
+   <div class="lines" id="s2l" style="margin-top:34px">
+    <div class="ln" id="l0"><b style="background:#22c55e;box-shadow:0 0 18px #22c55e"></b>Your phone is now the command center.</div>
+    <div class="ln" id="l1"><b style="background:#eab308;box-shadow:0 0 18px #eab308"></b>Launch the game anywhere.</div>
+    <div class="ln" id="l2"><b style="background:#3b82f6;box-shadow:0 0 18px #3b82f6"></b>Drop any song. Play in minutes.</div>
+   </div>
+  </div>
+ </div>
+
+ <!-- ================= PHONE (shared s2/s3) ================= -->
+ <div class="phone" id="phone">
+  <div class="screen">
+   <div class="notch"></div>
+   <div class="ui">
+    <h2>Suno2CH Studio</h2>
+    <div class="sub">5-Fret Guitar Hero · Zero Open Notes</div>
+    <div class="dots"><i style="background:#22c55e"></i><i style="background:#ef4444"></i><i style="background:#eab308"></i><i style="background:#3b82f6"></i><i style="background:#f97316"></i></div>
+    <div class="badge">GPU Ready</div>
+    <!-- form view -->
+    <div id="formView">
+     <div class="ucard">
+      <div class="lbl">1. Upload MP3 / WAV from Phone</div>
+      <div class="dz" id="dz"><strong id="dzT">Tap to pick a Suno MP3 / WAV</strong><span>or share it straight from Suno</span></div>
+      <div class="lbl">2. Suno Song or Playlist Link</div>
+      <div class="inp" id="urlInp"><span id="urlTxt" style="color:#5d6b8a">https://suno.com/song/...</span><span id="caret" style="display:inline-block;width:2px;height:26px;background:#22d3ee;margin-left:2px"></span></div>
+      <div style="height:18px"></div>
+      <div class="lbl">Chart Density</div>
+      <div class="pills"><div class="pill">Chill</div><div class="pill on">Balanced</div><div class="pill">Shred</div></div>
+      <div style="height:18px"></div>
+      <div class="cta" id="cta">Chart &amp; Send to Clone Hero</div>
+     </div>
+    </div>
+    <!-- progress view -->
+    <div id="progView" style="position:absolute;left:26px;right:26px;top:250px">
+     <div class="ucard" style="margin-top:0">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+       <strong style="font-size:24px" id="progTitle">Auto-charting…</strong>
+       <span style="font-size:22px;font-weight:800;color:#22d3ee" id="pctTxt">0%</span>
+      </div>
+      <div class="pbar" style="margin-top:16px"><i id="pbar" style="width:0%"></i></div>
+      <div style="font-size:19px;color:#cbd5e1;margin-top:12px" id="progMsg">Sending to your local RTX GPU…</div>
+      <div class="hw" id="hw"><canvas id="hwc" width="780" height="660" style="width:390px;height:330px"></canvas></div>
+      <div class="difftabs"><div class="dt" id="d0">Easy</div><div class="dt" id="d1">Medium</div><div class="dt" id="d2">Hard</div><div class="dt" id="d3">Expert</div></div>
+     </div>
+    </div>
+   </div>
+  </div>
+ </div>
+
+ <!-- fret glow bars under phone -->
+ <div id="fbars" style="position:absolute"></div>
+
+ <!-- ================= SCENE 3 copy ================= -->
+ <div class="scene" id="s3">
+  <div class="copy" style="left:170px;top:250px;width:900px">
+   <div class="eyebrow" id="s3e" style="color:#eab308">Drop any song</div>
+   <div class="big" id="s3h" style="font-size:92px;margin-top:22px">GPU auto-charting<br><span class="grad">with Suno2CH v3</span></div>
+   <div class="lines" style="margin-top:30px">
+    <div class="ln step" id="st0"><b style="background:#22c55e;box-shadow:0 0 18px #22c55e"></b><span>Paste a Suno link or drop an MP3, right on your phone.</span></div>
+    <div class="ln step" id="st1"><b style="background:#ef4444;box-shadow:0 0 18px #ef4444"></b><span>Sent to your local RTX GPU running <strong>Fretformer&nbsp;3</strong>.</span></div>
+    <div class="ln step" id="st2"><b style="background:#3b82f6;box-shadow:0 0 18px #3b82f6"></b><span>All 4 native difficulties charted: Easy, Medium, Hard, Expert.</span></div>
+   </div>
+   <div id="cbadges" style="display:flex;flex-wrap:wrap;gap:16px;margin-top:50px;width:900px">
+    <div class="cbadge" id="cb0"><i style="background:#22c55e;box-shadow:0 0 16px #22c55e"></i>5-Fret GH Style</div>
+    <div class="cbadge" id="cb1"><i style="background:#eab308;box-shadow:0 0 16px #eab308"></i>Zero Open Notes</div>
+    <div class="cbadge" id="cb2"><i style="background:#3b82f6;box-shadow:0 0 16px #3b82f6"></i>Auto-Tuned Difficulty</div>
+   </div>
+  </div>
+ </div>
+
+ <!-- ================= SCENE 4 ================= -->
+ <div class="scene" id="s4">
+  <div style="position:absolute;top:90px;left:0;right:0;text-align:center">
+   <div class="eyebrow" id="s4e" style="color:#22c55e">Instant 3-device sync</div>
+   <div class="big" id="s4h" style="font-size:92px;margin-top:18px">Convert once. <span class="grad">Play on every screen.</span></div>
+  </div>
+  <svg id="spokes" width="1920" height="1080" style="position:absolute;inset:0"></svg>
+  <div class="hub" id="hub" style="left:810px;top:505px;width:300px;height:210px">
+   <svg viewBox="0 0 24 24" style="width:70px;height:70px;stroke:#c4b5fd;fill:none;stroke-width:1.5;stroke-linejoin:round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
+   <div style="font-size:32px;font-weight:800">Local RTX GPU</div>
+   <div style="font-size:21px;color:#c4b5fd;font-weight:600">Suno2CH v3 · Fretformer 3</div>
+  </div>
+  <div class="dev" id="dv0" style="left:110px;top:470px;width:420px;height:280px">
+   <svg class="ic" viewBox="0 0 24 24" style="width:110px;height:90px"><rect x="2" y="3" width="20" height="13" rx="1.5"/><path d="M8 20h8M12 16v4"/></svg>
+   <div class="nm" style="font-size:31px">Living Room TV / Desktop</div>
+   <div class="st" id="ds0">✓ Song synced</div>
+  </div>
+  <div class="dev" id="dv1" style="left:750px;top:775px;width:420px;height:270px"></div>
+  <div class="dev" id="dv2" style="left:1390px;top:470px;width:420px;height:280px">
+   <svg class="ic" viewBox="0 0 24 24" style="width:70px;height:100px"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10.5 18.5h3"/></svg>
+   <div class="nm">Android Phone</div>
+   <div class="st" id="ds2">✓ Song synced</div>
+  </div>
+  <div id="pk0" class="packet"></div><div id="pk1" class="packet"></div><div id="pk2" class="packet"></div>
+ </div>
+
+ <!-- ================= SCENE 5 ================= -->
+ <div class="scene" id="s5">
+  <div id="cmpWrap">
+   <div class="big" id="s5h" style="position:absolute;top:120px;left:0;right:0;text-align:center;font-size:84px">Then vs. <span class="grad">now.</span></div>
+   <div class="cmp" id="cmpA" style="left:160px;background:linear-gradient(160deg,rgba(239,68,68,.12),rgba(255,255,255,.02));border:1px solid rgba(239,68,68,.4)">
+    <h3 style="color:#fca5a5">Before</h3>
+    <ul>
+     <li><svg viewBox="0 0 24 24" stroke="#ef4444"><path d="M6 6l12 12M18 6L6 18"/></svg>Walk to the PC</li>
+     <li><svg viewBox="0 0 24 24" stroke="#ef4444"><path d="M6 6l12 12M18 6L6 18"/></svg>Forums &amp; manual charting</li>
+     <li><svg viewBox="0 0 24 24" stroke="#ef4444"><path d="M6 6l12 12M18 6L6 18"/></svg>Folders &amp; USB cables</li>
+    </ul>
+    <div style="margin-top:54px;font-size:44px;font-weight:800;color:#fecaca;letter-spacing:-.02em">Hours of charting &amp; copying</div>
+   </div>
+   <div id="vs" style="position:absolute;left:910px;top:490px;width:100px;height:100px;border-radius:50%;background:#0d111c;border:2px solid rgba(255,255,255,.18);display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:800;color:#cbd5e1">VS</div>
+   <div class="cmp" id="cmpB" style="left:1000px;background:linear-gradient(160deg,rgba(34,197,94,.14),rgba(59,130,246,.06));border:1px solid rgba(34,197,94,.5);box-shadow:0 0 80px rgba(34,197,94,.15)">
+    <h3 style="color:#86efac">Now</h3>
+    <ul>
+     <li><svg viewBox="0 0 24 24" stroke="#22c55e"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>Launch from your phone</li>
+     <li><svg viewBox="0 0 24 24" stroke="#22c55e"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>GPU auto-charting</li>
+     <li><svg viewBox="0 0 24 24" stroke="#22c55e"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>Auto-sync to 3 devices</li>
+    </ul>
+    <div style="margin-top:54px;font-size:44px;font-weight:800;letter-spacing:-.02em" class="grad">One link. One tap. Every device.</div>
+   </div>
+  </div>
+  <div id="endCard" style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center">
+   <div class="dots" id="ecDots" style="gap:22px;margin:0 0 44px"><i style="width:44px;height:44px"></i></div>
+   <div class="big" id="ecT" style="font-size:118px;text-align:center">Clone Hero <span class="grad">Command Center</span></div>
+   <div id="ecS" style="margin-top:30px;font-size:46px;font-weight:600;color:#cbd5e1;letter-spacing:.02em">Powered by <strong style="color:#fff">Suno2CH v3</strong></div>
+   <div id="ecG" style="display:flex;gap:54px;margin-top:80px"></div>
+   <div id="ecTag" style="margin-top:56px;font-size:34px;font-weight:600;color:#93a1be">One link. One tap. Every device.</div>
+  </div>
+ </div>
+
+ <div id="vig"></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const clamp=(x,a=0,b=1)=>Math.max(a,Math.min(b,x));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const seg=(t,a,b)=>clamp((t-a)/(b-a));
+const eo=x=>1-Math.pow(1-x,3);
+const eio=x=>x<.5?4*x*x*x:1-Math.pow(-2*x+2,3)/2;
+const eob=x=>{const c1=1.70158,c3=c1+1;return 1+c3*Math.pow(x-1,3)+c1*Math.pow(x-1,2)};
+const COL=['#22c55e','#ef4444','#eab308','#3b82f6','#f97316'];
+
+// Build laptop card (dv1) and end-card gems
+$('dv1').innerHTML='<svg class="ic" viewBox="0 0 24 24" style="width:110px;height:90px"><rect x="4" y="4" width="16" height="11" rx="1.2"/><path d="M2 18h20l-1.5-3h-17z"/></svg><div class="nm">Gaming Laptop</div><div class="st" id="ds1">✓ Song synced</div>';
+$('ecDots').innerHTML=COL.map(c=>'<i class="gem" style="width:40px;height:40px;background:'+c+';box-shadow:0 0 30px '+c+'"></i>').join('');
+$('ecG').innerHTML=COL.map((c,i)=>'<div class="gem" id="eg'+i+'" style="width:96px;height:96px;background:'+c+'"></div>').join('');
+// fret glow bars
+$('fbars').innerHTML=COL.map((c,i)=>'<div id="fb'+i+'" style="position:absolute;width:26px;border-radius:13px;background:linear-gradient(180deg,'+c+',transparent)"></div>').join('');
+// spokes
+(function(){
+ const pts=[[530,610],[960,775],[1390,610]]; const hub=[960,610];
+ let s='<defs><linearGradient id="sg" gradientUnits="userSpaceOnUse" x1="530" y1="610" x2="1390" y2="775"><stop offset="0" stop-color="#a78bfa"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs>';
+ pts.forEach((p,i)=>{s+='<path id="sp'+i+'" d="M'+hub[0]+' '+hub[1]+' L'+p[0]+' '+p[1]+'" stroke="url(#sg)" stroke-width="6" fill="none" stroke-linecap="round" opacity=".7"/>';});
+ $('spokes').innerHTML=s;
+ for(let i=0;i<3;i++){const el=$('sp'+i);const L=el.getTotalLength();el.style.strokeDasharray=L;el.dataset.len=L;}
+})();
+for(let i=0;i<3;i++){const p=$('pk'+i);p.style.cssText='position:absolute;width:120px;height:120px;border-radius:26px;background:linear-gradient(135deg,#7c5cff,#22d3ee);display:flex;align-items:center;justify-content:center;box-shadow:0 0 50px rgba(124,92,255,.8)';p.innerHTML='<svg viewBox="0 0 24 24" style="width:60px;height:60px;fill:none;stroke:#060914;stroke-width:2;stroke-linecap:round"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>';}
+
+function sceneVis(el,t,tin,tout,dy=40){
+ // returns opacity
+ const a=tin<0?1:eo(seg(t,tin,tin+.55));
+ const b=tout>90?0:eio(seg(t,tout,tout+.5));
+ const o=a*(1-b);
+ el.style.opacity=o;
+ const y=(1-a)*dy - b*dy*0.6;
+ el.style.transform='translateY('+y+'px)';
+ return o;
+}
+
+// fret highway
+const hwc=$('hwc'), hx=hwc.getContext('2d');
+let seed=7; const rnd=()=>{seed=(seed*16807)%2147483647;return seed/2147483647};
+const NOTES=[]; for(let i=0;i<90;i++){NOTES.push({lane:Math.floor(rnd()*5),pos:i*0.62+rnd()*0.25, chord:rnd()<0.18?Math.floor(rnd()*5):-1});}
+function drawHW(t,density){
+ hx.setTransform(2,0,0,2,0,0); hx.clearRect(0,0,390,330);
+ const W=390,H=330, top=0, bot=H;
+ // perspective lanes
+ const lanesX=(y)=>{const k=lerp(.42,1,y/H);return [W/2 + ([-2,-1,0,1,2][0])*62*k];};
+ const laneAt=(lane,y)=>{const k=lerp(.38,1.0,y/H);return W/2+(lane-2)*70*k;};
+ // board
+ hx.fillStyle='#080b14';
+ hx.beginPath();hx.moveTo(laneAt(-0.5,0),0);hx.lineTo(laneAt(4.5,0),0);hx.lineTo(laneAt(4.5,H),H);hx.lineTo(laneAt(-0.5,H),H);hx.closePath();hx.fill();
+ for(let l=0;l<=5;l++){hx.strokeStyle='rgba(255,255,255,.10)';hx.lineWidth=1.5;hx.beginPath();hx.moveTo(laneAt(l-0.5,0),0);hx.lineTo(laneAt(l-0.5,H),H);hx.stroke();}
+ const speed=1.25;
+ for(let j=0;j<14;j++){ // horizontal beat lines
+   const u=((j/14)+ (t*speed*0.35))%1; const y=Math.pow(u,1.8)*H;
+   hx.strokeStyle='rgba(255,255,255,'+(0.05+0.12*u)+')';hx.lineWidth=1.5;hx.beginPath();hx.moveTo(laneAt(-0.5,y),y);hx.lineTo(laneAt(4.5,y),y);hx.stroke();
+ }
+ const strike=H-46;
+ // strikers
+ for(let l=0;l<5;l++){const x=laneAt(l,strike);hx.beginPath();hx.arc(x,strike,22,0,7);hx.strokeStyle=COL[l];hx.lineWidth=4;hx.globalAlpha=.55;hx.stroke();hx.globalAlpha=1;}
+ const gem=(l,y,al)=>{const x=laneAt(l,y);const k=lerp(.45,1,y/H);const r=24*k;
+   hx.save();hx.globalAlpha=al;hx.shadowColor=COL[l];hx.shadowBlur=22*k;
+   const g=hx.createRadialGradient(x-r*.3,y-r*.35,r*.1,x,y,r);g.addColorStop(0,'#ffffff');g.addColorStop(.35,COL[l]);g.addColorStop(1,COL[l]);
+   hx.fillStyle=g;hx.beginPath();hx.ellipse(x,y,r,r*.72,0,0,7);hx.fill();hx.restore();};
+ const period=NOTES.length*0.62;
+ NOTES.forEach(n=>{
+   if(density==='easy' && (Math.round(n.pos/0.62)%2===1)) return;
+   if(density==='medium' && (Math.round(n.pos/0.62)%3===2)) return;
+   let u=((n.pos + t*speed*1.6)%period)/period*1.25 - 0.05;
+   if(u<0||u>1.02) return;
+   const y=Math.pow(u,1.7)*H;
+   const hit = y> strike-14;
+   gem(n.lane,y,hit?0.35:1);
+   if(n.chord>=0 && n.chord!==n.lane && density!=='easy') gem(n.chord,y,hit?0.35:1);
+   if(hit && y<strike+30){const x=laneAt(n.lane,strike);hx.save();hx.globalAlpha=.8*(1-(y-strike+14)/44);hx.fillStyle=COL[n.lane];hx.shadowColor=COL[n.lane];hx.shadowBlur=40;hx.beginPath();hx.arc(x,strike,30,0,7);hx.fill();hx.restore();}
+ });
+}
+
+window.render=(t)=>{
+ // background glows
+ const gl=(id,x,y,s,c,ph)=>{const e=$(id);e.style.left=(x+Math.sin(t*.35+ph)*90)+'px';e.style.top=(y+Math.cos(t*.27+ph)*60)+'px';e.style.width=s+'px';e.style.height=s+'px';e.style.background=c;};
+ gl('g1',-250,-300,1100,'rgba(124,92,255,.30)',0);
+ gl('g2',1200,350,1050,'rgba(34,211,238,.16)',2);
+ gl('g3',500,650,900,'rgba(239,68,68,.10)',4);
+
+ // ---------- Scene timing ----------
+ const S1o=sceneVis($('s1'),t,-1,4.75);
+ const S2o=sceneVis($('s2'),t,4.95,10.7);
+ const S3o=sceneVis($('s3'),t,10.9,17.7);
+ const S4o=sceneVis($('s4'),t,17.9,24.7);
+ const S5o=sceneVis($('s5'),t,24.9,99);
+
+ // ---------- Scene 1 ----------
+ if(S1o>0){
+  $('s1e').style.opacity=eo(seg(t,0.05,.5));
+  const h=eo(seg(t,0.15,.9)); $('s1h').style.opacity=h; $('s1h').style.transform='translateY('+(1-h)*30+'px) scale('+lerp(.96,1,h)+')';
+  for(let i=0;i<4;i++){
+   const p=$('p'+i); const a=seg(t,0.55+i*0.28,1.15+i*0.28); const e=eob(a);
+   p.style.opacity=clamp(a*1.6); p.style.transform='translateY('+(1-e)*120+'px) scale('+lerp(.9,1,e)+')';
+   const st=eio(seg(t,2.35+i*0.22,2.75+i*0.22));
+   const strike=p.querySelector('.strike'); strike.style.width='calc('+(st*100)+'% + '+(st*12)+'px)';
+   const x=p.querySelector('.x'); const xa=seg(t,2.6+i*0.22,2.95+i*0.22); x.style.opacity=clamp(xa*1.5); x.style.transform='scale('+lerp(.3,1,eob(xa))+')';
+   const dim=st; p.querySelector('.ttl').style.color='rgba(243,246,252,'+(1-dim*.45)+')';
+   p.style.filter='saturate('+(1-dim*.35)+')';
+  }
+ }
+
+ // ---------- Phone shared ----------
+ {
+  // phone enters in s2 from below-left, moves to right in s3, exits in s4
+  const pin=eob(seg(t,5.15,6.25));
+  const mv=eio(seg(t,10.75,11.75));
+  const pout=eio(seg(t,17.75,18.35));
+  const x=lerp(lerp(-560,250,pin),1230,mv);
+  const y=lerp(-10,-5,mv) + pout*40;
+  const sc=lerp(.88,.84,mv);
+  const ph=$('phone');
+  ph.style.left=x+'px'; ph.style.top=y+'px';
+  ph.style.transform='scale('+sc+') rotate('+lerp(-4,0,pin)+'deg)';
+  ph.style.transformOrigin='center center';
+  ph.style.opacity=clamp(seg(t,5.15,5.6))*(1-pout);
+  // glow bars
+  const fb=$('fbars');
+  for(let i=0;i<5;i++){const b=$('fb'+i); b.style.left=(x+235+(62+i*80-235)*sc-13)+'px'; b.style.top=(y+480+445*sc)+'px'; const pulse=.55+.45*Math.sin(t*4+i*.9); b.style.height=(40+70*pulse*clamp(pin))+'px'; b.style.opacity=(clamp(seg(t,5.6,6.3))*(1-pout))*(.5+.5*pulse); b.style.boxShadow='0 0 30px '+COL[i];}
+ }
+
+ // ---------- Scene 2 ----------
+ if(S2o>0){
+  const e=eo(seg(t,5.5,6.1)); $('s2e').style.opacity=e;
+  const h=eo(seg(t,5.65,6.5)); $('s2h').style.opacity=h; $('s2h').style.transform='translateX('+(1-h)*60+'px)';
+  for(let i=0;i<3;i++){const a=eo(seg(t,6.9+i*.45,7.5+i*.45));$('l'+i).style.opacity=a;$('l'+i).style.transform='translateX('+(1-a)*50+'px)';}
+ }
+ // phone content state
+ {
+  const prog=eio(seg(t,13.35,13.75));
+  $('formView').style.opacity=1-prog; $('formView').style.transform='translateY('+(-prog*30)+'px)';
+  $('progView').style.opacity=prog; $('progView').style.transform='translateY('+((1-prog)*30)+'px)';
+  // typing the suno link 11.3 -> 12.5
+  const txt='https://suno.com/song/your-track';
+  const n=Math.floor(seg(t,11.35,12.45)*txt.length);
+  const u=$('urlTxt');
+  if(n>0){u.textContent=txt.slice(0,n);u.style.color='#f3f6fc';}else{u.textContent='https://suno.com/song/...';u.style.color='#5d6b8a';}
+  $('caret').style.opacity=(t>11.1&&t<13.3&&Math.floor(t*3)%2===0)?1:0;
+  const inp=$('urlInp'); inp.style.borderColor = t>11.2&&t<13.3 ? '#7c5cff':'#24304a';
+  // CTA press at 13.1
+  const press=Math.sin(Math.PI*seg(t,13.0,13.35));
+  $('cta').style.transform='scale('+(1-press*.05)+')'; $('cta').style.filter='brightness('+(1+press*.25)+')';
+  // progress
+  const pp=eio(seg(t,13.8,17.0));
+  const pct=Math.round(pp*100);
+  $('pbar').style.width=pct+'%'; $('pctTxt').textContent=pct+'%';
+  let msg='Sending to your local RTX GPU…', title='Auto-charting…';
+  if(pct>=18&&pct<45) msg='Separating guitar stem…';
+  else if(pct>=45&&pct<80) msg='Fretformer 3: detecting beats & charting…';
+  else if(pct>=80&&pct<100) msg='Building Easy · Medium · Hard · Expert…';
+  else if(pct>=100){msg='Done · synced to all 3 devices';title='Chart ready';}
+  $('progMsg').textContent=msg; $('progTitle').textContent=title;
+  $('progMsg').style.color=pct>=100?'#86efac':'#cbd5e1';
+  const dens = pct<55?'easy':pct<72?'medium':pct<86?'hard':'expert';
+  drawHW(t,dens);
+  const th=[55,72,86,97];
+  for(let i=0;i<4;i++){const on=pct>=th[i];const d=$('d'+i);const c=COL[[0,2,3,4][i]];
+   d.style.background=on?c+'26':'#0b0f19'; d.style.borderColor=on?c:'#24304a'; d.style.color=on?'#fff':'#93a1be'; d.style.boxShadow=on?'0 0 22px '+c+'66':'none';}
+ }
+
+ // ---------- Scene 3 ----------
+ if(S3o>0){
+  const e=eo(seg(t,11.0,11.6)); $('s3e').style.opacity=e;
+  const h=eo(seg(t,11.1,11.9)); $('s3h').style.opacity=h; $('s3h').style.transform='translateX('+(1-h)*-60+'px)';
+  const starts=[11.5,13.5,15.3];
+  for(let i=0;i<3;i++){const a=eo(seg(t,starts[i],starts[i]+.55));const el=$('st'+i);el.style.opacity=a;el.style.transform='translateX('+(1-a)*-50+'px)';}
+  for(let i=0;i<3;i++){const a=seg(t,16.05+i*.28,16.5+i*.28);const el=$('cb'+i);el.style.opacity=clamp(a*1.5);el.style.transform='scale('+lerp(.7,1,eob(a))+') translateY('+(1-eo(a))*20+'px)';}
+ }
+
+ // ---------- Scene 4 ----------
+ if(S4o>0){
+  $('s4e').style.opacity=eo(seg(t,18.0,18.6));
+  const h=eo(seg(t,18.1,18.9));$('s4h').style.opacity=h;$('s4h').style.transform='translateY('+(1-h)*30+'px)';
+  const ha=seg(t,18.4,19.1);$('hub').style.opacity=clamp(ha*1.4);$('hub').style.transform='scale('+lerp(.7,1,eob(ha))+')';
+  $('hub').style.boxShadow='0 0 '+(60+25*Math.sin(t*3))+'px rgba(124,92,255,.45)';
+  // hub reposition: hub center ~ (960, 715)
+  const hubC=[960,610];
+  const devC=[[530,610],[960,775],[1390,610]];
+  // place dv1 properly
+  
+  for(let i=0;i<3;i++){
+   const a=seg(t,18.7+i*.15,19.4+i*.15);const d=$('dv'+i);
+   d.style.opacity=clamp(a*1.4);
+   const sp=$('sp'+i);const L=+sp.dataset.len;const dr=eio(seg(t,19.2+i*.12,20.0+i*.12));sp.style.strokeDashoffset=L*(1-dr);sp.style.opacity=.55*clamp(seg(t,19.2,19.5));
+   // packets travel 20.1 -> 21.6, repeat subtle pulse 22.4->23.6
+   let best=0;
+   const trips=[[20.1+i*.1,21.5+i*.1]];
+   let ppos=-1, pop=0;
+   trips.forEach(([a0,a1])=>{ if(t>=a0&&t<=a1+.25){const u=eio(seg(t,a0,a1));ppos=u;pop=clamp(seg(t,a0,a0+.2))*(1-seg(t,a1,a1+.25));} });
+   const pk=$('pk'+i);
+   if(ppos>=0){const px=lerp(hubC[0],devC[i][0],ppos), py=lerp(hubC[1],devC[i][1],ppos);pk.style.left=(px-60)+'px';pk.style.top=(py-60)+'px';pk.style.opacity=pop;pk.style.transform='scale('+(lerp(.6,1,clamp(ppos*3))*.8)+')';}
+   else pk.style.opacity=0;
+   const arrived = t>=21.5+i*.1;
+   const land=arrived?Math.sin(Math.PI*seg(t,21.5+i*.1,22.0+i*.1)):0;
+   d.style.transform='scale('+lerp(.85,1,eob(a))*(1+land*.04)+') translateY('+(1-eo(a))*40+'px)';
+   const col=COL[[1,2,0][i]];
+   d.style.borderColor=arrived?col+'aa':'rgba(255,255,255,.14)';
+   d.style.boxShadow=arrived?'0 0 '+(50+land*50)+'px '+col+'55, 0 30px 80px rgba(0,0,0,.5)':'0 30px 80px rgba(0,0,0,.5)';
+   $('ds'+i).style.opacity=eo(seg(t,21.55+i*.1,21.95+i*.1));
+  }
+  $('spokes').style.opacity=1;
+ } else { $('spokes').style.opacity=0; for(let i=0;i<3;i++)$('pk'+i).style.opacity=0; }
+
+ // ---------- Scene 5 ----------
+ if(S5o>0){
+  const cmpOut=eio(seg(t,27.6,28.2));
+  $('cmpWrap').style.opacity=1-cmpOut; $('cmpWrap').style.transform='scale('+lerp(1,.94,cmpOut)+')';
+  const h=eo(seg(t,25.0,25.7));$('s5h').style.opacity=h;
+  const a=eo(seg(t,25.2,25.9));$('cmpA').style.opacity=a;$('cmpA').style.transform='translateX('+(1-a)*-120+'px)';
+  const b=eo(seg(t,25.5,26.2));$('cmpB').style.opacity=b;$('cmpB').style.transform='translateX('+(1-b)*120+'px)';
+  const v=seg(t,25.9,26.4);$('vs').style.opacity=clamp(v*1.5);$('vs').style.transform='scale('+lerp(.4,1,eob(v))+')';
+  // end card
+  const ein=eo(seg(t,28.0,28.6));
+  $('endCard').style.opacity=ein;
+  const ts=eo(seg(t,28.1,28.8));$('ecT').style.transform='scale('+lerp(.9,1,ts)+')';$('ecT').style.opacity=ts;
+  $('ecS').style.opacity=eo(seg(t,28.6,29.3));
+  $('ecDots').style.opacity=eo(seg(t,28.05,28.65));
+  for(let i=0;i<5;i++){const g=$('eg'+i);const a2=seg(t,29.1+i*.1,29.6+i*.1);const pulse=1+.07*Math.max(0,Math.sin((t-29.6)*5.2 - i*.8));
+   g.style.opacity=clamp(a2*1.5);g.style.transform='translateY('+(1-eob(a2))*60+'px) scale('+(lerp(.5,1,eob(a2))*pulse)+')';
+   g.style.boxShadow='0 0 '+(30+40*pulse)+'px '+COL[i]+', inset 0 -6px 10px rgba(0,0,0,.35), inset 0 5px 8px rgba(255,255,255,.45)';}
+  $('ecTag').style.opacity=eo(seg(t,29.9,30.6));
+ }
+ // fade to black at very end
+};
+window.render(0);
+</script>
+</body></html>

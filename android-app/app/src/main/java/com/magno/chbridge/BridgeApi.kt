@@ -1,0 +1,352 @@
+package com.magno.chbridge
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class BridgeStatus(
+    val online: Boolean = false,
+    val wiitarthingRunning: Boolean = false,
+    val scrcpyRunning: Boolean = false,
+    val xinputCount: Int = 0,
+    val adbTarget: String = "",
+    val adbConnected: Boolean = false,
+    val audioOffset: Int? = null,
+    val videoOffset: Int? = null,
+    val error: String? = null
+)
+
+data class PcStatus(
+    val online: Boolean = false,
+    val hostname: String = "",
+    val wiitarthingRunning: Boolean = false,
+    val cloneHeroRunning: Boolean = false,
+    val xinputCount: Int = 0,
+    val audioOffset: Int? = null,
+    val videoOffset: Int? = null,
+    val songCount: Int = 0,
+    val scoreMtime: Double? = null,
+    val error: String? = null
+)
+
+data class SyncManifest(
+    val online: Boolean = false,
+    val hostname: String = "",
+    val scoreMtime: Double = 0.0,
+    val fileCount: Int = 0,
+    val songCount: Int = 0,
+    val phoneSongCount: Int? = null,
+    val error: String? = null
+)
+
+data class ActionResult(
+    val ok: Boolean,
+    val message: String,
+    val status: BridgeStatus? = null,
+    val pcStatus: PcStatus? = null
+)
+
+class BridgeApi {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val zipMediaType = "application/zip".toMediaType()
+
+    private fun cleanBase(baseUrl: String): String = baseUrl.trim().trimEnd('/')
+
+    private fun parseStatus(json: JSONObject): BridgeStatus {
+        val cal = json.optJSONObject("calibration")
+        val audio = if (cal != null && !cal.isNull("audio_offset")) cal.optInt("audio_offset") else null
+        val video = if (cal != null && !cal.isNull("video_offset")) cal.optInt("video_offset") else null
+        return BridgeStatus(
+            online = json.optBoolean("ok", true),
+            wiitarthingRunning = json.optBoolean("wiitarthing_running", false),
+            scrcpyRunning = json.optBoolean("scrcpy_running", false),
+            xinputCount = json.optInt("xinput_count", 0),
+            adbTarget = json.optString("adb_target", ""),
+            adbConnected = json.optBoolean("adb_connected", false),
+            audioOffset = audio,
+            videoOffset = video,
+            error = null
+        )
+    }
+
+    private fun parsePcStatus(json: JSONObject): PcStatus {
+        val cal = json.optJSONObject("calibration")
+        val audio = if (cal != null && !cal.isNull("audio_offset")) cal.optInt("audio_offset") else null
+        val video = if (cal != null && !cal.isNull("video_offset")) cal.optInt("video_offset") else null
+        val scoreMtime = if (!json.isNull("score_mtime")) json.optDouble("score_mtime") else null
+        return PcStatus(
+            online = json.optBoolean("ok", true),
+            hostname = json.optString("hostname", ""),
+            wiitarthingRunning = json.optBoolean("wiitarthing_running", false),
+            cloneHeroRunning = json.optBoolean("clone_hero_running", false),
+            xinputCount = json.optInt("xinput_count", 0),
+            audioOffset = audio,
+            videoOffset = video,
+            songCount = json.optInt("song_count", 0),
+            scoreMtime = scoreMtime,
+            error = null
+        )
+    }
+
+    suspend fun getStatus(baseUrl: String, phone: String): BridgeStatus = withContext(Dispatchers.IO) {
+        try {
+            val encodedPhone = URLEncoder.encode(phone.trim(), "UTF-8")
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}/status?phone=$encodedPhone")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext BridgeStatus(online = false, error = "HTTP ${resp.code}")
+                }
+                parseStatus(JSONObject(body))
+            }
+        } catch (e: Exception) {
+            BridgeStatus(online = false, error = e.message ?: "PC bridge unreachable")
+        }
+    }
+
+    suspend fun startBridge(baseUrl: String, phone: String): ActionResult = withContext(Dispatchers.IO) {
+        postJson(baseUrl, "/start", JSONObject().put("phone", phone.trim()), parsePhoneStatus = true)
+    }
+
+    suspend fun stopBridge(baseUrl: String, phone: String): ActionResult = withContext(Dispatchers.IO) {
+        postJson(
+            baseUrl,
+            "/stop",
+            JSONObject().put("phone", phone.trim()).put("stop_wiitarthing", false),
+            parsePhoneStatus = true
+        )
+    }
+
+    suspend fun syncWii(baseUrl: String): ActionResult = withContext(Dispatchers.IO) {
+        postJson(baseUrl, "/sync-wii", JSONObject())
+    }
+
+    suspend fun openControls(baseUrl: String, phone: String, delaySec: Double = 3.0): ActionResult =
+        withContext(Dispatchers.IO) {
+            postJson(
+                baseUrl,
+                "/open-controls",
+                JSONObject().put("phone", phone.trim()).put("delay_sec", delaySec)
+            )
+        }
+
+    suspend fun writeCalibration(
+        baseUrl: String,
+        phone: String,
+        audioOffset: Int,
+        videoOffset: Int
+    ): ActionResult = withContext(Dispatchers.IO) {
+        postJson(
+            baseUrl,
+            "/calibration",
+            JSONObject()
+                .put("phone", phone.trim())
+                .put("audio_offset", audioOffset)
+                .put("video_offset", videoOffset)
+        )
+    }
+
+    suspend fun getPcStatus(baseUrl: String): PcStatus = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}/pc/status")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext PcStatus(online = false, error = "HTTP ${resp.code}")
+                }
+                parsePcStatus(JSONObject(body))
+            }
+        } catch (e: Exception) {
+            PcStatus(online = false, error = e.message ?: "PC unreachable")
+        }
+    }
+
+    suspend fun startPc(baseUrl: String): ActionResult = withContext(Dispatchers.IO) {
+        postJson(baseUrl, "/pc/start", JSONObject(), parsePcStatusObj = true)
+    }
+
+    suspend fun stopPc(baseUrl: String): ActionResult = withContext(Dispatchers.IO) {
+        postJson(baseUrl, "/pc/stop", JSONObject().put("stop_wiitarthing", false), parsePcStatusObj = true)
+    }
+
+    suspend fun openPcControls(baseUrl: String): ActionResult = withContext(Dispatchers.IO) {
+        postJson(baseUrl, "/pc/open-controls", JSONObject().put("delay_sec", 0.5))
+    }
+
+    suspend fun writePcCalibration(
+        baseUrl: String,
+        audioOffset: Int,
+        videoOffset: Int
+    ): ActionResult = withContext(Dispatchers.IO) {
+        postJson(
+            baseUrl,
+            "/pc/calibration",
+            JSONObject()
+                .put("audio_offset", audioOffset)
+                .put("video_offset", videoOffset)
+        )
+    }
+
+    suspend fun getSyncManifest(baseUrl: String, phone: String? = null): SyncManifest = withContext(Dispatchers.IO) {
+        try {
+            val suffix = if (!phone.isNullOrBlank()) {
+                "?phone=${URLEncoder.encode(phone.trim(), "UTF-8")}"
+            } else ""
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}/sync/manifest$suffix")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext SyncManifest(online = false, error = "HTTP ${resp.code}")
+                }
+                val obj = JSONObject(body)
+                val phoneObj = obj.optJSONObject("phone")
+                val phoneSongs = if (phoneObj != null && !phoneObj.isNull("song_count")) {
+                    phoneObj.optInt("song_count")
+                } else null
+                SyncManifest(
+                    online = obj.optBoolean("ok", true),
+                    hostname = obj.optString("hostname", ""),
+                    scoreMtime = obj.optDouble("score_mtime", 0.0),
+                    fileCount = obj.optInt("file_count", 0),
+                    songCount = obj.optInt("song_count", 0),
+                    phoneSongCount = phoneSongs
+                )
+            }
+        } catch (e: Exception) {
+            SyncManifest(online = false, error = e.message ?: "Offline")
+        }
+    }
+
+    private fun downloadBundle(baseUrl: String): ByteArray? {
+        return try {
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}/sync/bundle")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.bytes()
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun uploadBundle(baseUrl: String, bundle: ByteArray): Pair<Boolean, String> {
+        return try {
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}/sync/apply-bundle")
+                .post(bundle.toRequestBody(zipMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(body) }.getOrNull()
+                val ok = resp.isSuccessful && (obj?.optBoolean("ok", true) ?: true)
+                val msg = obj?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: obj?.optString("error")?.takeIf { it.isNotBlank() }
+                    ?: if (ok) "Applied" else "HTTP ${resp.code}"
+                Pair(ok, msg)
+            }
+        } catch (e: Exception) {
+            Pair(false, e.message ?: "Upload failed")
+        }
+    }
+
+    suspend fun smartSyncAll(
+        desktopUrl: String,
+        msiUrl: String,
+        phoneAddr: String
+    ): ActionResult = withContext(Dispatchers.IO) {
+        val dMan = getSyncManifest(desktopUrl)
+        val mMan = getSyncManifest(msiUrl)
+
+        if (!dMan.online && !mMan.online) {
+            return@withContext ActionResult(false, "Both Desktop and MSI are offline — cannot sync.")
+        }
+
+        val notes = mutableListOf<String>()
+        var allOk = true
+
+        if (dMan.online && mMan.online) {
+            val msiNewer = mMan.scoreMtime > dMan.scoreMtime + 1.0
+            val srcUrl = if (msiNewer) msiUrl else desktopUrl
+            val dstUrl = if (msiNewer) desktopUrl else msiUrl
+            val dirLabel = if (msiNewer) "MSI -> Desktop" else "Desktop -> MSI"
+            val bundle = downloadBundle(srcUrl)
+            if (bundle != null && bundle.isNotEmpty()) {
+                val (ok, msg) = uploadBundle(dstUrl, bundle)
+                if (!ok) allOk = false
+                notes.add("$dirLabel: $msg")
+            } else {
+                allOk = false
+                notes.add("$dirLabel: failed to read bundle")
+            }
+        } else if (dMan.online) {
+            notes.add("MSI offline (skipped)")
+        } else {
+            notes.add("Desktop offline (skipped)")
+        }
+
+        if (dMan.online && phoneAddr.isNotBlank()) {
+            val phoneRes = postJson(
+                desktopUrl,
+                "/sync/push-peer",
+                JSONObject()
+                    .put("push_phone", true)
+                    .put("phone", phoneAddr.trim())
+            )
+            if (!phoneRes.ok) allOk = false
+            notes.add("Phone: ${phoneRes.message}")
+        }
+
+        ActionResult(allOk, notes.joinToString(" • "))
+    }
+
+    private fun postJson(
+        baseUrl: String,
+        path: String,
+        payload: JSONObject,
+        parsePhoneStatus: Boolean = false,
+        parsePcStatusObj: Boolean = false
+    ): ActionResult {
+        return try {
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}$path")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(body) }.getOrNull()
+                val ok = resp.isSuccessful && (obj?.optBoolean("ok", true) ?: true)
+                val msg = obj?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: obj?.optString("error")?.takeIf { it.isNotBlank() }
+                    ?: if (ok) "Done" else "HTTP ${resp.code}"
+                val status = if (parsePhoneStatus && obj != null) parseStatus(obj) else null
+                val pcStatus = if (parsePcStatusObj && obj != null) parsePcStatus(obj) else null
+                ActionResult(ok = ok, message = msg, status = status, pcStatus = pcStatus)
+            }
+        } catch (e: Exception) {
+            ActionResult(ok = false, message = e.message ?: "Request failed")
+        }
+    }
+}
