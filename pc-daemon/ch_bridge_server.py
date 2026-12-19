@@ -18,8 +18,10 @@ import ipaddress
 import io
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -52,6 +54,8 @@ DEFAULT_PHONE = os.environ.get("CH_BRIDGE_PHONE", "").strip()
 PORT = 18770
 APP_VERSION = "2.4.0"
 MAX_BUNDLE_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
+MAX_UNZIPPED_BUNDLE_BYTES = 100 * 1024 * 1024  # 100 MB extracted safety cap
+BRIDGE_AUTH_TOKEN = os.environ.get("CH_BRIDGE_TOKEN", "").strip()
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
@@ -115,9 +119,7 @@ def setup_logging() -> logging.Logger:
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     try:
         LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
-            LOG_FILE.write_text("", encoding="utf-8")
-        fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        fh = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
         fh.setFormatter(fmt)
         logger.addHandler(fh)
     except Exception:
@@ -137,22 +139,32 @@ _song_count_cache: dict[str, Any] = {"ts": 0.0, "count": 0}
 
 
 def load_state() -> dict[str, Any]:
-    try:
-        if STATE_FILE.exists():
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except Exception as exc:
-        log.warning("Failed to load state: %s", exc)
+    with _state_lock:
+        try:
+            if STATE_FILE.exists():
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception as exc:
+            log.warning("Failed to load state: %s", exc)
     return {"phone": DEFAULT_PHONE}
 
 
 def save_state(state: dict[str, Any]) -> None:
-    try:
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    except Exception as exc:
-        log.warning("Failed to save state: %s", exc)
+    with _state_lock:
+        try:
+            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".daemon_state_", suffix=".tmp", dir=str(STATE_FILE.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(state, indent=2))
+                os.replace(tmp_path, STATE_FILE)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
+        except Exception as exc:
+            log.warning("Failed to save state: %s", exc)
 
 
 def get_target_phone(requested: Optional[str] = None) -> str:
@@ -485,9 +497,10 @@ def count_phone_songs(phone: str) -> Optional[int]:
     if not ADB_EXE.exists() or not adb_is_connected(phone):
         return None
     try:
+        remote_songs = shlex.quote(f"{REMOTE_CH_DIR}/Songs")
         cmd = [
             str(ADB_EXE), "-s", phone, "shell",
-            f"find '{REMOTE_CH_DIR}/Songs' -type f \\( -iname 'song.ini' -o -iname '*.sng' \\) 2>/dev/null | wc -l",
+            f"find {remote_songs} -type f \\( -iname 'song.ini' -o -iname '*.sng' \\) 2>/dev/null | wc -l",
         ]
         res = _run_hidden(cmd, timeout=12.0)
         if res.returncode == 0:
@@ -864,6 +877,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
     backup_dir = SYNC_BACKUPS_DIR / ts
     applied: list[str] = []
 
+    total_bytes = 0
     try:
         with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
             for info in zf.infolist():
@@ -877,6 +891,17 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                     rel = safe[len("Documents/"):]
                     dst = ch_docs / rel
 
+                buf = bytearray()
+                with zf.open(info) as srcf:
+                    while True:
+                        chunk = srcf.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_UNZIPPED_BUNDLE_BYTES:
+                            return {"ok": False, "error": "Extracted bundle exceeds size limit"}
+                        buf += chunk
+
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if dst.exists() and dst.is_file():
                     b_dst = backup_dir / safe
@@ -884,8 +909,15 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                     shutil.copy2(dst, b_dst)
                     shutil.copy2(dst, dst.with_suffix(dst.suffix + ".bak"))
 
-                data = zf.read(info.filename)
-                dst.write_bytes(data)
+                fd, tmp_path = tempfile.mkstemp(prefix=".chsync_", suffix=".tmp", dir=str(dst.parent))
+                try:
+                    with os.fdopen(fd, "wb") as out_f:
+                        out_f.write(buf)
+                    os.replace(tmp_path, dst)
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                    raise
                 applied.append(safe)
     except zipfile.BadZipFile:
         return {"ok": False, "error": "Invalid zip bundle"}
@@ -914,10 +946,12 @@ def push_docs_to_phone(phone: str) -> tuple[bool, str]:
     ch_docs = get_pc_ch_docs()
     pushed: list[str] = []
     # Backup profiles.ini on phone before overwriting
+    remote_prof = shlex.quote(f"{REMOTE_CH_DIR}/profiles.ini")
+    remote_prof_bak = shlex.quote(f"{REMOTE_CH_DIR}/profiles.ini.bak")
     _run_hidden(
         [
             str(ADB_EXE), "-s", phone, "shell",
-            f"if [ -f '{REMOTE_CH_DIR}/profiles.ini' ]; then cp '{REMOTE_CH_DIR}/profiles.ini' '{REMOTE_CH_DIR}/profiles.ini.bak'; fi",
+            f"if [ -f {remote_prof} ]; then cp {remote_prof} {remote_prof_bak}; fi",
         ],
         timeout=6.0,
     )
@@ -931,13 +965,13 @@ def push_docs_to_phone(phone: str) -> tuple[bool, str]:
     for sub in ("Setlists", "Custom"):
         sdir = ch_docs / sub
         if sdir.exists():
-            _run_hidden([str(ADB_EXE), "-s", phone, "shell", f"mkdir -p '{REMOTE_CH_DIR}/{sub}'"], timeout=6.0)
+            _run_hidden([str(ADB_EXE), "-s", phone, "shell", f"mkdir -p {shlex.quote(f'{REMOTE_CH_DIR}/{sub}')}"], timeout=6.0)
             for item in sorted(sdir.rglob("*")):
                 if item.is_file():
                     rel = item.relative_to(sdir).as_posix()
                     remote_dst = f"{REMOTE_CH_DIR}/{sub}/{rel}"
                     remote_parent = os.path.dirname(remote_dst)
-                    _run_hidden([str(ADB_EXE), "-s", phone, "shell", f"mkdir -p '{remote_parent}'"], timeout=5.0)
+                    _run_hidden([str(ADB_EXE), "-s", phone, "shell", f"mkdir -p {shlex.quote(remote_parent)}"], timeout=5.0)
                     res = _run_hidden([str(ADB_EXE), "-s", phone, "push", str(item), remote_dst], timeout=10.0)
                     if res.returncode == 0:
                         pushed.append(f"{sub}/{rel}")
@@ -1043,7 +1077,11 @@ def proxy_suno(handler, method: str) -> None:
     try:
         length = int(handler.headers.get("Content-Length") or "0")
     except ValueError:
-        length = 0
+        handler._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
+        return
+    if length < 0:
+        handler._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
+        return
     if length > SUNO_PROXY_MAX_BODY:
         handler._send_json(413, {"ok": False, "error": "Upload too large (max 120 MB)"})
         return
@@ -1065,7 +1103,8 @@ def proxy_suno(handler, method: str) -> None:
     headers = {k: v for k, v in handler.headers.items() if k.lower() not in _HOP_HEADERS}
     if body is not None:
         headers["Content-Length"] = str(len(body))
-    conn = http.client.HTTPConnection(*SUNO2CH_UPSTREAM, timeout=900)
+    upstream_timeout = 900 if method in ("POST", "PUT") else 30
+    conn = http.client.HTTPConnection(*SUNO2CH_UPSTREAM, timeout=upstream_timeout)
     try:
         conn.request(method, upstream_path, body=body, headers=headers)
         resp = conn.getresponse()
@@ -1506,9 +1545,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_raw_body(self, max_len: int = 65536) -> bytes:
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0 or length > max_len:
+    def _authorized(self) -> bool:
+        if not BRIDGE_AUTH_TOKEN:
+            return True
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth == f"Bearer {BRIDGE_AUTH_TOKEN}":
+            return True
+        self._send_json(401, {"ok": False, "error": "Unauthorized"})
+        return False
+
+    def _read_raw_body(self, max_len: int = 65536) -> Optional[bytes]:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            return None
+        if length < 0 or length > max_len:
+            return None
+        if length == 0:
             return b""
         return self.rfile.read(length)
 
@@ -1522,7 +1575,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def do_HEAD(self) -> None:
+        if _is_suno_path(urlparse(self.path).path):
+            proxy_suno(self, "HEAD")
+            return
+        self._send_json(404, {"ok": False, "error": "Not found"})
+
     def do_DELETE(self) -> None:
+        if not self._authorized():
+            return
         if _is_suno_path(urlparse(self.path).path):
             proxy_suno(self, "DELETE")
             return
@@ -1531,8 +1592,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -1627,6 +1688,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:
+        if not self._authorized():
+            return
         if _is_suno_path(urlparse(self.path).path):
             proxy_suno(self, "POST")
             return
@@ -1636,6 +1699,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if parsed.path == "/sync/apply-bundle":
             ctype = (self.headers.get("Content-Type") or "").lower()
             raw = self._read_raw_body(MAX_BUNDLE_BYTES)
+            if raw is None:
+                self._send_json(413, {"ok": False, "error": "Bundle too large or invalid Content-Length"})
+                return
             if not raw:
                 self._send_json(400, {"ok": False, "error": "Empty bundle body"})
                 return
@@ -1771,12 +1837,18 @@ class BridgeHandler(BaseHTTPRequestHandler):
             all_ok = True
 
             local_manifest = build_sync_manifest()
-            local_score_mtime = float(local_manifest.get("score_mtime") or 0.0)
+            local_newest = max(
+                float(local_manifest.get("score_mtime") or 0.0),
+                float(local_manifest.get("newest_mtime") or 0.0),
+            )
 
             if peer_url:
                 peer_manifest = fetch_peer_manifest(peer_url) if smart else None
-                peer_score_mtime = float((peer_manifest or {}).get("score_mtime") or 0.0)
-                if smart and peer_manifest and peer_score_mtime > local_score_mtime + 1.0:
+                peer_newest = max(
+                    float((peer_manifest or {}).get("score_mtime") or 0.0),
+                    float((peer_manifest or {}).get("newest_mtime") or 0.0),
+                )
+                if smart and peer_manifest and peer_newest > local_newest + 1.0:
                     # Peer has newer scores — pull from peer onto this PC first
                     peer_bundle = fetch_peer_bundle(peer_url)
                     if peer_bundle:

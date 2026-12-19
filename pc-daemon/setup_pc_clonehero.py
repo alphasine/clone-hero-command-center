@@ -51,6 +51,17 @@ def download(url: str, dest: Path, min_bytes: int = 100_000) -> bool:
     return True
 
 
+def safe_extract_zip(zf: zipfile.ZipFile, target: Path) -> None:
+    root = target.resolve()
+    for info in zf.infolist():
+        dest = (root / info.filename).resolve()
+        try:
+            dest.relative_to(root)
+        except ValueError:
+            raise RuntimeError(f"Unsafe path in zip archive: {info.filename}")
+        zf.extract(info, root)
+
+
 def find_exe(root: Path, filename: str) -> Path | None:
     if not root.exists():
         return None
@@ -136,7 +147,7 @@ def main() -> None:
         ch_zip = INSTALLERS / "CloneHero-Win-x64.zip"
         download(URLS["clone_hero"], ch_zip, min_bytes=50_000_000)
         with zipfile.ZipFile(ch_zip, "r") as zf:
-            zf.extractall(CH_DIR)
+            safe_extract_zip(zf, CH_DIR)
         flatten_if_single_subdir(CH_DIR, "Clone Hero.exe")
         ch_exe = find_exe(CH_DIR, "Clone Hero.exe")
     report["clone_hero_exe"] = str(ch_exe) if ch_exe else None
@@ -147,7 +158,7 @@ def main() -> None:
         wii_zip = INSTALLERS / "WiitarThing_v2_7_0_6.zip"
         download(URLS["wiitarthing"], wii_zip, min_bytes=100_000)
         with zipfile.ZipFile(wii_zip, "r") as zf:
-            zf.extractall(WIITAR_DIR)
+            safe_extract_zip(zf, WIITAR_DIR)
         wii_exe = find_exe(WIITAR_DIR, "WiitarThing.exe")
     report["wiitarthing_exe"] = str(wii_exe) if wii_exe else None
 
@@ -222,7 +233,8 @@ def main() -> None:
         f'WshShell.Run """{pythonw}"" ""{BASE / "ch_bridge_server.py"}""", 0, False\r\n'
     )
     vbs_base = BASE / "Start_CH_Bridge_Daemon.vbs"
-    vbs_base.write_text(vbs_content, encoding="utf-8")
+    if not vbs_base.exists():
+        vbs_base.write_text(vbs_content, encoding="utf-8")
     startup_dir = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     if startup_dir.exists():
         (startup_dir / "Start_CH_Bridge_Daemon.vbs").write_text(vbs_content, encoding="utf-8")

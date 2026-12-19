@@ -1426,12 +1426,18 @@ def chart_song(
         else:
             folder_name = sanitize_filename(f"{meta.artist} - {meta.title}")
         song_dir = output_root / folder_name
+        song_dir_existed = song_dir.exists()
         song_dir.mkdir(parents=True, exist_ok=True)
 
         use_autochart = (engine in ("auto", "autochart", "v3")) and autochart_available() and cached_stems_dir is None
         if use_autochart:
             report("separating", 18, "Running Fretformer 3 (Melsplit + Diffusion Beats + 4 Difficulties)...")
-            ac_res = _run_autochart_v3(mix_wav, song_dir / "notes.chart", meta, report)
+            try:
+                ac_res = _run_autochart_v3(mix_wav, song_dir / "notes.chart", meta, report)
+            except Exception:
+                if not song_dir_existed and song_dir.exists():
+                    shutil.rmtree(song_dir, ignore_errors=True)
+                raise
             _rewrite_chart_song_header(song_dir / "notes.chart", meta, has_guitar_ogg=False)
             info = sf.info(str(mix_wav))
             duration_sec = float(info.frames) / float(info.samplerate)
@@ -1444,15 +1450,7 @@ def chart_song(
             stale_gtr = song_dir / "guitar.ogg"
             if stale_gtr.exists():
                 stale_gtr.unlink()
-            has_cover = (song_dir / "album.png").exists()
-            if cover_src and cover_src.exists():
-                try:
-                    from PIL import Image
-                    with Image.open(cover_src) as im:
-                        im.convert("RGB").resize((512, 512)).save(song_dir / "album.png", "PNG")
-                    has_cover = True
-                except Exception:
-                    pass
+            has_cover = save_square_album_art(cover_src, song_dir / "album.png") or (song_dir / "album.png").exists()
             elapsed = round(time.time() - t_start, 2)
             report("done", 100, f"Charted '{meta.title}' with Fretformer 3 in {elapsed}s!")
             return {
@@ -1502,17 +1500,14 @@ def chart_song(
                 clusters, tempo_map, diff, density=density, p_low=p_low, p_high=p_high
             )
 
-        if meta.album and meta.album != "Suno Originals" and meta.album.lower() != meta.title.lower():
-            folder_name = sanitize_filename(f"{meta.album} - {meta.title}")
-        else:
-            folder_name = sanitize_filename(f"{meta.artist} - {meta.title}")
-        song_dir = output_root / folder_name
-        song_dir.mkdir(parents=True, exist_ok=True)
-
         report("packaging", 90, "Encoding guitar.ogg + song.ogg and writing notes.chart...")
         write_notes_chart(song_dir / "notes.chart", meta, tempo_map, sections, diff_tracks)
         expert_nps = len(diff_tracks["ExpertSingle"][0]) / max(1.0, duration_sec)
-        write_song_ini(song_dir / "song.ini", meta, duration_sec, preview_ms, expert_nps)
+        write_song_ini(
+            song_dir / "song.ini", meta, duration_sec, preview_ms, expert_nps,
+            charter_label="Suno2CH v2",
+            loading_phrase="Charted by Suno2CH v2 · 5-fret Guitar Hero",
+        )
         encode_ogg(Path(stem_info["guitar_wav"]), song_dir / "guitar.ogg", quality=5)
         encode_ogg(Path(stem_info["backing_wav"]), song_dir / "song.ogg", quality=5)
         has_cover = save_square_album_art(cover_src, song_dir / "album.png")

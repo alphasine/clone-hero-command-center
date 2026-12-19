@@ -40,8 +40,11 @@ if ($UseUv) {
     $Py = Join-Path $VenvDir "Scripts\python.exe"
     uv pip install --python $Py --extra-index-url $TorchIndex torch torchaudio demucs librosa scipy soundfile pillow fastapi uvicorn python-multipart httpx basic-pitch onnxruntime
 } else {
-    $PyCmd = if (Get-Command py -ErrorAction SilentlyContinue) { "py -3.11" } else { "python" }
-    Invoke-Expression "$PyCmd -m venv `"$VenvDir`""
+    if (Get-Command py -ErrorAction SilentlyContinue) {
+        & py -3.11 -m venv $VenvDir
+    } else {
+        & python -m venv $VenvDir
+    }
     $Py = Join-Path $VenvDir "Scripts\python.exe"
     & $Py -m pip install --upgrade pip
     & $Py -m pip install --extra-index-url $TorchIndex torch torchaudio demucs librosa scipy soundfile pillow fastapi uvicorn python-multipart httpx basic-pitch onnxruntime

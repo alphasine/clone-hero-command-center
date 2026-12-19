@@ -39,6 +39,7 @@ data class SyncManifest(
     val online: Boolean = false,
     val hostname: String = "",
     val scoreMtime: Double = 0.0,
+    val newestMtime: Double = 0.0,
     val fileCount: Int = 0,
     val songCount: Int = 0,
     val phoneSongCount: Int? = null,
@@ -63,6 +64,12 @@ class BridgeApi {
     private val zipMediaType = "application/zip".toMediaType()
 
     private fun cleanBase(baseUrl: String): String = baseUrl.trim().trimEnd('/')
+
+    fun isConfiguredUrl(baseUrl: String): Boolean {
+        val b = cleanBase(baseUrl)
+        return b.isNotBlank() && !b.contains("<") && !b.contains(">") &&
+            (b.startsWith("http://") || b.startsWith("https://"))
+    }
 
     private fun parseStatus(json: JSONObject): BridgeStatus {
         val cal = json.optJSONObject("calibration")
@@ -101,6 +108,7 @@ class BridgeApi {
     }
 
     suspend fun getStatus(baseUrl: String, phone: String): BridgeStatus = withContext(Dispatchers.IO) {
+        if (!isConfiguredUrl(baseUrl)) return@withContext BridgeStatus(online = false, error = "Not configured")
         try {
             val encodedPhone = URLEncoder.encode(phone.trim(), "UTF-8")
             val req = Request.Builder()
@@ -162,6 +170,7 @@ class BridgeApi {
     }
 
     suspend fun getPcStatus(baseUrl: String): PcStatus = withContext(Dispatchers.IO) {
+        if (!isConfiguredUrl(baseUrl)) return@withContext PcStatus(online = false, error = "Not configured")
         try {
             val req = Request.Builder()
                 .url("${cleanBase(baseUrl)}/pc/status")
@@ -206,6 +215,7 @@ class BridgeApi {
     }
 
     suspend fun getSyncManifest(baseUrl: String, phone: String? = null): SyncManifest = withContext(Dispatchers.IO) {
+        if (!isConfiguredUrl(baseUrl)) return@withContext SyncManifest(online = false, error = "Not configured")
         try {
             val suffix = if (!phone.isNullOrBlank()) {
                 "?phone=${URLEncoder.encode(phone.trim(), "UTF-8")}"
@@ -228,6 +238,7 @@ class BridgeApi {
                     online = obj.optBoolean("ok", true),
                     hostname = obj.optString("hostname", ""),
                     scoreMtime = obj.optDouble("score_mtime", 0.0),
+                    newestMtime = obj.optDouble("newest_mtime", 0.0),
                     fileCount = obj.optInt("file_count", 0),
                     songCount = obj.optInt("song_count", 0),
                     phoneSongCount = phoneSongs
@@ -288,7 +299,9 @@ class BridgeApi {
         var allOk = true
 
         if (dMan.online && mMan.online) {
-            val msiNewer = mMan.scoreMtime > dMan.scoreMtime + 1.0
+            val msiTime = maxOf(mMan.scoreMtime, mMan.newestMtime)
+            val desktopTime = maxOf(dMan.scoreMtime, dMan.newestMtime)
+            val msiNewer = msiTime > desktopTime + 1.0
             val srcUrl = if (msiNewer) msiUrl else desktopUrl
             val dstUrl = if (msiNewer) desktopUrl else msiUrl
             val dirLabel = if (msiNewer) "MSI -> Desktop" else "Desktop -> MSI"
@@ -307,9 +320,14 @@ class BridgeApi {
             notes.add("Desktop offline (skipped)")
         }
 
-        if (dMan.online && phoneAddr.isNotBlank()) {
+        val phoneHostUrl = when {
+            dMan.online -> desktopUrl
+            mMan.online -> msiUrl
+            else -> null
+        }
+        if (phoneHostUrl != null && phoneAddr.isNotBlank()) {
             val phoneRes = postJson(
-                desktopUrl,
+                phoneHostUrl,
                 "/sync/push-peer",
                 JSONObject()
                     .put("push_phone", true)

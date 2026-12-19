@@ -8,6 +8,7 @@ import sys
 import configparser
 import json
 import os
+import shlex
 import shutil
 import socket
 import threading
@@ -17,7 +18,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-import torch
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,8 +42,30 @@ UPLOAD_CACHE_DIR = Path(os.environ.get("SUNO2CH_UPLOAD_DIR", str(Path(__file__).
 BRIDGE_STATUS_URL = os.environ.get("CH_BRIDGE_URL", "http://127.0.0.1:18770/status")
 UI_HTML_PATH = Path(__file__).parent / "mobile_ui.html"
 
+MAX_UPLOAD_BYTES = 120 * 1024 * 1024
+MAX_UNZIPPED_BYTES = 200 * 1024 * 1024
+MAX_JOBS_RETAINED = 100
+
 SONGS_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _is_within_dir(target: Path, root: Path) -> bool:
+    try:
+        target.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _torch_device_info() -> tuple[str, Optional[str]]:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "cuda", torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+    return "cpu", None
 
 app = FastAPI(title="Suno2CH Phone Studio", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -98,6 +120,7 @@ def _run_chart_job(
                         u, SONGS_DIR, artist_override=artist, album_override=album,
                         density=density, progress_cb=sub_cb,
                     )
+                    res["validation"] = validate_chart.validate_package(Path(res["song_dir"]))
                     try:
                         res["sync"] = sync_song(res["folder_name"])
                     except Exception as sync_exc:
@@ -177,13 +200,14 @@ def _list_charted_songs() -> list[dict[str, Any]]:
 
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
+    dev, gpu_name = _torch_device_info()
     return {
         "ok": True,
         "hostname": socket.gethostname(),
         "port": PORT,
         "songs_dir": str(SONGS_DIR),
-        "device": "cuda" if torch.cuda.is_available() else "cpu",
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "device": dev,
+        "gpu_name": gpu_name,
         "bridge_online": _check_bridge_online(),
         "song_count": len(_list_charted_songs()),
         "engine": "v3-fretformer3" if suno2ch.autochart_available() else "v2-python",
@@ -198,17 +222,16 @@ def api_songs() -> dict[str, Any]:
 
 @app.get("/api/songs/{folder}/cover")
 def api_song_cover(folder: str):
-    target = (SONGS_DIR / folder / "album.png").resolve()
-    if not str(target).startswith(str(SONGS_DIR.resolve())) or not target.exists():
+    song_dir = _safe_song_dir(folder)
+    target = (song_dir / "album.png").resolve()
+    if not _is_within_dir(target, SONGS_DIR) or not target.exists():
         raise HTTPException(status_code=404, detail="Cover not found")
     return FileResponse(target, media_type="image/png")
 
 
 @app.delete("/api/songs/{folder}")
 def api_delete_song(folder: str) -> dict[str, Any]:
-    target = (SONGS_DIR / folder).resolve()
-    if not str(target).startswith(str(SONGS_DIR.resolve())) or target == SONGS_DIR.resolve():
-        raise HTTPException(status_code=400, detail="Invalid folder")
+    target = _safe_song_dir(folder)
     if not target.exists():
         raise HTTPException(status_code=404, detail="Song not found")
     shutil.rmtree(target)
@@ -239,8 +262,20 @@ async def api_chart(
         if ext not in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"):
             raise HTTPException(status_code=400, detail=f"Unsupported audio format: {ext}")
         saved = UPLOAD_CACHE_DIR / f"{uuid.uuid4().hex}{ext}"
-        with open(saved, "wb") as out:
-            shutil.copyfileobj(file.file, out)
+        written = 0
+        try:
+            with open(saved, "wb") as out:
+                while True:
+                    chunk = file.file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="Upload too large (max 120 MB)")
+                    out.write(chunk)
+        except Exception:
+            saved.unlink(missing_ok=True)
+            raise
         source = str(saved)
         cleanup_path = saved
         meta_url = suno_url if suno_url else None
@@ -253,6 +288,13 @@ async def api_chart(
 
     job_id = uuid.uuid4().hex[:10]
     with _jobs_lock:
+        if len(_jobs) >= MAX_JOBS_RETAINED:
+            finished = sorted(
+                ((jid, j.get("updated_at", 0.0)) for jid, j in _jobs.items() if j.get("status") in ("done", "error")),
+                key=lambda item: item[1],
+            )
+            for jid, _ in finished[: max(1, len(_jobs) - MAX_JOBS_RETAINED + 1)]:
+                _jobs.pop(jid, None)
         _jobs[job_id] = {
             "job_id": job_id, "status": "queued", "stage": "queued", "pct": 0,
             "message": "Queued...", "created_at": time.time(), "updated_at": time.time(),
@@ -332,8 +374,9 @@ def _peer_base() -> str:
 
 
 def _safe_song_dir(folder: str) -> Path:
-    target = (SONGS_DIR / folder).resolve()
-    if not str(target).startswith(str(SONGS_DIR.resolve())) or target == SONGS_DIR.resolve():
+    root = SONGS_DIR.resolve()
+    target = (root / folder).resolve()
+    if not _is_within_dir(target, root) or target == root:
         raise HTTPException(status_code=400, detail="Invalid folder")
     return target
 
@@ -352,40 +395,51 @@ def _zip_song(folder: str) -> bytes:
 
 def _extract_song_zip(data: bytes) -> str:
     try:
-        z = zipfile.ZipFile(io.BytesIO(data))
+        zf_ctx = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail="Not a valid zip")
-    names = [n for n in z.namelist() if not n.endswith("/")]
-    if not names:
-        raise HTTPException(status_code=400, detail="Empty zip")
-    for n in names:
-        parts = Path(n.replace("\\", "/")).parts
-        if n.startswith(("/", "\\")) or ".." in parts or (len(n) > 1 and n[1] == ":"):
-            raise HTTPException(status_code=400, detail=f"Unsafe path in zip: {n}")
-    tops = {Path(n.replace("\\", "/")).parts[0] for n in names}
-    has_top_dir = all(len(Path(n.replace("\\", "/")).parts) > 1 for n in names) and len(tops) == 1
-    if not has_top_dir:
-        raise HTTPException(status_code=400, detail="Zip must contain one song folder")
-    folder = next(iter(tops))
-    chart_names = [Path(n).name.lower() for n in names]
-    if "notes.chart" not in chart_names and not any(c.endswith(".sng") for c in chart_names):
-        raise HTTPException(status_code=400, detail="Zip does not contain notes.chart")
-    dest = _safe_song_dir(folder)
-    tmp = SONGS_DIR / f".incoming_{uuid.uuid4().hex}"
-    tmp.mkdir(parents=True, exist_ok=True)
-    try:
+    with zf_ctx as z:
+        names = [n for n in z.namelist() if not n.endswith("/")]
+        if not names:
+            raise HTTPException(status_code=400, detail="Empty zip")
         for n in names:
-            rel = Path(*Path(n.replace("\\", "/")).parts[1:])
-            out = tmp / rel
-            out.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(n) as srcf, open(out, "wb") as dstf:
-                shutil.copyfileobj(srcf, dstf)
-        if dest.exists():
-            shutil.rmtree(dest)
-        shutil.move(str(tmp), str(dest))
-    finally:
-        if tmp.exists():
-            shutil.rmtree(tmp, ignore_errors=True)
+            parts = Path(n.replace("\\", "/")).parts
+            if n.startswith(("/", "\\")) or ".." in parts or (len(n) > 1 and n[1] == ":"):
+                raise HTTPException(status_code=400, detail=f"Unsafe path in zip: {n}")
+        tops = {Path(n.replace("\\", "/")).parts[0] for n in names}
+        has_top_dir = all(len(Path(n.replace("\\", "/")).parts) > 1 for n in names) and len(tops) == 1
+        if not has_top_dir:
+            raise HTTPException(status_code=400, detail="Zip must contain one song folder")
+        folder = next(iter(tops))
+        chart_names = [Path(n).name.lower() for n in names]
+        if "notes.chart" not in chart_names and not any(c.endswith(".sng") for c in chart_names):
+            raise HTTPException(status_code=400, detail="Zip does not contain notes.chart")
+        dest = _safe_song_dir(folder)
+        tmp = SONGS_DIR / f".incoming_{uuid.uuid4().hex}"
+        tmp.mkdir(parents=True, exist_ok=True)
+        total_extracted = 0
+        try:
+            for n in names:
+                rel = Path(*Path(n.replace("\\", "/")).parts[1:])
+                out = (tmp / rel).resolve()
+                if not _is_within_dir(out, tmp):
+                    raise HTTPException(status_code=400, detail=f"Unsafe path in zip: {n}")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(n) as srcf, open(out, "wb") as dstf:
+                    while True:
+                        chunk = srcf.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total_extracted += len(chunk)
+                        if total_extracted > MAX_UNZIPPED_BYTES:
+                            raise HTTPException(status_code=413, detail="Extracted zip exceeds size limit")
+                        dstf.write(chunk)
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.move(str(tmp), str(dest))
+        finally:
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
     return folder
 
 
@@ -437,7 +491,7 @@ def _push_phone(folder: str) -> str:
         return "error: song folder missing"
     remote = f"{PHONE_SONGS_DIR}/Suno Originals/{folder}"
     try:
-        r = _adb_run(adb, ["-s", serial, "shell", f"mkdir -p '{remote}'"], timeout=20)
+        r = _adb_run(adb, ["-s", serial, "shell", f"mkdir -p {shlex.quote(remote)}"], timeout=20)
         if r.returncode != 0:
             return "offline: " + ((r.stderr or r.stdout).strip()[:160] or "mkdir failed")
         pushed = 0
@@ -447,8 +501,8 @@ def _push_phone(folder: str) -> str:
                 if r.returncode != 0:
                     return "error: push " + f.name + " failed: " + ((r.stderr or r.stdout).strip()[:160])
                 pushed += 1
-        chk = _adb_run(adb, ["-s", serial, "shell", f"ls -1 '{remote}'"], timeout=20)
-        names = set((chk.stdout or "").split())
+        chk = _adb_run(adb, ["-s", serial, "shell", f"ls -1 {shlex.quote(remote)}"], timeout=20)
+        names = {line.strip() for line in (chk.stdout or "").splitlines() if line.strip()}
         if "notes.chart" in names and ("song.ogg" in names or "guitar.ogg" in names):
             return "ok"
         return f"error: pushed {pushed} files but verify failed ({' '.join(sorted(names))[:120]})"
@@ -472,8 +526,9 @@ def _phone_has_song(folder: str) -> Optional[bool]:
     if not serial:
         return None
     try:
-        r = _adb_run(adb, ["-s", serial, "shell", f"ls -1 '{PHONE_SONGS_DIR}/Suno Originals/{folder}'"], timeout=20)
-        return "notes.chart" in set((r.stdout or "").split())
+        remote_dir = f"{PHONE_SONGS_DIR}/Suno Originals/{folder}"
+        r = _adb_run(adb, ["-s", serial, "shell", f"ls -1 {shlex.quote(remote_dir)}"], timeout=20)
+        return "notes.chart" in {line.strip() for line in (r.stdout or "").splitlines() if line.strip()}
     except Exception:
         return None
 
@@ -484,10 +539,11 @@ def sync_song(folder: str, propagate: bool = True, sync_phone: bool = True) -> d
         me, peer = _role(), _peer_role()
         result: dict[str, Any] = {me: "local", peer: None, "phone": None}
         phone_done = False
-        if propagate:
+        peer_base = _peer_base()
+        if propagate and peer_base:
             try:
                 data = _zip_song(folder)
-                url = _peer_base() + "/api/songs/import?propagate=0&sync_phone=" + ("1" if sync_phone else "0")
+                url = peer_base + "/api/songs/import?propagate=0&sync_phone=" + ("1" if sync_phone else "0")
                 resp = _http_json(url, data=data, method="POST", ctype="application/zip", timeout=300)
                 result[peer] = "ok" if resp.get("ok") else "error: " + str(resp)[:160]
                 if (resp.get("phone") or "") == "ok":
@@ -497,6 +553,8 @@ def sync_song(folder: str, propagate: bool = True, sync_phone: bool = True) -> d
                     result["phone"] = resp.get("phone")
             except Exception as exc:
                 result[peer] = "offline: " + str(exc)[:140]
+        elif propagate:
+            result[peer] = "skipped"
         if sync_phone and not phone_done:
             local_phone = _push_phone(folder)
             if local_phone == "ok":
@@ -524,7 +582,7 @@ async def api_song_import(request: Request, propagate: int = 0, sync_phone: int 
     data = await request.body()
     if len(data) > 120 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Zip too large")
-    folder = _extract_song_zip(data)
+    folder = await run_in_threadpool(_extract_song_zip, data)
     out: dict[str, Any] = {"ok": True, "folder": folder, "host": socket.gethostname()}
     if sync_phone:
         out["phone"] = await run_in_threadpool(_push_phone, folder)
@@ -555,16 +613,20 @@ async def api_song_presence(folder: str) -> dict[str, Any]:
     def check() -> dict[str, Any]:
         import urllib.parse
         me, peer = _role(), _peer_role()
+        peer_base = _peer_base()
         res: dict[str, Any] = {me: _safe_song_dir(folder).is_dir()}
-        try:
-            j = _http_json(_peer_base() + "/api/songs", timeout=8)
-            res[peer] = any(sng.get("folder") == folder for sng in j.get("songs", []))
-        except Exception:
+        if peer_base:
+            try:
+                j = _http_json(peer_base + "/api/songs", timeout=8)
+                res[peer] = any(sng.get("folder") == folder for sng in j.get("songs", []))
+            except Exception:
+                res[peer] = None
+        else:
             res[peer] = None
         local_phone = _phone_has_song(folder)
-        if local_phone is None:
+        if local_phone is None and peer_base:
             try:
-                j = _http_json(_peer_base() + "/api/songs/" + urllib.parse.quote(folder) + "/phone-presence", timeout=30)
+                j = _http_json(peer_base + "/api/songs/" + urllib.parse.quote(folder) + "/phone-presence", timeout=30)
                 local_phone = j.get("phone")
             except Exception:
                 local_phone = None
