@@ -198,6 +198,7 @@ fun ChartPreviewDialog(
     var jobMsg by remember { mutableStateOf<String?>(null) }
     var jobError by remember { mutableStateOf(false) }
     var bgSyncBadge by remember { mutableStateOf<String?>(null) }
+    var playGameOpen by remember { mutableStateOf(false) }
 
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
@@ -735,6 +736,24 @@ fun ChartPreviewDialog(
                             bgSyncBadge?.let { sb ->
                                 HealthBadge(sb, if (sb.contains("err")) Color(0xFFEF4444) else Color(0xFF22C55E))
                             }
+                        }
+                    }
+                    Surface(
+                        color = ChColors.Green,
+                        shape = RoundedCornerShape(999.dp),
+                        enabled = displayedChart != null,
+                        onClick = {
+                            player.pause()
+                            playGameOpen = true
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.SportsEsports, contentDescription = "Play Tap Mode", tint = ChColors.GreenDark, modifier = Modifier.size(16.dp))
+                            Text("Play", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.GreenDark)
                         }
                     }
                     IconButton(
@@ -1539,6 +1558,17 @@ fun ChartPreviewDialog(
                 }
             }
         }
+    }
+
+    if (playGameOpen) {
+        TapPlayDialog(
+            api = api,
+            base = activeBase,
+            song = song,
+            initialChart = displayedChart,
+            initialDiff = selectedDiff,
+            onDismiss = { playGameOpen = false },
+        )
     }
 }
 

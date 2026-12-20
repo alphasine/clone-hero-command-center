@@ -968,6 +968,7 @@ fun SunoChSection(
     var searchQuery by remember { mutableStateOf("") }
     var pendingDelete by remember { mutableStateOf<SunoSongRow?>(null) }
     var previewSong by remember { mutableStateOf<SunoSongRow?>(null) }
+    var playGameSong by remember { mutableStateOf<SunoSongRow?>(null) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -1410,87 +1411,120 @@ fun SunoChSection(
                     onClick = { previewSong = s },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        SongCoverThumbnail(api = api, base = base, song = s, size = 50.dp, cornerRadius = 11.dp)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(
-                                text = s.name,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = ChColors.Text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val secs = (s.lengthMs / 1000).toInt()
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            SongCoverThumbnail(api = api, base = base, song = s, size = 48.dp, cornerRadius = 11.dp)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text(
-                                    text = "${s.artist} · ${secs / 60}:${(secs % 60).toString().padStart(2, '0')}",
-                                    fontSize = 11.sp,
-                                    color = ChColors.Muted,
+                                    text = s.name,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ChColors.Text,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
                                 )
-                                s.parts.take(3).forEach { part ->
-                                    val (tag, col) = when (part) {
-                                        "guitar" -> "G" to ChColors.Green
-                                        "bass" -> "B" to ChColors.Cyan
-                                        "drums" -> "D" to ChColors.Amber
-                                        else -> "V" to ChColors.PurpleBright
-                                    }
-                                    Surface(
-                                        color = col.copy(alpha = 0.16f),
-                                        shape = RoundedCornerShape(5.dp),
-                                    ) {
-                                        Text(tag, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, color = col, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
+                                val secs = (s.lengthMs / 1000).toInt()
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Text(
+                                        text = "${s.artist} · ${secs / 60}:${(secs % 60).toString().padStart(2, '0')}",
+                                        fontSize = 11.sp,
+                                        color = ChColors.Muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    s.parts.take(3).forEach { part ->
+                                        val (tag, col) = when (part) {
+                                            "guitar" -> "G" to ChColors.Green
+                                            "bass" -> "B" to ChColors.Cyan
+                                            "drums" -> "D" to ChColors.Amber
+                                            else -> "V" to ChColors.PurpleBright
+                                        }
+                                        Surface(
+                                            color = col.copy(alpha = 0.16f),
+                                            shape = RoundedCornerShape(5.dp),
+                                        ) {
+                                            Text(tag, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, color = col, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
+                                        }
                                     }
                                 }
                             }
                         }
-                        // Crisp vector icon actions
-                        Surface(
-                            color = ChColors.Purple,
-                            shape = RoundedCornerShape(10.dp),
-                            onClick = { previewSong = s },
-                            modifier = Modifier.size(36.dp),
+                        // Crisp action bar — gives song titles full width on row 1
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Open Studio", tint = Color.White, modifier = Modifier.size(20.dp))
-                            }
-                        }
-                        if (mode != "studio") {
                             Surface(
-                                color = ChColors.Surface,
-                                border = BorderStroke(1.dp, ChColors.Border),
+                                color = ChColors.Green,
                                 shape = RoundedCornerShape(10.dp),
-                                enabled = !running,
-                                onClick = {
-                                    scope.launch {
-                                        status = "Syncing ${s.name}..."
-                                        val res = runCatching { api.syncAll(base, s.folder) }.getOrElse { "Sync failed: ${it.message}" }
-                                        syncBadges = res
-                                        status = "Sync ${s.name}: $res"
-                                    }
-                                },
-                                modifier = Modifier.size(36.dp),
+                                onClick = { playGameSong = s },
+                                modifier = Modifier.weight(1f).height(34.dp),
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Rounded.Sync, contentDescription = "Sync", tint = ChColors.Cyan, modifier = Modifier.size(18.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.SportsEsports, contentDescription = "Play Tap Mode", tint = ChColors.GreenDark, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Play", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.GreenDark)
                                 }
                             }
                             Surface(
-                                color = ChColors.Surface,
-                                border = BorderStroke(1.dp, ChColors.Red.copy(alpha = 0.35f)),
+                                color = ChColors.Purple,
                                 shape = RoundedCornerShape(10.dp),
-                                onClick = { pendingDelete = s },
-                                modifier = Modifier.size(36.dp),
+                                onClick = { previewSong = s },
+                                modifier = Modifier.weight(1f).height(34.dp),
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFFCA5A5), modifier = Modifier.size(18.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Tune, contentDescription = "Open Studio", tint = Color.White, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Studio", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                }
+                            }
+                            if (mode != "studio") {
+                                Surface(
+                                    color = ChColors.Surface,
+                                    border = BorderStroke(1.dp, ChColors.Border),
+                                    shape = RoundedCornerShape(10.dp),
+                                    enabled = !running,
+                                    onClick = {
+                                        scope.launch {
+                                            status = "Syncing ${s.name}..."
+                                            val res = runCatching { api.syncAll(base, s.folder) }.getOrElse { "Sync failed: ${it.message}" }
+                                            syncBadges = res
+                                            status = "Sync ${s.name}: $res"
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.Sync, contentDescription = "Sync", tint = ChColors.Cyan, modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                                Surface(
+                                    color = ChColors.Surface,
+                                    border = BorderStroke(1.dp, ChColors.Red.copy(alpha = 0.35f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    onClick = { pendingDelete = s },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFFCA5A5), modifier = Modifier.size(17.dp))
+                                    }
                                 }
                             }
                         }
@@ -1511,6 +1545,15 @@ fun SunoChSection(
             pcLabel = pcLabel,
             fallbackBase = api.sunoBase(if (useDesktop) msiBridgeUrl else desktopBridgeUrl),
             fallbackLabel = if (useDesktop) "MSI" else "Desktop",
+        )
+    }
+
+    playGameSong?.let { target ->
+        TapPlayDialog(
+            api = api,
+            base = base,
+            song = target,
+            onDismiss = { playGameSong = null },
         )
     }
 
