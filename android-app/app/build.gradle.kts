@@ -11,8 +11,8 @@ android {
         applicationId = "com.magno.chbridge"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10
-        versionName = "2.6.1"
+        versionCode = 11
+        versionName = "2.7.0"
     }
 
     buildTypes {
@@ -43,6 +43,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
 
     implementation("androidx.core:core-ktx:1.18.0")
     implementation("androidx.activity:activity-compose:1.13.0")

@@ -17,21 +17,28 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.BluetoothSearching
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -41,9 +48,7 @@ private const val TAG = "CloneHeroBridge"
 private const val CLONE_HERO_PKG = "com.srylain.CloneHero"
 private const val PREFS_NAME = "ch_bridge_prefs"
 
-// Set your own phone adb address (e.g. <PHONE_IP>:5555) in the app Settings screen.
 private const val DEFAULT_PHONE_ADDR = ""
-// Set your own PC bridge URLs (e.g. http://<YOUR_PC_IP>:18770) in the app Settings screen.
 private const val DEFAULT_DESKTOP_URL = "http://<YOUR_PC_IP>:18770"
 private const val DEFAULT_MSI_URL = "http://<YOUR_GAMING_LAPTOP_IP>:18770"
 
@@ -65,18 +70,24 @@ private fun normalizeBridgeUrl(raw: String): String {
     return "$scheme://$finalHost$pathPart"
 }
 
-enum class TargetDevice(val key: String, val label: String, val shortLabel: String) {
-    PHONE("phone", "Phone", "Phone"),
-    DESKTOP("desktop", "Desktop (HDMI)", "Desktop"),
-    MSI("msi", "MSI (HDMI)", "MSI")
+enum class TargetDevice(val key: String, val label: String, val shortLabel: String, val icon: ImageVector) {
+    PHONE("phone", "Phone", "Phone", Icons.Rounded.Smartphone),
+    DESKTOP("desktop", "Desktop (HDMI)", "Desktop", Icons.Rounded.DesktopWindows),
+    MSI("msi", "MSI (HDMI)", "MSI", Icons.Rounded.Laptop)
 }
 
-enum class CalibrationPreset(val key: String, val phoneLabel: String, val pcLabel: String, val defaultAudio: Int, val defaultVideo: Int) {
-    SCREEN("phone", "Phone Screen", "Laptop Screen", -7, 0),
-    TV("tv", "Living Room TV", "Living Room TV", 40, 40),
-    CUSTOM("custom", "Custom", "Custom", 0, 0)
+enum class CalibrationPreset(
+    val key: String,
+    val phoneLabel: String,
+    val pcLabel: String,
+    val icon: ImageVector,
+    val defaultAudio: Int,
+    val defaultVideo: Int,
+) {
+    SCREEN("phone", "Screen", "Laptop", Icons.Rounded.Smartphone, -7, 0),
+    TV("tv", "TV", "TV", Icons.Rounded.Tv, 40, 40),
+    CUSTOM("custom", "Custom", "Custom", Icons.Rounded.Tune, 0, 0)
 }
-
 
 data class PairRequest(
     val host: String,
@@ -93,25 +104,25 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val darkScheme = darkColorScheme(
-            primary = Color(0xFF22C55E),
-            onPrimary = Color(0xFF071A0E),
-            secondary = Color(0xFF38BDF8),
-            onSecondary = Color(0xFF071824),
-            tertiary = Color(0xFFF59E0B),
-            background = Color(0xFF0F1117),
-            surface = Color(0xFF181C26),
-            surfaceVariant = Color(0xFF232836),
-            onBackground = Color(0xFFF1F5F9),
-            onSurface = Color(0xFFF1F5F9),
-            onSurfaceVariant = Color(0xFF94A3B8),
-            error = Color(0xFFEF4444)
+            primary = ChColors.Green,
+            onPrimary = ChColors.GreenDark,
+            secondary = ChColors.Cyan,
+            onSecondary = ChColors.CyanDark,
+            tertiary = ChColors.Amber,
+            background = ChColors.Bg,
+            surface = ChColors.Surface,
+            surfaceVariant = ChColors.SurfaceHigh,
+            onBackground = ChColors.Text,
+            onSurface = ChColors.Text,
+            onSurfaceVariant = ChColors.Muted,
+            error = ChColors.Red
         )
         handleIncomingIntent(intent)
         setContent {
             MaterialTheme(colorScheme = darkScheme) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
+                    color = ChColors.Bg
                 ) {
                     CloneHeroBridgeScreen()
                 }
@@ -192,12 +203,16 @@ fun CloneHeroBridgeScreen() {
     var selectedPreset by remember { mutableStateOf(CalibrationPreset.SCREEN) }
     var audioInput by remember { mutableStateOf("-7") }
     var videoInput by remember { mutableStateOf("0") }
-    var settingsExpanded by remember { mutableStateOf(false) }
-    var sunoSection by remember { mutableStateOf(false) }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var currentTab by remember { mutableStateOf(AppNavTab.PLAY) }
+    var sunoSongCount by remember { mutableIntStateOf(0) }
+    val mainScrollState = rememberScrollState()
+    LaunchedEffect(currentTab) { mainScrollState.scrollTo(0) }
+
     val sharedPending = ShareInbox.pending
     LaunchedEffect(sharedPending) {
         if (sharedPending != null) {
-            sunoSection = true
+            currentTab = AppNavTab.STUDIO
             if (selectedDevice == TargetDevice.PHONE) selectedDevice = TargetDevice.DESKTOP
         }
     }
@@ -208,11 +223,7 @@ fun CloneHeroBridgeScreen() {
     }
 
     fun presetPrefKey(dev: TargetDevice, preset: CalibrationPreset, axis: String): String {
-        return if (dev == TargetDevice.PHONE) {
-            "preset_${preset.key}_$axis"
-        } else {
-            "preset_${dev.key}_${preset.key}_$axis"
-        }
+        return if (dev == TargetDevice.PHONE) "preset_${preset.key}_$axis" else "preset_${dev.key}_${preset.key}_$axis"
     }
 
     fun loadPresetInputs(dev: TargetDevice, preset: CalibrationPreset) {
@@ -240,7 +251,7 @@ fun CloneHeroBridgeScreen() {
             context.startActivity(intent)
             true
         } else {
-            showBanner("Clone Hero ($CLONE_HERO_PKG) not found on this phone.", isError = true)
+            showBanner("Clone Hero app not found on this phone", isError = true)
             false
         }
     }
@@ -253,11 +264,6 @@ fun CloneHeroBridgeScreen() {
             phoneStatus = dPhone.await()
             desktopStatus = dDesktop.await()
             msiStatus = dMsi.await()
-            Log.i(
-                TAG,
-                "Status: desktop=${desktopStatus.online}(songs=${desktopStatus.songCount},ch=${desktopStatus.cloneHeroRunning}) " +
-                    "msi=${msiStatus.online}(songs=${msiStatus.songCount}) phoneAdb=${phoneStatus.adbConnected}"
-            )
         }
     }
 
@@ -266,7 +272,7 @@ fun CloneHeroBridgeScreen() {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 refreshAllStatuses()
-                delay(3500L)
+                delay(4000L)
             }
         }
     }
@@ -286,7 +292,7 @@ fun CloneHeroBridgeScreen() {
             selectedDevice = TargetDevice.DESKTOP
         }
         val label = req.name ?: req.host
-        val msg = "Paired with " + label + " (" + req.host + ":" + req.port + ")"
+        val msg = "Paired with $label"
         showBanner(msg, isError = false)
         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         PairInbox.pending = null
@@ -303,695 +309,679 @@ fun CloneHeroBridgeScreen() {
         TargetDevice.DESKTOP -> desktopStatus.online
         TargetDevice.MSI -> msiStatus.online
     }
+    val onlineCount = listOf(phoneStatus.online, desktopStatus.online, msiStatus.online).count { it }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        // Header
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column {
-                Text(
-                    text = "Clone Hero Remote",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "3-Device Guitar, HDMI & Sync Hub · v2.6.1",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        refreshAllStatuses()
-                        showBanner(
-                            if (isCurrentOnline) "${selectedDevice.shortLabel} status refreshed" else "${selectedDevice.shortLabel} offline",
-                            !isCurrentOnline
-                        )
-                    }
-                },
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Text("Refresh", fontSize = 13.sp)
-            }
-        }
-
-        // Target Device Switcher (3 Segmented Pills)
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+    Box(Modifier.fillMaxSize().background(ChColors.Bg)) {
+        Column(Modifier.fillMaxSize()) {
+            // Fixed sleek header (never scrolls under status bar!)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(5.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .background(ChColors.Bg)
+                    .statusBarsPadding()
+                    .padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                TargetDevice.entries.forEach { dev ->
-                    val selected = dev == selectedDevice
-                    val dotOnline = when (dev) {
-                        TargetDevice.PHONE -> phoneStatus.online
-                        TargetDevice.DESKTOP -> desktopStatus.online
-                        TargetDevice.MSI -> msiStatus.online
-                    }
-                    Surface(
-                        color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { selectedDevice = dev }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            selected && dotOnline -> Color(0xFF071A0E)
-                                            selected -> Color(0xFF7F1D1D)
-                                            dotOnline -> Color(0xFF22C55E)
-                                            else -> Color(0xFF64748B)
-                                        }
-                                    )
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = dev.shortLabel,
-                                fontSize = 13.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Section tabs: Bridge | Suno → CH
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.surfaceVariant),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(5.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(false to "Bridge", true to "Suno → CH").forEach { (isSuno, label) ->
-                    val selected = sunoSection == isSuno
-                    Surface(
-                        color = if (selected) MaterialTheme.colorScheme.secondary else Color.Transparent,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { sunoSection = isSuno }
-                    ) {
-                        Box(Modifier.padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = label,
-                                fontSize = 15.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (sunoSection) {
-            SunoChSection(desktopBridgeUrl = desktopUrl, msiBridgeUrl = msiUrl)
-        } else {
-
-        // Quick Connect Setup card (shown on brand-new phones before pairing any PC)
-        if (!sunoSection && !isConfiguredBridgeUrl(desktopUrl) && !isConfiguredBridgeUrl(msiUrl)) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF14212B)),
-                border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.55f)),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Brush.linearGradient(listOf(ChColors.Green, ChColors.Cyan)))
                 ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ElectricBolt,
+                        contentDescription = null,
+                        tint = ChColors.GreenDark,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Clone Hero Hub",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = ChColors.Text,
+                            maxLines = 1,
+                        )
+                        StatusDotPill(
+                            text = "$onlineCount/3",
+                            accent = if (onlineCount > 0) ChColors.Green else ChColors.Dim,
+                        )
+                    }
                     Text(
-                        text = "QUICK CONNECT SETUP",
+                        text = when (currentTab) {
+                            AppNavTab.PLAY -> "${selectedDevice.shortLabel} · v2.7"
+                            AppNavTab.STUDIO -> "Suno → Clone Hero"
+                            AppNavTab.LIBRARY -> if (sunoSongCount > 0) "$sunoSongCount songs" else "Song Library"
+                        },
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp,
-                        color = Color(0xFF38BDF8)
-                    )
-                    Text(
-                        text = "Open http://localhost:18770/pair on your PC and scan the QR code to connect automatically — or enter your PC IP below.",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Button(
-                        onClick = { settingsExpanded = true },
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF38BDF8),
-                            contentColor = Color(0xFF071824)
-                        ),
-                        modifier = Modifier.fillMaxWidth().height(42.dp)
-                    ) {
-                        Text("Enter PC IP Manually", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    }
-                }
-            }
-        }
-
-        // Feedback Banner (slim dismissible pill for routine refreshes)
-        bannerText?.let { msg ->
-            val isRoutine = !bannerIsError && msg.endsWith("status refreshed")
-            Surface(
-                color = if (bannerIsError) Color(0xFF3B1518) else Color(0xFF132A1E),
-                border = BorderStroke(
-                    1.dp,
-                    if (bannerIsError) Color(0xFFEF4444) else Color(0xFF22C55E).copy(alpha = if (isRoutine) 0.55f else 1f)
-                ),
-                shape = RoundedCornerShape(if (isRoutine) 20.dp else 12.dp),
-                onClick = { bannerText = null },
-                modifier = if (isRoutine) Modifier.wrapContentWidth() else Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = if (isRoutine) 6.dp else 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = msg,
-                        color = Color.White,
-                        fontSize = if (isRoutine) 12.sp else 13.sp,
-                        maxLines = if (isRoutine) 1 else 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "×",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        color = ChColors.Muted,
+                        maxLines = 1,
                     )
                 }
-            }
-        }
-
-        // Live Status Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "${selectedDevice.label.uppercase()} STATUS",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                if (selectedDevice == TargetDevice.PHONE) {
-                    StatusRow(
-                        label = "PC Bridge (Desktop)",
-                        value = if (phoneStatus.online) "Online" else "Offline (${phoneStatus.error ?: "unreachable"})",
-                        dotColor = if (phoneStatus.online) Color(0xFF22C55E) else Color(0xFFEF4444)
-                    )
-                    StatusRow(
-                        label = "Connected Guitars",
-                        value = when {
-                            !phoneStatus.online -> "—"
-                            phoneStatus.xinputCount == 1 -> "1 Guitar Ready"
-                            phoneStatus.xinputCount > 1 -> "${phoneStatus.xinputCount} Guitars Ready"
-                            phoneStatus.wiitarthingRunning -> "0 (WiitarThing open)"
-                            else -> "0 (WiitarThing stopped)"
-                        },
-                        dotColor = when {
-                            !phoneStatus.online -> Color(0xFF64748B)
-                            phoneStatus.xinputCount > 0 -> Color(0xFF22C55E)
-                            else -> Color(0xFFF59E0B)
-                        }
-                    )
-                    StatusRow(
-                        label = "Phone Bridge (scrcpy)",
-                        value = when {
-                            !phoneStatus.online -> "—"
-                            phoneStatus.scrcpyRunning && phoneStatus.adbConnected -> "Active"
-                            phoneStatus.scrcpyRunning -> "Running (ADB reconnecting)"
-                            phoneStatus.adbConnected -> "Standby (ADB ready)"
-                            else -> "Disconnected"
-                        },
-                        dotColor = when {
-                            !phoneStatus.online -> Color(0xFF64748B)
-                            phoneStatus.scrcpyRunning && phoneStatus.adbConnected -> Color(0xFF22C55E)
-                            phoneStatus.adbConnected -> Color(0xFF38BDF8)
-                            else -> Color(0xFFF59E0B)
-                        }
-                    )
-                    StatusRow(
-                        label = "Phone Calibration",
-                        value = if (phoneStatus.audioOffset != null && phoneStatus.videoOffset != null) {
-                            "Audio ${phoneStatus.audioOffset}ms / Video ${phoneStatus.videoOffset}ms"
-                        } else "Not read yet",
-                        dotColor = if (phoneStatus.audioOffset != null) Color(0xFF38BDF8) else Color(0xFF64748B)
-                    )
-                } else {
-                    val pc = currentPcStatus
-                    StatusRow(
-                        label = "${selectedDevice.shortLabel} Daemon",
-                        value = if (pc.online) "Online (${pc.hostname.ifBlank { selectedDevice.shortLabel }})" else "Offline (${pc.error ?: "unreachable"})",
-                        dotColor = if (pc.online) Color(0xFF22C55E) else Color(0xFFEF4444)
-                    )
-                    StatusRow(
-                        label = "Wii Guitars",
-                        value = when {
-                            !pc.online -> "—"
-                            pc.xinputCount == 1 -> "1 Guitar Ready"
-                            pc.xinputCount > 1 -> "${pc.xinputCount} Guitars Ready"
-                            pc.wiitarthingRunning -> "0 (WiitarThing open)"
-                            else -> "0 (WiitarThing stopped)"
-                        },
-                        dotColor = when {
-                            !pc.online -> Color(0xFF64748B)
-                            pc.xinputCount > 0 -> Color(0xFF22C55E)
-                            else -> Color(0xFFF59E0B)
-                        }
-                    )
-                    StatusRow(
-                        label = "Clone Hero (HDMI)",
-                        value = when {
-                            !pc.online -> "—"
-                            pc.cloneHeroRunning -> "Running (Zero-Lag Native)"
-                            else -> "Stopped"
-                        },
-                        dotColor = when {
-                            !pc.online -> Color(0xFF64748B)
-                            pc.cloneHeroRunning -> Color(0xFF22C55E)
-                            else -> Color(0xFF38BDF8)
-                        }
-                    )
-                    StatusRow(
-                        label = "Song Library",
-                        value = if (pc.online) "${pc.songCount} songs" else "—",
-                        dotColor = if (pc.online && pc.songCount > 0) Color(0xFF22C55E) else Color(0xFF64748B)
-                    )
-                    StatusRow(
-                        label = "${selectedDevice.shortLabel} Calibration",
-                        value = if (pc.audioOffset != null && pc.videoOffset != null) {
-                            "Audio ${pc.audioOffset}ms / Video ${pc.videoOffset}ms"
-                        } else "—",
-                        dotColor = if (pc.online) Color(0xFF38BDF8) else Color(0xFF64748B)
-                    )
-                }
-            }
-        }
-
-        // Primary Actions
-        Button(
-            onClick = {
-                scope.launch {
-                    busy = true
-                    if (selectedDevice == TargetDevice.PHONE) {
-                        val res = api.startBridge(desktopUrl, phoneAddr)
-                        res.status?.let { phoneStatus = it }
-                        showBanner(res.message, !res.ok)
-                        if (res.ok) launchPhoneCloneHero()
-                    } else {
-                        val res = api.startPc(activePcUrl(selectedDevice))
-                        res.pcStatus?.let {
-                            if (selectedDevice == TargetDevice.DESKTOP) desktopStatus = it else msiStatus = it
-                        }
-                        showBanner(res.message, !res.ok)
-                    }
-                    busy = false
-                }
-            },
-            enabled = !busy,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-        ) {
-            Text(
-                text = when (selectedDevice) {
-                    TargetDevice.PHONE -> "Connect & Play on Phone"
-                    TargetDevice.DESKTOP -> "Connect & Play on Desktop (HDMI)"
-                    TargetDevice.MSI -> "Connect & Play on MSI (HDMI)"
-                },
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Button(
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        if (selectedDevice == TargetDevice.PHONE) {
-                            val res = api.openControls(desktopUrl, phoneAddr, 3.0)
-                            showBanner(res.message, !res.ok)
-                            if (res.ok) launchPhoneCloneHero()
-                        } else {
-                            val res = api.openPcControls(activePcUrl(selectedDevice))
-                            showBanner(res.message, !res.ok)
-                        }
-                        busy = false
-                    }
-                },
-                enabled = !busy,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = MaterialTheme.colorScheme.onSecondary
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp)
-            ) {
-                Text("Open Controls", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            }
-
-            Button(
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        val res = api.syncWii(activePcUrl(selectedDevice))
-                        showBanner(res.message, !res.ok)
-                        busy = false
-                    }
-                },
-                enabled = !busy,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.tertiary,
-                    contentColor = Color(0xFF1F1300)
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp)
-            ) {
-                Text("Sync Wii Guitar", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            }
-        }
-
-        OutlinedButton(
-            onClick = {
-                scope.launch {
-                    busy = true
-                    if (selectedDevice == TargetDevice.PHONE) {
-                        val res = api.stopBridge(desktopUrl, phoneAddr)
-                        res.status?.let { phoneStatus = it }
-                        showBanner(res.message, !res.ok)
-                    } else {
-                        val res = api.stopPc(activePcUrl(selectedDevice))
-                        res.pcStatus?.let {
-                            if (selectedDevice == TargetDevice.DESKTOP) desktopStatus = it else msiStatus = it
-                        }
-                        showBanner(res.message, !res.ok)
-                    }
-                    busy = false
-                }
-            },
-            enabled = !busy,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp)
-        ) {
-            Text(
-                text = if (selectedDevice == TargetDevice.PHONE) "Disconnect Phone Bridge" else "Stop Clone Hero on ${selectedDevice.shortLabel}",
-                fontSize = 14.sp
-            )
-        }
-
-        // Cross-Device Sync Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "CROSS-DEVICE SYNC",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "Keeps scores, profiles & setlists matching across Desktop, MSI, and Phone (never overwrites your calibration offsets).",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SyncBadge(
-                        label = "Desktop",
-                        detail = if (desktopStatus.online) "${desktopStatus.songCount} songs" else "Offline",
-                        online = desktopStatus.online,
-                        modifier = Modifier.weight(1f)
-                    )
-                    SyncBadge(
-                        label = "MSI",
-                        detail = if (msiStatus.online) "${msiStatus.songCount} songs" else "Offline",
-                        online = msiStatus.online,
-                        modifier = Modifier.weight(1f)
-                    )
-                    SyncBadge(
-                        label = "Phone",
-                        detail = if (phoneStatus.adbConnected) "ADB Ready" else "Standby",
-                        online = phoneStatus.adbConnected,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Button(
+                Surface(
+                    color = ChColors.SurfaceHigh,
+                    border = BorderStroke(1.dp, ChColors.BorderSoft),
+                    shape = CircleShape,
                     onClick = {
                         scope.launch {
-                            syncing = true
-                            val res = api.smartSyncAll(desktopUrl, msiUrl, phoneAddr)
-                            showBanner(res.message, !res.ok)
                             refreshAllStatuses()
-                            syncing = false
+                            showBanner(
+                                if (isCurrentOnline) "${selectedDevice.shortLabel} refreshed" else "${selectedDevice.shortLabel} offline",
+                                !isCurrentOnline
+                            )
                         }
                     },
-                    enabled = !syncing && !busy,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFF6366F1),
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
+                    modifier = Modifier.size(38.dp),
                 ) {
-                    Text(
-                        text = if (syncing) "Syncing Devices..." else "Sync Scores, Profiles & Setlists",
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = ChColors.Text, modifier = Modifier.size(19.dp))
+                    }
+                }
+                Surface(
+                    color = ChColors.SurfaceHigh,
+                    border = BorderStroke(1.dp, ChColors.BorderSoft),
+                    shape = CircleShape,
+                    onClick = { settingsOpen = true },
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = ChColors.Text, modifier = Modifier.size(19.dp))
+                    }
                 }
             }
-        }
 
-        // Calibration Presets Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+            // Scrollable main content
             Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(mainScrollState)
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    text = "${selectedDevice.shortLabel.uppercase()} CALIBRATION PRESETS",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                when (currentTab) {
+                    AppNavTab.PLAY -> {
+                        // Visual 3-Device Target Switcher
+                        Surface(
+                            color = ChColors.Surface,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, ChColors.Border),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TargetDevice.entries.forEach { dev ->
+                                    val selected = dev == selectedDevice
+                                    val dotOnline = when (dev) {
+                                        TargetDevice.PHONE -> phoneStatus.online
+                                        TargetDevice.DESKTOP -> desktopStatus.online
+                                        TargetDevice.MSI -> msiStatus.online
+                                    }
+                                    Surface(
+                                        color = if (selected) ChColors.Green else Color.Transparent,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable { selectedDevice = dev },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Icon(
+                                                imageVector = dev.icon,
+                                                contentDescription = null,
+                                                tint = when {
+                                                    selected -> ChColors.GreenDark
+                                                    dotOnline -> ChColors.Text
+                                                    else -> ChColors.Dim
+                                                },
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                text = dev.shortLabel,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                                color = when {
+                                                    selected -> ChColors.GreenDark
+                                                    dotOnline -> ChColors.Text
+                                                    else -> ChColors.Dim
+                                                },
+                                                maxLines = 1,
+                                            )
+                                            if (!selected && dotOnline) {
+                                                Spacer(Modifier.width(4.dp))
+                                                Box(Modifier.size(6.dp).clip(CircleShape).background(ChColors.Green))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CalibrationPreset.entries.forEach { preset ->
-                        val isSel = preset == selectedPreset
-                        val presetTitle = if (selectedDevice == TargetDevice.PHONE) preset.phoneLabel else preset.pcLabel
-                        FilterChip(
-                            selected = isSel,
-                            onClick = { loadPresetInputs(selectedDevice, preset) },
-                            label = {
-                                Text(
-                                    text = presetTitle,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                        // Quick Connect Setup Card (brand-new unpaired phones only)
+                        if (!isConfiguredBridgeUrl(desktopUrl) && !isConfiguredBridgeUrl(msiUrl)) {
+                            Surface(
+                                color = Color(0xFF102230),
+                                border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.55f)),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    GlowingIconTile(Icons.Rounded.QrCode2, ChColors.Cyan, size = 44.dp, iconSize = 24.dp)
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("Pair Your PC", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = ChColors.Text)
+                                        Text("Scan QR at :18770/pair", fontSize = 12.sp, color = ChColors.Muted)
+                                    }
+                                    Button(
+                                        onClick = { settingsOpen = true },
+                                        colors = ButtonDefaults.buttonColors(containerColor = ChColors.Cyan, contentColor = ChColors.CyanDark),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier.height(36.dp),
+                                    ) {
+                                        Text("Setup", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Compact dismissible status toast pill
+                        bannerText?.let { msg ->
+                            val isRoutine = !bannerIsError && msg.endsWith("refreshed")
+                            Surface(
+                                color = if (bannerIsError) Color(0xFF331317) else Color(0xFF10261A),
+                                border = BorderStroke(1.dp, if (bannerIsError) ChColors.Red.copy(alpha = 0.8f) else ChColors.Green.copy(alpha = 0.55f)),
+                                shape = RoundedCornerShape(999.dp),
+                                onClick = { bannerText = null },
+                                modifier = if (isRoutine) Modifier.wrapContentWidth() else Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = if (isRoutine) 5.dp else 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (bannerIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = if (bannerIsError) ChColors.Red else ChColors.Green,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = msg,
+                                        color = ChColors.Text,
+                                        fontSize = 12.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = if (isRoutine) Modifier else Modifier.weight(1f),
+                                    )
+                                    Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = ChColors.Muted, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
+
+                        // Hero Launch Card
+                        Surface(
+                            color = ChColors.Surface,
+                            border = BorderStroke(1.dp, ChColors.Border),
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                val isGameRunning = selectedDevice != TargetDevice.PHONE && currentPcStatus.cloneHeroRunning
+                                HeroGradientButton(
+                                    icon = if (isGameRunning) Icons.Rounded.PlayCircle else Icons.Rounded.PlayArrow,
+                                    text = when (selectedDevice) {
+                                        TargetDevice.PHONE -> "Play on Phone"
+                                        TargetDevice.DESKTOP -> if (isGameRunning) "Desktop Playing" else "Play on Desktop"
+                                        TargetDevice.MSI -> if (isGameRunning) "MSI Playing" else "Play on MSI"
+                                    },
+                                    colors = listOf(Color(0xFF22C55E), Color(0xFF10B981)),
+                                    contentColor = ChColors.GreenDark,
+                                    enabled = !busy,
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true
+                                            if (selectedDevice == TargetDevice.PHONE) {
+                                                val res = api.startBridge(desktopUrl, phoneAddr)
+                                                res.status?.let { phoneStatus = it }
+                                                showBanner(res.message, !res.ok)
+                                                if (res.ok) launchPhoneCloneHero()
+                                            } else {
+                                                val res = api.startPc(activePcUrl(selectedDevice))
+                                                res.pcStatus?.let {
+                                                    if (selectedDevice == TargetDevice.DESKTOP) desktopStatus = it else msiStatus = it
+                                                }
+                                                showBanner(res.message, !res.ok)
+                                            }
+                                            busy = false
+                                        }
+                                    },
                                 )
-                            },
-                            modifier = Modifier.weight(1f)
+
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    IconChipButton(
+                                        icon = Icons.Rounded.Gamepad,
+                                        text = "Controls",
+                                        containerColor = ChColors.Cyan,
+                                        contentColor = ChColors.CyanDark,
+                                        enabled = !busy,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            scope.launch {
+                                                busy = true
+                                                if (selectedDevice == TargetDevice.PHONE) {
+                                                    val res = api.openControls(desktopUrl, phoneAddr, 3.0)
+                                                    showBanner(res.message, !res.ok)
+                                                    if (res.ok) launchPhoneCloneHero()
+                                                } else {
+                                                    val res = api.openPcControls(activePcUrl(selectedDevice))
+                                                    showBanner(res.message, !res.ok)
+                                                }
+                                                busy = false
+                                            }
+                                        },
+                                    )
+                                    IconChipButton(
+                                        icon = Icons.AutoMirrored.Rounded.BluetoothSearching,
+                                        text = "Pair Wii",
+                                        containerColor = ChColors.Amber,
+                                        contentColor = ChColors.AmberDark,
+                                        enabled = !busy,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            scope.launch {
+                                                busy = true
+                                                val res = api.syncWii(activePcUrl(selectedDevice))
+                                                showBanner(res.message, !res.ok)
+                                                busy = false
+                                            }
+                                        },
+                                    )
+                                    Surface(
+                                        color = ChColors.SurfaceHigh,
+                                        border = BorderStroke(1.dp, ChColors.Border),
+                                        shape = RoundedCornerShape(13.dp),
+                                        onClick = {
+                                            scope.launch {
+                                                busy = true
+                                                if (selectedDevice == TargetDevice.PHONE) {
+                                                    val res = api.stopBridge(desktopUrl, phoneAddr)
+                                                    res.status?.let { phoneStatus = it }
+                                                    showBanner(res.message, !res.ok)
+                                                } else {
+                                                    val res = api.stopPc(activePcUrl(selectedDevice))
+                                                    res.pcStatus?.let {
+                                                        if (selectedDevice == TargetDevice.DESKTOP) desktopStatus = it else msiStatus = it
+                                                    }
+                                                    showBanner(res.message, !res.ok)
+                                                }
+                                                busy = false
+                                            }
+                                        },
+                                        enabled = !busy,
+                                        modifier = Modifier.size(46.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Rounded.Stop, contentDescription = "Stop", tint = ChColors.Red, modifier = Modifier.size(22.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2x2 Visual Telemetry Grid
+                        val pc = currentPcStatus
+                        val isPhone = selectedDevice == TargetDevice.PHONE
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            TelemetryTile(
+                                icon = Icons.Rounded.Wifi,
+                                label = if (isPhone) "Bridge" else "Daemon",
+                                value = if (isCurrentOnline) "Online" else "Offline",
+                                accent = if (isCurrentOnline) ChColors.Green else ChColors.Red,
+                                modifier = Modifier.weight(1f),
+                            )
+                            val guitars = if (isPhone) phoneStatus.xinputCount else pc.xinputCount
+                            val wtOpen = if (isPhone) phoneStatus.wiitarthingRunning else pc.wiitarthingRunning
+                            TelemetryTile(
+                                icon = Icons.Rounded.MusicNote,
+                                label = "Guitars",
+                                value = when {
+                                    !isCurrentOnline -> "--"
+                                    guitars > 0 -> "$guitars Ready"
+                                    wtOpen -> "0 (Open)"
+                                    else -> "0 Paired"
+                                },
+                                accent = when {
+                                    !isCurrentOnline -> ChColors.Dim
+                                    guitars > 0 -> ChColors.Green
+                                    else -> ChColors.Amber
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (isPhone) {
+                                TelemetryTile(
+                                    icon = Icons.Rounded.CastConnected,
+                                    label = "scrcpy",
+                                    value = when {
+                                        !phoneStatus.online -> "--"
+                                        phoneStatus.scrcpyRunning && phoneStatus.adbConnected -> "Active"
+                                        phoneStatus.adbConnected -> "ADB Ready"
+                                        else -> "Standby"
+                                    },
+                                    accent = when {
+                                        !phoneStatus.online -> ChColors.Dim
+                                        phoneStatus.scrcpyRunning && phoneStatus.adbConnected -> ChColors.Green
+                                        phoneStatus.adbConnected -> ChColors.Cyan
+                                        else -> ChColors.Amber
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TelemetryTile(
+                                    icon = Icons.Rounded.Timer,
+                                    label = "Latency",
+                                    value = if (phoneStatus.audioOffset != null && phoneStatus.videoOffset != null) {
+                                        "A${phoneStatus.audioOffset} V${phoneStatus.videoOffset}"
+                                    } else "--",
+                                    accent = if (phoneStatus.audioOffset != null) ChColors.Cyan else ChColors.Dim,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                TelemetryTile(
+                                    icon = Icons.Rounded.Tv,
+                                    label = "Game HDMI",
+                                    value = when {
+                                        !pc.online -> "--"
+                                        pc.cloneHeroRunning -> "Running"
+                                        else -> "Stopped"
+                                    },
+                                    accent = when {
+                                        !pc.online -> ChColors.Dim
+                                        pc.cloneHeroRunning -> ChColors.Green
+                                        else -> ChColors.Cyan
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TelemetryTile(
+                                    icon = Icons.Rounded.LibraryMusic,
+                                    label = "Songs",
+                                    value = if (pc.online) "${pc.songCount}" else "--",
+                                    accent = if (pc.online && pc.songCount > 0) ChColors.PurpleBright else ChColors.Dim,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        // Sync Hub Card (visual 3-device tiles + single button)
+                        Surface(
+                            color = ChColors.Surface,
+                            border = BorderStroke(1.dp, ChColors.Border),
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SectionHeaderRow(icon = Icons.Rounded.Sync, title = "Device Sync", accent = ChColors.PurpleBright)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SyncDeviceTile(Icons.Rounded.DesktopWindows, "Desktop", if (desktopStatus.online) "${desktopStatus.songCount}" else "Off", desktopStatus.online, Modifier.weight(1f))
+                                    SyncDeviceTile(Icons.Rounded.Laptop, "MSI", if (msiStatus.online) "${msiStatus.songCount}" else "Off", msiStatus.online, Modifier.weight(1f))
+                                    SyncDeviceTile(Icons.Rounded.Smartphone, "Phone", if (phoneStatus.adbConnected) "ADB" else "Off", phoneStatus.adbConnected, Modifier.weight(1f))
+                                }
+                                IconChipButton(
+                                    icon = Icons.Rounded.CloudSync,
+                                    text = if (syncing) "Syncing..." else "Sync Scores & Setlists",
+                                    containerColor = Color(0xFF6366F1),
+                                    contentColor = Color.White,
+                                    enabled = !syncing && !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = {
+                                        scope.launch {
+                                            syncing = true
+                                            val res = api.smartSyncAll(desktopUrl, msiUrl, phoneAddr)
+                                            showBanner(res.message, !res.ok)
+                                            refreshAllStatuses()
+                                            syncing = false
+                                        }
+                                    },
+                                )
+                            }
+                        }
+
+                        // Visual Calibration Card (with quick -5/+5 nudge steppers!)
+                        Surface(
+                            color = ChColors.Surface,
+                            border = BorderStroke(1.dp, ChColors.Border),
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                SectionHeaderRow(
+                                    icon = Icons.Rounded.Timer,
+                                    title = "${selectedDevice.shortLabel} Calibration",
+                                    accent = ChColors.Cyan,
+                                    trailing = {
+                                        val curA = if (isPhone) phoneStatus.audioOffset else pc.audioOffset
+                                        val curV = if (isPhone) phoneStatus.videoOffset else pc.videoOffset
+                                        if (curA != null && curV != null) {
+                                            Text("Live: ${curA}ms / ${curV}ms", fontSize = 10.sp, color = ChColors.Cyan, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    },
+                                )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    CalibrationPreset.entries.forEach { preset ->
+                                        val isSel = preset == selectedPreset
+                                        val pLabel = when {
+                                            selectedDevice == TargetDevice.PHONE -> preset.phoneLabel
+                                            selectedDevice == TargetDevice.DESKTOP && preset == CalibrationPreset.SCREEN -> "Monitor"
+                                            else -> preset.pcLabel
+                                        }
+                                        val pIcon = when {
+                                            selectedDevice == TargetDevice.DESKTOP && preset == CalibrationPreset.SCREEN -> Icons.Rounded.DesktopWindows
+                                            selectedDevice == TargetDevice.MSI && preset == CalibrationPreset.SCREEN -> Icons.Rounded.Laptop
+                                            else -> preset.icon
+                                        }
+                                        Surface(
+                                            color = if (isSel) ChColors.Cyan.copy(alpha = 0.2f) else ChColors.SurfaceHigh,
+                                            border = BorderStroke(1.dp, if (isSel) ChColors.Cyan else ChColors.BorderSoft),
+                                            shape = RoundedCornerShape(10.dp),
+                                            onClick = { loadPresetInputs(selectedDevice, preset) },
+                                            modifier = Modifier.weight(1f).height(38.dp),
+                                        ) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.Center,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Icon(pIcon, contentDescription = null, tint = if (isSel) ChColors.Cyan else ChColors.Muted, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text(pLabel, fontSize = 12.sp, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium, color = if (isSel) ChColors.Cyan else ChColors.Text)
+                                            }
+                                        }
+                                    }
+                                }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OffsetStepperBox(
+                                        label = "Audio",
+                                        value = audioInput,
+                                        onValueChange = { audioInput = it },
+                                        onNudge = { d ->
+                                            val cur = audioInput.trim().toIntOrNull() ?: 0
+                                            audioInput = (cur + d).coerceIn(-500, 500).toString()
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    OffsetStepperBox(
+                                        label = "Video",
+                                        value = videoInput,
+                                        onValueChange = { videoInput = it },
+                                        onNudge = { d ->
+                                            val cur = videoInput.trim().toIntOrNull() ?: 0
+                                            videoInput = (cur + d).coerceIn(-500, 500).toString()
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                IconChipButton(
+                                    icon = Icons.Rounded.Check,
+                                    text = "Apply to ${selectedDevice.shortLabel}",
+                                    containerColor = ChColors.Green.copy(alpha = 0.2f),
+                                    borderColor = ChColors.Green.copy(alpha = 0.6f),
+                                    contentColor = ChColors.Green,
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = {
+                                        val a = audioInput.trim().toIntOrNull()
+                                        val v = videoInput.trim().toIntOrNull()
+                                        if (a == null || v == null || a !in -500..500 || v !in -500..500) {
+                                            showBanner("Offsets must be -500 to 500 ms", isError = true)
+                                            return@IconChipButton
+                                        }
+                                        prefs.edit()
+                                            .putInt(presetPrefKey(selectedDevice, selectedPreset, "audio"), a)
+                                            .putInt(presetPrefKey(selectedDevice, selectedPreset, "video"), v)
+                                            .apply()
+                                        scope.launch {
+                                            busy = true
+                                            val res = if (selectedDevice == TargetDevice.PHONE) {
+                                                api.writeCalibration(desktopUrl, phoneAddr, a, v)
+                                            } else {
+                                                api.writePcCalibration(activePcUrl(selectedDevice), a, v)
+                                            }
+                                            showBanner(res.message, !res.ok)
+                                            refreshAllStatuses()
+                                            busy = false
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    AppNavTab.STUDIO -> {
+                        SunoChSection(
+                            desktopBridgeUrl = desktopUrl,
+                            msiBridgeUrl = msiUrl,
+                            mode = "studio",
+                            onSongCountChanged = { sunoSongCount = it },
+                            onOpenLibrary = { currentTab = AppNavTab.LIBRARY },
+                        )
+                    }
+
+                    AppNavTab.LIBRARY -> {
+                        SunoChSection(
+                            desktopBridgeUrl = desktopUrl,
+                            msiBridgeUrl = msiUrl,
+                            mode = "library",
+                            onSongCountChanged = { sunoSongCount = it },
+                            onOpenLibrary = { currentTab = AppNavTab.LIBRARY },
                         )
                     }
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedTextField(
-                        value = audioInput,
-                        onValueChange = { audioInput = it },
-                        label = { Text("Audio (ms)", fontSize = 12.sp) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = videoInput,
-                        onValueChange = { videoInput = it },
-                        label = { Text("Video (ms)", fontSize = 12.sp) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Button(
-                    onClick = {
-                        val a = audioInput.trim().toIntOrNull()
-                        val v = videoInput.trim().toIntOrNull()
-                        if (a == null || v == null || a !in -500..500 || v !in -500..500) {
-                            showBanner("Enter integer offsets between -500 and 500 ms.", isError = true)
-                            return@Button
-                        }
-                        prefs.edit()
-                            .putInt(presetPrefKey(selectedDevice, selectedPreset, "audio"), a)
-                            .putInt(presetPrefKey(selectedDevice, selectedPreset, "video"), v)
-                            .apply()
-
-                        scope.launch {
-                            busy = true
-                            val res = if (selectedDevice == TargetDevice.PHONE) {
-                                api.writeCalibration(desktopUrl, phoneAddr, a, v)
-                            } else {
-                                api.writePcCalibration(activePcUrl(selectedDevice), a, v)
-                            }
-                            showBanner(res.message, !res.ok)
-                            refreshAllStatuses()
-                            busy = false
-                        }
-                    },
-                    enabled = !busy,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
-                ) {
-                    Text(
-                        text = "Save & Apply to ${selectedDevice.shortLabel}",
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp
-                    )
-                }
+                Spacer(Modifier.height(10.dp))
             }
+
+            // Modern floating-style bottom navigation bar
+            ChBottomNavBar(
+                current = currentTab,
+                onSelect = { currentTab = it },
+                libraryCount = if (sunoSongCount > 0) sunoSongCount else null,
+            )
         }
+    }
 
-        // Collapsible Connection Settings Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
+    // Sleek Connection Settings Modal Dialog
+    if (settingsOpen) {
+        Dialog(
+            onDismissRequest = { settingsOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Surface(
+                color = ChColors.Surface,
+                border = BorderStroke(1.dp, ChColors.Border),
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { settingsExpanded = !settingsExpanded },
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "CONNECTION SETTINGS",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 1.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = if (settingsExpanded) "Hide" else "Edit",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.secondary
-                    )
-                }
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlowingIconTile(Icons.Rounded.Settings, ChColors.Cyan, size = 34.dp, iconSize = 18.dp)
+                            Text("Connections", fontSize = 17.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.Text)
+                        }
+                        IconButton(onClick = { settingsOpen = false }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = ChColors.Muted)
+                        }
+                    }
 
-                if (settingsExpanded) {
                     OutlinedTextField(
                         value = desktopUrl,
                         onValueChange = { desktopUrl = it },
-                        label = { Text("Desktop Bridge URL") },
+                        label = { Text("Desktop PC (IP or URL)") },
+                        leadingIcon = { Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(18.dp)) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = msiUrl,
                         onValueChange = { msiUrl = it },
-                        label = { Text("MSI Bridge URL (LAN or Tailscale)") },
+                        label = { Text("Laptop / MSI (IP or URL)") },
+                        leadingIcon = { Icon(Icons.Rounded.Laptop, contentDescription = null, modifier = Modifier.size(18.dp)) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = phoneAddr,
                         onValueChange = { phoneAddr = it },
-                        label = { Text("Phone Wireless Debug (IP:Port)") },
+                        label = { Text("Wireless Debug (IP:Port)") },
+                        leadingIcon = { Icon(Icons.Rounded.Adb, contentDescription = null, modifier = Modifier.size(18.dp)) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
+                    )
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        IconChipButton(
+                            icon = Icons.Rounded.DeveloperMode,
+                            text = "Wireless Debug",
+                            containerColor = ChColors.SurfaceHigh,
+                            borderColor = ChColors.Border,
+                            contentColor = ChColors.Text,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                runCatching { context.startActivity(devIntent) }.onFailure {
+                                    context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                            },
+                        )
+                        IconChipButton(
+                            icon = Icons.Rounded.Check,
+                            text = "Save",
+                            containerColor = ChColors.Green,
+                            contentColor = ChColors.GreenDark,
+                            modifier = Modifier.weight(1f),
                             onClick = {
                                 val cleanDesktop = normalizeBridgeUrl(desktopUrl)
                                 val cleanMsi = normalizeBridgeUrl(msiUrl)
@@ -1004,100 +994,118 @@ fun CloneHeroBridgeScreen() {
                                     .putString("msi_url", cleanMsi)
                                     .putString("phone_addr", cleanPhone)
                                     .apply()
-                                showBanner("Connection settings saved")
+                                settingsOpen = false
+                                showBanner("Connections saved")
                                 scope.launch { refreshAllStatuses() }
                             },
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Save")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                runCatching { context.startActivity(devIntent) }.onFailure {
-                                    context.startActivity(
-                                        Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    )
-                                }
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Wireless Debug", fontSize = 12.sp)
-                        }
+                        )
                     }
+                    Text(
+                        text = "Tip: scan http://localhost:18770/pair on any PC to auto-fill.",
+                        fontSize = 11.sp,
+                        color = ChColors.Muted,
+                    )
                 }
             }
         }
     }
 }
-}
 
 @Composable
-private fun SyncBadge(label: String, detail: String, online: Boolean, modifier: Modifier = Modifier) {
+private fun SyncDeviceTile(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    online: Boolean,
+    modifier: Modifier = Modifier,
+) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(10.dp),
-        modifier = modifier
+        color = ChColors.SurfaceHigh.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, if (online) ChColors.Green.copy(alpha = 0.35f) else ChColors.BorderSoft),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            modifier = Modifier.padding(vertical = 9.dp, horizontal = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (online) Color(0xFF22C55E) else Color(0xFF64748B))
-                )
-                Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-            }
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (online) ChColors.Green else ChColors.Dim,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = ChColors.Text, maxLines = 1)
             Text(
-                text = detail,
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = value,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (online) ChColors.Green else ChColors.Dim,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
             )
         }
     }
 }
 
 @Composable
-private fun StatusRow(label: String, value: String, dotColor: Color) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+private fun OffsetStepperBox(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onNudge: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = ChColors.SurfaceHigh.copy(alpha = 0.75f),
+        border = BorderStroke(1.dp, ChColors.BorderSoft),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier,
     ) {
-        Text(
-            text = label,
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(9.dp)
-                    .clip(CircleShape)
-                    .background(dotColor)
-            )
-            Text(
-                text = value,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Text(label.uppercase(), fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ChColors.Muted, letterSpacing = 0.8.sp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Surface(
+                    color = ChColors.SurfacePress,
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = { onNudge(-5) },
+                    modifier = Modifier.size(30.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Remove, contentDescription = "-5", tint = ChColors.Text, modifier = Modifier.size(16.dp))
+                    }
+                }
+                androidx.compose.foundation.text.BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    textStyle = LocalTextStyle.current.copy(
+                        color = ChColors.Text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    color = ChColors.SurfacePress,
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = { onNudge(5) },
+                    modifier = Modifier.size(30.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Add, contentDescription = "+5", tint = ChColors.Text, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
         }
     }
 }

@@ -11,8 +11,11 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -677,14 +680,14 @@ fun ChartPreviewDialog(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .size(44.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Brush.linearGradient(listOf(Color(0xFF7C5CFF), Color(0xFF0EA5E9))))
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Brush.linearGradient(listOf(ChColors.Purple, ChColors.Cyan)))
                         ) {
-                            Text("♫", fontSize = 20.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                            Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
                         }
                     }
                     Column(Modifier.weight(1f)) {
-                        Text(song.name, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(song.name, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(song.artist, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             bgSyncBadge?.let { sb ->
@@ -692,13 +695,11 @@ fun ChartPreviewDialog(
                             }
                         }
                     }
-                    OutlinedButton(
+                    IconButton(
                         onClick = onDismiss,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.height(36.dp),
+                        modifier = Modifier.size(38.dp).clip(CircleShape).background(ChColors.SurfaceHigh),
                     ) {
-                        Text("Close", fontSize = 12.sp)
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = ChColors.Text, modifier = Modifier.size(20.dp))
                     }
                 }
 
@@ -887,9 +888,11 @@ fun ChartPreviewDialog(
                                                 else triggerRedoSectionDraft()
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1f).height(34.dp),
+                                            modifier = Modifier.weight(1f).height(36.dp),
                                         ) {
-                                            Text("🎲 Try Another", fontSize = 11.sp)
+                                            Icon(Icons.Rounded.Casino, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Retry", fontSize = 11.sp)
                                         }
                                         Button(
                                             enabled = !jobRunning,
@@ -902,11 +905,13 @@ fun ChartPreviewDialog(
                                                 viewingDraft = false
                                                 loopEnabled = false
                                             },
-                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E), contentColor = Color(0xFF071A0E)),
+                                            colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1.2f).height(34.dp),
+                                            modifier = Modifier.weight(1.2f).height(36.dp),
                                         ) {
-                                            Text("✓ Done (Already Live)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Done", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                         }
                                     }
                                     Text(
@@ -929,10 +934,12 @@ fun ChartPreviewDialog(
                                                     refreshTakes(activeBase)
                                                 }
                                             },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(0.9f).height(34.dp),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(0.95f).height(36.dp),
                                         ) {
-                                            Text("↺ Discard", fontSize = 11.sp, color = Color(0xFFFCA5A5))
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = Color(0xFFFCA5A5), modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("Drop", fontSize = 11.sp, color = Color(0xFFFCA5A5))
                                         }
                                         OutlinedButton(
                                             enabled = !jobRunning,
@@ -940,19 +947,23 @@ fun ChartPreviewDialog(
                                                 if (lastRedoWasFull) triggerFullRerollDraft()
                                                 else triggerRedoSectionDraft()
                                             },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1f).height(34.dp),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(0.95f).height(36.dp),
                                         ) {
-                                            Text("🎲 Try Another", fontSize = 11.sp)
+                                            Icon(Icons.Rounded.Casino, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("Retry", fontSize = 11.sp)
                                         }
                                         Button(
                                             enabled = !jobRunning,
                                             onClick = { applyTakeAndBgSync(curDraft.id) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E), contentColor = Color(0xFF071A0E)),
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1.1f).height(34.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(1.1f).height(36.dp),
                                         ) {
-                                            Text("✓ Keep & Sync", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("Keep & Sync", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                                         }
                                     }
                                 }
@@ -1051,25 +1062,30 @@ fun ChartPreviewDialog(
                                     player.play()
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E), contentColor = Color(0xFF071A0E)),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.width(72.dp).height(36.dp),
-                            contentPadding = PaddingValues(horizontal = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.size(42.dp),
+                            contentPadding = PaddingValues(0.dp),
                         ) {
-                            Text(if (isPlaying) "⏸ Pause" else "▶ Play", fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause" else "Play",
+                                modifier = Modifier.size(24.dp),
+                            )
                         }
                         Text(
                             "${fmtTime(playheadMs.longValue)}/${fmtTime(durationMs)}",
-                            fontSize = 11.sp,
-                            color = Color.White,
-                            modifier = Modifier.weight(1f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ChColors.Text,
+                            modifier = Modifier.weight(1f).padding(start = 4.dp),
                             maxLines = 1,
                             softWrap = false,
                         )
                         Surface(
-                            color = if (loopEnabled) Color(0xFF7C5CFF) else Color(0xFF181C26),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (loopEnabled) Color(0xFF7C5CFF) else Color(0xFF2B3245)),
+                            color = if (loopEnabled) ChColors.Purple else ChColors.SurfaceHigh,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, if (loopEnabled) ChColors.Purple else ChColors.Border),
                             onClick = {
                                 if (!loopEnabled && loopEndMs <= loopStartMs) {
                                     val sb = selectedBarStart ?: barsList.firstOrNull()
@@ -1081,8 +1097,16 @@ fun ChartPreviewDialog(
                                 }
                                 loopEnabled = !loopEnabled
                             },
+                            modifier = Modifier.height(36.dp),
                         ) {
-                            Text("🔁 Loop", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false, modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp))
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.Rounded.Repeat, contentDescription = "Loop", tint = Color.White, modifier = Modifier.size(15.dp))
+                                Text("Loop", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false)
+                            }
                         }
                         listOf(0.5f to ".5×", 0.75f to ".75×", 1f to "1×").forEach { (sp, lbl) ->
                             val sel = abs(playbackSpeed - sp) < 0.01f
@@ -1154,28 +1178,33 @@ fun ChartPreviewDialog(
                         }
                     }
 
-                    // 3 Focused Bottom Studio Tabs
+                    // 3 Focused Bottom Studio Tabs with Material Vector Icons
                     Surface(
-                        color = Color(0xFF181C26),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, Color(0xFF262D40)),
+                        color = ChColors.Surface,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, ChColors.Border),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             listOf(
-                                "listen" to "🎧 Listen",
-                                "redo" to "✨ Redo Section",
-                                "song" to if (takes.size > 1) "🎛️ Takes (${takes.size})" else "🎛️ Song & Takes",
-                            ).forEach { (id, label) ->
+                                Triple("listen", "Listen", Icons.Rounded.Headphones),
+                                Triple("redo", "Redo", Icons.Rounded.AutoAwesome),
+                                Triple("song", if (takes.size > 1) "Takes (${takes.size})" else "Takes", Icons.Rounded.History),
+                            ).forEach { (id, label, icon) ->
                                 val sel = studioTab == id
                                 Surface(
-                                    color = if (sel) Color(0xFF7C5CFF) else Color.Transparent,
-                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (sel) ChColors.Purple else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp),
                                     onClick = { studioTab = id },
-                                    modifier = Modifier.weight(1f).height(36.dp),
+                                    modifier = Modifier.weight(1f).height(38.dp),
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(label, fontSize = 11.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, color = Color.White, maxLines = 1)
+                                    Row(
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(icon, contentDescription = null, tint = if (sel) Color.White else ChColors.Muted, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(label, fontSize = 12.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, color = if (sel) Color.White else ChColors.Muted, maxLines = 1)
                                     }
                                 }
                             }
@@ -1187,7 +1216,7 @@ fun ChartPreviewDialog(
                         "listen" -> {
                             Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("Jump to a section (tap to seek, hold Loop above to repeat):", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    SectionHeaderRow(icon = Icons.Rounded.Headphones, title = "Sections", accent = ChColors.Cyan)
                                     FlowRow(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1232,7 +1261,7 @@ fun ChartPreviewDialog(
                         "redo" -> {
                             Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text("1. Tap a section to redo (highlighted purple on highway):", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFC4B5FD))
+                                    SectionHeaderRow(icon = Icons.Rounded.AutoAwesome, title = "Pick Section", accent = ChColors.PurpleBright)
                                     FlowRow(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1297,7 +1326,7 @@ fun ChartPreviewDialog(
                                         }
                                     }
 
-                                    Text("2. Pick how you want it re-charted:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFC4B5FD))
+                                    SectionHeaderRow(icon = Icons.Rounded.Tune, title = "Pick Vibe", accent = ChColors.PurpleBright)
                                     ChartStyleControlsEditor(
                                         controls = redoControls,
                                         modelsStatus = modelsStatus,
@@ -1306,6 +1335,7 @@ fun ChartPreviewDialog(
                                         showSeedControls = false,
                                         showInstruments = false,
                                         currentSongNps = currentSongNps,
+                                        showVibeHeader = false,
                                     )
 
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1313,15 +1343,15 @@ fun ChartPreviewDialog(
                                         FilterChip(selected = inpaintAllDiffs, onClick = { inpaintAllDiffs = true }, label = { Text("All 4 Difficulties", fontSize = 11.sp) })
                                     }
 
-                                    Button(
+                                    HeroGradientButton(
+                                        icon = Icons.Rounded.AutoAwesome,
+                                        text = "Draft Section",
+                                        colors = listOf(Color(0xFF8B5CF6), Color(0xFF6366F1)),
+                                        contentColor = Color.White,
                                         enabled = !jobRunning && barsList.isNotEmpty() && selectedPart in listOf("guitar", "bass", "drums"),
+                                        height = 48.dp,
                                         onClick = { triggerRedoSectionDraft() },
-                                        colors = ButtonDefaults.buttonColors(containerColor = INPAINT_PURPLE, contentColor = Color.White),
-                                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) {
-                                        Text("✨ Generate Draft (Compare A/B)", fontWeight = FontWeight.Bold)
-                                    }
+                                    )
                                     Text(
                                         if (serverSupportsDrafts) {
                                             "Saves as a safe Draft B first — your live chart won't change until you tap Keep & Sync."
@@ -1370,17 +1400,17 @@ fun ChartPreviewDialog(
                                                         )
                                                     }
                                                     if (!tk.isActive) {
-                                                        TextButton(
+                                                        IconButton(
                                                             enabled = !jobRunning,
                                                             onClick = { scope.launch { loadDraftTake(activeBase, tk) } },
-                                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                                        ) { Text("A/B", fontSize = 11.sp, color = Color(0xFFC4B5FD)) }
-                                                        TextButton(
+                                                            modifier = Modifier.size(32.dp),
+                                                        ) { Icon(Icons.Rounded.SwapHoriz, contentDescription = "A/B", tint = ChColors.PurpleBright, modifier = Modifier.size(18.dp)) }
+                                                        IconButton(
                                                             enabled = !jobRunning,
                                                             onClick = { applyTakeAndBgSync(tk.id) },
-                                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                                        ) { Text("Use", fontSize = 11.sp, color = Color(0xFF22C55E)) }
-                                                        TextButton(
+                                                            modifier = Modifier.size(32.dp),
+                                                        ) { Icon(Icons.Rounded.CheckCircle, contentDescription = "Use", tint = ChColors.Green, modifier = Modifier.size(18.dp)) }
+                                                        IconButton(
                                                             enabled = !jobRunning,
                                                             onClick = {
                                                                 scope.launch {
@@ -1391,8 +1421,8 @@ fun ChartPreviewDialog(
                                                                     refreshTakes(activeBase)
                                                                 }
                                                             },
-                                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                                        ) { Text("×", fontSize = 14.sp, color = Color(0xFFFCA5A5)) }
+                                                            modifier = Modifier.size(32.dp),
+                                                        ) { Icon(Icons.Rounded.Close, contentDescription = "Delete", tint = Color(0xFFFCA5A5), modifier = Modifier.size(18.dp)) }
                                                     }
                                                 }
                                             }
@@ -1409,15 +1439,15 @@ fun ChartPreviewDialog(
                                         showSeedControls = false,
                                         currentSongNps = currentSongNps,
                                     )
-                                    Button(
+                                    HeroGradientButton(
+                                        icon = Icons.Rounded.Casino,
+                                        text = "Draft Full Song",
+                                        colors = listOf(Color(0xFF8B5CF6), Color(0xFF6366F1)),
+                                        contentColor = Color.White,
                                         enabled = !jobRunning,
+                                        height = 48.dp,
                                         onClick = { triggerFullRerollDraft() },
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C5CFF), contentColor = Color.White),
-                                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) {
-                                        Text("🎲 Generate Full Draft (Compare A/B)", fontWeight = FontWeight.Bold)
-                                    }
+                                    )
                                 }
                             }
                         }
