@@ -1104,6 +1104,17 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                             portable_prof.write_text(p_merged, encoding="utf-8")
                         except Exception as p_exc:
                             log.warning("portable PlayerData profiles.ini merge failed: %s", p_exc)
+
+                # Mirror scoredata.bin into portable GameData\ if present
+                if safe.lower() == "locallow/scoredata.bin":
+                    portable_scores = BRIDGE_DIR / "CloneHero" / "GameData" / "scoredata.bin"
+                    if portable_scores.parent.is_dir():
+                        try:
+                            if portable_scores.is_file():
+                                shutil.copy2(portable_scores, portable_scores.with_suffix(".bin.bak"))
+                            portable_scores.write_bytes(bytes(buf))
+                        except Exception as s_exc:
+                            log.warning("portable GameData scoredata.bin mirror failed: %s", s_exc)
     except zipfile.BadZipFile:
         return {"ok": False, "error": "Invalid zip bundle"}
     except Exception as exc:
