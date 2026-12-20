@@ -52,4 +52,24 @@ if (-not $PythonExe) {
 }
 
 Start-Process -FilePath $PythonExe -ArgumentList $PythonArgs -WorkingDirectory (Join-Path $InstallDir "pc-daemon") -WindowStyle Hidden
+
+# Also start Suno2CH server if installed alongside the Bridge daemon
+$SunoDir = Join-Path $InstallDir "Suno2CH"
+if (-not (Test-Path (Join-Path $SunoDir "phone_server.py"))) {
+    $SunoDir = Join-Path $InstallDir "suno2ch"
+}
+$SunoPy = Join-Path $SunoDir "phone_server.py"
+if (Test-Path $SunoPy) {
+    $sunoUp = $false
+    try {
+        $sr = Invoke-WebRequest -Uri "http://127.0.0.1:18771/api/health" -UseBasicParsing -TimeoutSec 2
+        if ($sr.StatusCode -eq 200) { $sunoUp = $true }
+    } catch {}
+    if (-not $sunoUp) {
+        $venvPyw = Join-Path $SunoDir "venv\Scripts\pythonw.exe"
+        $sunoExe = if (Test-Path $venvPyw) { $venvPyw } else { $PythonExe }
+        $sunoArgs = @('"' + $SunoPy + '"')
+        Start-Process -FilePath $sunoExe -ArgumentList $sunoArgs -WorkingDirectory $SunoDir -WindowStyle Hidden
+    }
+}
 exit 0

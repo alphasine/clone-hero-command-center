@@ -1,4 +1,4 @@
-﻿# Clone Hero Command Center + Suno2CH v3 — Zero-Reinstall PC/Laptop Updater
+# Clone Hero Command Center + Suno2CH v3 -- Zero-Reinstall PC/Laptop Updater
 # Preserves venv/, autochart_models/, autochart_cache/, Songs/, and config.json.
 # Run on any PC/laptop with:
 #   irm https://raw.githubusercontent.com/alphasine/clone-hero-command-center/main/suno2ch/update_on_pc.ps1 | iex

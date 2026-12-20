@@ -13,6 +13,8 @@ import shutil
 import socket
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -703,12 +705,14 @@ async def api_song_inpaint(folder: str, request: Request) -> JSONResponse:
 
 
 @app.delete("/api/songs/{folder}")
-def api_delete_song(folder: str) -> dict[str, Any]:
-    target = _safe_song_dir(folder)
-    if not target.exists():
+async def api_delete_song(folder: str, propagate: int = 1, delete_phone: int = 1) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+    me = _role()
+    peer = _peer_role()
+    res = await run_in_threadpool(delete_song_everywhere, folder, bool(propagate), bool(delete_phone))
+    if propagate != 0 and res.get(me) == "already_absent" and res.get(peer) != "deleted" and res.get("phone") != "ok":
         raise HTTPException(status_code=404, detail="Song not found")
-    shutil.rmtree(target)
-    return {"ok": True, "deleted": folder}
+    return {"ok": True, "deleted": folder, "sync": res}
 
 
 @app.post("/api/chart")
@@ -1015,6 +1019,81 @@ def _phone_has_song(folder: str) -> Optional[bool]:
         return "notes.chart" in {line.strip() for line in (r.stdout or "").splitlines() if line.strip()}
     except Exception:
         return None
+
+
+def _delete_phone_song(folder: str) -> str:
+    if not folder or "/" in folder or "\\" in folder or folder in (".", "..") or ".." in Path(folder).parts:
+        return "error: invalid folder name"
+    _safe_song_dir(folder)
+    adb = _find_adb()
+    if not adb:
+        return "offline: adb not found on this PC"
+    serial = _adb_phone_serial(adb)
+    if not serial:
+        return "offline: phone not connected via adb"
+    remote = f"{PHONE_SONGS_DIR}/Suno Originals/{folder}"
+    try:
+        r = _adb_run(adb, ["-s", serial, "shell", f"rm -rf {shlex.quote(remote)}"], timeout=20)
+        if r.returncode != 0:
+            return "error: " + ((r.stderr or r.stdout).strip()[:160] or "rm failed")
+        return "ok"
+    except Exception as exc:
+        return "error: " + str(exc)[:160]
+
+
+def delete_song_everywhere(folder: str, propagate: bool = True, delete_phone: bool = True) -> dict[str, Any]:
+    """Delete a song folder locally, on the peer PC, and on the connected phone."""
+    if not folder or "/" in folder or "\\" in folder or folder in (".", "..") or ".." in Path(folder).parts:
+        raise HTTPException(status_code=400, detail="Invalid folder")
+    with _sync_lock:
+        me, peer = _role(), _peer_role()
+        result: dict[str, Any] = {me: None, peer: None, "phone": None, "from": me}
+        target = _safe_song_dir(folder)
+        if target.exists():
+            shutil.rmtree(target)
+            result[me] = "deleted"
+        else:
+            result[me] = "already_absent"
+
+        phone_done = False
+        peer_base = _peer_base()
+        if propagate and peer_base:
+            enc = urllib.parse.quote(folder, safe="")
+            url = peer_base + f"/api/songs/{enc}?propagate=0&delete_phone=" + ("1" if delete_phone else "0")
+            try:
+                resp = _http_json(url, method="DELETE", timeout=30)
+                peer_sync = resp.get("sync") if isinstance(resp.get("sync"), dict) else {}
+                peer_state = peer_sync.get(peer)
+                result[peer] = peer_state if peer_state else ("deleted" if resp.get("ok") else "error: " + str(resp)[:140])
+                p_phone = peer_sync.get("phone") or resp.get("phone")
+                if p_phone in ("ok", "deleted", "already_absent"):
+                    result["phone"] = "ok" if p_phone in ("ok", "deleted") else p_phone
+                    phone_done = True
+                elif p_phone:
+                    result["phone"] = p_phone
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    result[peer] = "already_absent"
+                else:
+                    result[peer] = f"error: HTTP {exc.code}"
+            except Exception as exc:
+                result[peer] = "offline: " + str(exc)[:140]
+        elif propagate:
+            result[peer] = "skipped"
+        else:
+            result[peer] = "skipped"
+
+        if delete_phone and not phone_done:
+            local_phone = _delete_phone_song(folder)
+            if local_phone == "ok":
+                result["phone"] = "ok"
+            elif result.get("phone") is None or str(result.get("phone")).startswith("offline"):
+                result["phone"] = local_phone
+        elif not delete_phone:
+            result["phone"] = "skipped"
+        if result.get("phone") is None:
+            result["phone"] = "offline: no adb path to phone"
+        return result
 
 
 def sync_song(folder: str, propagate: bool = True, sync_phone: bool = True) -> dict[str, Any]:

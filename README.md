@@ -16,7 +16,7 @@ Paste a Suno link (or drop an MP3) from your Android phone or mobile browser. Yo
 </p>
 
 <p align="center">
-  <a href="https://github.com/alphasine/clone-hero-command-center/releases/latest"><strong>⬇️ Download v2.4.0 Installer</strong></a> ·
+  <a href="https://github.com/alphasine/clone-hero-command-center/releases/latest"><strong>⬇️ Download v2.6.1 Release</strong></a> ·
   <a href="advert/clone_hero_command_center_ad.mp4"><strong>🎬 Watch Full 32s HD Video</strong></a> ·
   <a href="docs/presentation/Clone_Hero_Command_Center_Deck.pptx"><strong>📊 Slide Deck (11 slides)</strong></a> ·
   <a href="docs/ARCHITECTURE.md"><strong>🏗️ Architecture Docs</strong></a>
@@ -26,14 +26,27 @@ Paste a Suno link (or drop an MP3) from your Android phone or mobile browser. Yo
 
 ## Quick Install (Windows + Offline QR Phone Pairing)
 
-The fastest way to get playing is the single Windows installer on the **[GitHub Releases](https://github.com/alphasine/clone-hero-command-center/releases/latest)** page:
+### Option A: Brand-New Windows PC (Recommended — 1 Command)
+Open PowerShell on any Windows 10/11 PC and run:
+```powershell
+irm https://raw.githubusercontent.com/alphasine/clone-hero-command-center/main/installer/quick_setup_pc.ps1 | iex
+```
+It automatically installs missing prerequisites (`git`, Python 3.11, Node.js LTS, FFmpeg via `winget`), sets up **PC Bridge (`18770`)** + **Suno2CH v3 (`18771`)** + **Fretformer 3 Guitar** (CUDA GPU or CPU), adds Windows Firewall rules (Private + Public `LocalSubnet`), registers login auto-start, downloads the latest Android `.apk`, and opens **`http://localhost:18770/pair`** with a **100% offline QR code**.
 
-1. Download and run **`CloneHeroCommandCenter-Setup.exe`** on your Windows PC (requires Python 3 on `PATH`).
-2. The installer sets up the PC Bridge Daemon, Suno2CH v3, Windows Firewall rule (TCP `18770`, Private Wi-Fi), login auto-start, and Desktop/Start Menu shortcuts.
-3. When installation finishes, your browser automatically opens **`http://localhost:18770/pair`** with a **100% offline QR code**.
-4. **Scan the QR code** with your Android phone on the same Wi-Fi network:
-   - Tap **1. Install Android App (.apk)** (Android asks once to allow *Install unknown apps* for your browser).
-   - Tap **2. Connect App to This PC** (`chbridge://pair`) to auto-pair with zero IP typing.
+**Already installed on a PC or laptop? Update in ~5 seconds** (preserves your `venv`, models, songs, and `config.json`):
+```powershell
+irm https://raw.githubusercontent.com/alphasine/clone-hero-command-center/main/suno2ch/update_on_pc.ps1 | iex
+```
+
+### Option B: Windows Installer (`.exe`)
+You can also download **`CloneHeroCommandCenter-Setup.exe`** from **[GitHub Releases](https://github.com/alphasine/clone-hero-command-center/releases/latest)** (note: the `.exe` release is updated periodically; Option A always installs the latest `main` + latest APK).
+
+### Pair Your Android Phone (QR Code — Zero IP Typing)
+1. Make sure your phone and PC are on the same Wi-Fi network (or Tailscale).
+2. **Scan the QR code** on `http://localhost:18770/pair` with your phone camera:
+   - Tap **1. Install Android App (.apk)** (allow *Install unknown apps* once for your browser).
+   - Tap **2. Connect App to This PC** (or **Pair as 2nd PC** / **Connect via Tailscale**).
+3. You're live! Deleting a song from the app now removes it across **Desktop, Laptop, and Phone** together.
 
 > You can reopen the QR pairing screen anytime from the Desktop or Start Menu shortcut **"Clone Hero Command Center — Pair Phone (QR)"**. Want to bundle starter songs into your own custom installer build? Drop song folders into `installer/starter-songs/` and run `installer/build_installer.sh`.
 
@@ -81,7 +94,7 @@ The fastest way to get playing is the single Windows installer on the **[GitHub 
 │   └── test_ch_bridge.py
 ├── suno2ch/              Suno2CH v3 converter + phone server (port 18771)
 │   ├── suno2ch.py                conversion pipeline (CLI, reroll, inpaint, model manager)
-│   ├── phone_server.py           FastAPI server + preview/takes/A-B/inpaint API + 3-device sync
+│   ├── phone_server.py           FastAPI server + preview/takes/A-B/inpaint/delete-sync API + 3-device sync
 │   ├── chart_inspector.py        notes.chart -> ms-indexed JSON + 80-bin density sparkline parser
 │   ├── takes_store.py            non-destructive .takes/ draft store for A/B Compare & undo
 │   ├── mobile_ui.html            phone web UI
@@ -89,11 +102,13 @@ The fastest way to get playing is the single Windows installer on the **[GitHub 
 │   ├── autochart_runner.cjs      headless Autochart 0.3.1 / Fretformer 3 runner (controls, inpaint, multi-part)
 │   ├── autochart_runtime/        Autochart 0.3.1 engine source (no node_modules, no model weights)
 │   ├── install_on_pc.ps1         Windows installer for Suno2CH
+│   ├── update_on_pc.ps1          zero-reinstall 1-line updater for existing PCs/laptops
 │   ├── test_autochart_sanitize.cjs
 │   ├── test_chart_inspector.py
 │   ├── test_takes_store.py
+│   ├── test_delete_sync.py
 │   └── requirements.txt
-├── installer/            Windows NSIS installer scripts + starter-songs hook
+├── installer/            quick_setup_pc.ps1, NSIS installer scripts, starter-songs hook
 ├── advert/               ad.html, clone_hero_command_center_ad.mp4, frames_preview/
 ├── docs/
 │   ├── ARCHITECTURE.md           ports, data flow, chart rules

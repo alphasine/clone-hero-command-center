@@ -29,10 +29,19 @@ if (Test-Path $StarterDir) {
     }
 }
 
-# 3. Add Windows Firewall inbound TCP rule for port 18770 (Private profile)
-$RuleName = "Clone Hero Command Center Bridge (TCP 18770)"
-& netsh advfirewall firewall delete rule name="$RuleName" 2>$null | Out-Null
-& netsh advfirewall firewall add rule name="$RuleName" dir=in action=allow protocol=TCP localport=18770 profile=private 2>$null | Out-Null
+# 3. Add Windows Firewall inbound TCP rules for ports 18770 and 18771
+#    Private profile + Public profile scoped to LocalSubnet so fresh PCs pair immediately.
+$RuleDefs = @(
+    @{ Name = "Clone Hero Command Center Bridge (TCP 18770 Private)"; Port = 18770; Profile = "private"; RemoteIp = "any" },
+    @{ Name = "Clone Hero Command Center Bridge (TCP 18770 LocalSubnet)"; Port = 18770; Profile = "public"; RemoteIp = "localsubnet" },
+    @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 Private)"; Port = 18771; Profile = "private"; RemoteIp = "any" },
+    @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 LocalSubnet)"; Port = 18771; Profile = "public"; RemoteIp = "localsubnet" }
+)
+& netsh advfirewall firewall delete rule name="Clone Hero Command Center Bridge (TCP 18770)" 2>$null | Out-Null
+foreach ($rd in $RuleDefs) {
+    & netsh advfirewall firewall delete rule name="$($rd.Name)" 2>$null | Out-Null
+    & netsh advfirewall firewall add rule name="$($rd.Name)" dir=in action=allow protocol=TCP localport=$($rd.Port) profile=$($rd.Profile) remoteip=$($rd.RemoteIp) 2>$null | Out-Null
+}
 
 # 4. Register auto-start on login (HKCU Run)
 $StartScript = Join-Path $InstallDir "scripts\start_daemon.ps1"

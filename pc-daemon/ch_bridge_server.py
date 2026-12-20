@@ -52,7 +52,7 @@ REMOTE_SETTINGS_PATH = f"{REMOTE_CH_DIR}/settings.ini"
 # Phone adb address (IP:port or serial). Configure via CH_BRIDGE_PHONE env var or the saved daemon state.
 DEFAULT_PHONE = os.environ.get("CH_BRIDGE_PHONE", "").strip()
 PORT = 18770
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.6.1"
 MAX_BUNDLE_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
 MAX_UNZIPPED_BUNDLE_BYTES = 100 * 1024 * 1024  # 100 MB extracted safety cap
 BRIDGE_AUTH_TOKEN = os.environ.get("CH_BRIDGE_TOKEN", "").strip()
@@ -1245,12 +1245,31 @@ def get_apk_path() -> Optional[Path]:
     return None
 
 
+def _probe_suno_ready() -> bool:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:18771/api/health", timeout=0.6) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+            return bool(data.get("ok"))
+    except Exception:
+        return False
+
+
 def build_pair_info(port: int = PORT) -> dict[str, Any]:
     hostname = socket.gethostname()
     lan_ip = detect_lan_ip()
     tailscale_ip = detect_tailscale_ip()
+    default_target = "msi" if "msi" in hostname.lower() else "desktop"
     pair_url = f"http://{lan_ip}:{port}/pair?from=qr"
-    deep_link = f"chbridge://pair?host={quote(lan_ip)}&port={port}&name={quote(hostname)}"
+    deep_link_desktop = f"chbridge://pair?host={quote(lan_ip)}&port={port}&name={quote(hostname)}&target=desktop"
+    deep_link_msi = f"chbridge://pair?host={quote(lan_ip)}&port={port}&name={quote(hostname)}&target=msi"
+    deep_link = deep_link_msi if default_target == "msi" else deep_link_desktop
+    deep_link_tailscale = (
+        f"chbridge://pair?host={quote(tailscale_ip)}&port={port}&name={quote(hostname)}&target={default_target}"
+        if tailscale_ip
+        else None
+    )
     apk = get_apk_path()
     return {
         "ok": True,
@@ -1258,9 +1277,14 @@ def build_pair_info(port: int = PORT) -> dict[str, Any]:
         "lan_ip": lan_ip,
         "tailscale_ip": tailscale_ip,
         "port": port,
+        "default_target": default_target,
         "pair_url": pair_url,
         "deep_link": deep_link,
+        "deep_link_desktop": deep_link_desktop,
+        "deep_link_msi": deep_link_msi,
+        "deep_link_tailscale": deep_link_tailscale,
         "apk_available": apk is not None,
+        "suno_ready": _probe_suno_ready(),
         "version": APP_VERSION,
     }
 
@@ -1272,16 +1296,23 @@ def render_pair_html(info: dict[str, Any]) -> str:
 
     pair_url = str(info["pair_url"])
     deep_link = str(info["deep_link"])
+    default_target = str(info.get("default_target") or "desktop")
+    alt_label = "Pair as Desktop (1st PC)" if default_target == "msi" else "Pair as 2nd PC (Laptop / MSI)"
+    alt_link = str(info.get("deep_link_desktop") if default_target == "msi" else info.get("deep_link_msi") or deep_link)
+    ts_deep_link = str(info["deep_link_tailscale"]) if info.get("deep_link_tailscale") else None
     hostname = html.escape(str(info["hostname"]))
     lan_ip = html.escape(str(info["lan_ip"]))
     ts_ip = html.escape(str(info["tailscale_ip"])) if info.get("tailscale_ip") else None
     port = int(info["port"])
     version = html.escape(str(info.get("version", APP_VERSION)))
     apk_available = bool(info.get("apk_available"))
+    suno_ready = bool(info.get("suno_ready"))
 
     svg_qr = qr_svg.qr_to_svg(pair_url, quiet_zone=4, module_px=7)
     esc_pair_url = html.escape(pair_url, quote=True)
     esc_deep_link = html.escape(deep_link, quote=True)
+    esc_alt_link = html.escape(alt_link, quote=True)
+    esc_alt_label = html.escape(alt_label)
 
     if apk_available:
         apk_btn = (
@@ -1297,6 +1328,14 @@ def render_pair_html(info: dict[str, Any]) -> str:
         )
 
     ts_row = f'<div class="meta-row"><span>Tailscale IP</span><code>{ts_ip}</code></div>' if ts_ip else ""
+    suno_status_text = "Ready" if suno_ready else "Starting"
+    suno_status_color = "#22c55e" if suno_ready else "#f59e0b"
+    suno_row = f'<div class="meta-row"><span>Suno2CH Studio</span><code style="color:{suno_status_color}">{suno_status_text}</code></div>'
+    ts_btn = (
+        f'<a class="btn btn-outline" href="{html.escape(ts_deep_link, quote=True)}">Connect via Tailscale (works anywhere)</a>'
+        if ts_deep_link
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1431,6 +1470,14 @@ def render_pair_html(info: dict[str, Any]) -> str:
     background: var(--sky);
     color: var(--sky-dark);
   }}
+  .btn-outline {{
+    background: transparent;
+    color: var(--text);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    padding: 10px 14px;
+  }}
+  .btn-outline:hover {{ border-color: var(--sky); color: var(--sky); }}
   .btn-disabled {{
     background: var(--card2);
     color: var(--muted);
@@ -1488,6 +1535,8 @@ def render_pair_html(info: dict[str, Any]) -> str:
     <div class="actions">
       {apk_btn}
       <a class="btn btn-secondary" href="{esc_deep_link}">2. Connect App to This PC</a>
+      <a class="btn btn-outline" href="{esc_alt_link}">{esc_alt_label}</a>
+      {ts_btn}
       <p class="hint">Already installed? Tap above to auto-pair without typing any IP address.</p>
     </div>
 
@@ -1495,6 +1544,7 @@ def render_pair_html(info: dict[str, Any]) -> str:
       <div class="meta-row"><span>PC Name</span><code>{hostname}</code></div>
       <div class="meta-row"><span>LAN IP</span><code>{lan_ip}:{port}</code></div>
       {ts_row}
+      {suno_row}
     </div>
 
     <ol class="steps">

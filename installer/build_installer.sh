@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_VERSION="${APP_VERSION:-2.4.0}"
+APP_VERSION="${APP_VERSION:-2.6.1}"
 APK_SRC="${APK_PATH:-$REPO_ROOT/android-app/app/build/outputs/apk/debug/app-debug.apk}"
 OUT_DIR="$REPO_ROOT/dist-release"
 OUT_EXE="$OUT_DIR/CloneHeroCommandCenter-Setup.exe"

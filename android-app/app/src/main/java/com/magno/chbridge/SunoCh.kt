@@ -215,6 +215,12 @@ data class TakesResult(
     val takes: List<TakeInfo> = emptyList(),
 )
 
+data class DeleteResult(
+    val ok: Boolean,
+    val syncBadge: String = "",
+    val peerHandled: Boolean = false,
+)
+
 data class JobResultSummary(
     val folderName: String,
     val title: String,
@@ -481,12 +487,32 @@ class SunoApi {
         }
     }
 
-    suspend fun deleteSong(base: String, folder: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun deleteSong(
+        base: String,
+        folder: String,
+        propagate: Boolean = true,
+        deletePhone: Boolean = true,
+    ): DeleteResult = withContext(Dispatchers.IO) {
         try {
-            val url = "$base/api/songs/${encodeFolderSegment(folder)}"
-            client.newCall(Request.Builder().url(url).delete().build()).execute().use { it.isSuccessful }
+            val q = "?propagate=${if (propagate) 1 else 0}&delete_phone=${if (deletePhone) 1 else 0}"
+            val url = "$base/api/songs/${encodeFolderSegment(folder)}$q"
+            client.newCall(Request.Builder().url(url).delete().build()).execute().use { r ->
+                val txt = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    return@withContext DeleteResult(ok = (r.code == 404 && !propagate))
+                }
+                val j = runCatching { JSONObject(txt) }.getOrNull()
+                val syncObj = j?.optJSONObject("sync")
+                val badge = syncText(syncObj)
+                val peerState = listOf("desktop", "msi").mapNotNull { k ->
+                    val v = syncObj?.optString(k, "")?.trim().orEmpty()
+                    if (v.isBlank() || v == "local") null else v
+                }.firstOrNull().orEmpty()
+                val peerHandled = peerState == "deleted" || peerState == "already_absent"
+                DeleteResult(ok = true, syncBadge = badge, peerHandled = peerHandled)
+            }
         } catch (e: Exception) {
-            false
+            DeleteResult(ok = false)
         }
     }
 
@@ -877,7 +903,8 @@ fun syncText(sync: JSONObject?): String {
     fun badge(key: String, label: String): String {
         val v = sync.optString(key, "")
         val mark = when {
-            v == "ok" || v == "local" -> "✓"
+            v == "ok" || v == "local" || v == "deleted" || v == "already_absent" -> "✓"
+            v == "skipped" -> "–"
             v.isBlank() || v == "null" -> "?"
             else -> "✗"
         }
@@ -897,7 +924,13 @@ fun SunoChSection(desktopBridgeUrl: String, msiBridgeUrl: String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val api = remember { SunoApi() }
-    var useDesktop by remember { mutableStateOf(false) }
+    val desktopConfigured = desktopBridgeUrl.isNotBlank() && !desktopBridgeUrl.contains("<YOUR_")
+    val msiConfigured = msiBridgeUrl.isNotBlank() && !msiBridgeUrl.contains("<YOUR_")
+    var useDesktop by remember { mutableStateOf(!msiConfigured) }
+    LaunchedEffect(desktopBridgeUrl, msiBridgeUrl) {
+        if (!useDesktop && !msiConfigured && desktopConfigured) useDesktop = true
+        else if (useDesktop && !desktopConfigured && msiConfigured) useDesktop = false
+    }
     val pcLabel = if (useDesktop) "Desktop" else "MSI"
     val bridgeUrl = if (useDesktop) desktopBridgeUrl else msiBridgeUrl
     val base = remember(bridgeUrl) { api.sunoBase(bridgeUrl) }
@@ -1304,19 +1337,35 @@ fun SunoChSection(desktopBridgeUrl: String, msiBridgeUrl: String) {
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Delete song?") },
-            text = { Text("Remove \"${target.name}\" from $pcLabel Clone Hero library?") },
+            text = { Text("Remove \"${target.name}\" from all synced devices (Desktop, MSI & Phone)?") },
             confirmButton = {
                 TextButton(onClick = {
                     pendingDelete = null
                     scope.launch {
-                        val ok = api.deleteSong(base, target.folder)
-                        if (!ok) {
+                        val res = api.deleteSong(base, target.folder, propagate = true, deletePhone = true)
+                        var otherOk: Boolean? = null
+                        val otherBridge = if (useDesktop) msiBridgeUrl else desktopBridgeUrl
+                        val otherConfigured = otherBridge.isNotBlank() && !otherBridge.contains("<YOUR_")
+                        if (res.ok && otherConfigured && !res.peerHandled) {
+                            val otherBase = api.sunoBase(otherBridge)
+                            otherOk = api.deleteSong(otherBase, target.folder, propagate = false, deletePhone = false).ok
+                        }
+                        if (!res.ok) {
                             isError = true
                             status = "Could not delete ${target.name}"
+                        } else {
+                            isError = false
+                            val extra = when {
+                                res.syncBadge.isNotBlank() -> " (${res.syncBadge})"
+                                otherOk == true -> " (both PCs updated)"
+                                otherOk == false -> " (other PC offline)"
+                                else -> ""
+                            }
+                            status = "Deleted ${target.name}$extra"
                         }
                         refresh()
                     }
-                }) { Text("Delete", color = Color(0xFFEF4444)) }
+                }) { Text("Delete Everywhere", color = Color(0xFFEF4444)) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }

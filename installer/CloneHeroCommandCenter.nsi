@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.4.0"
+  !define APP_VERSION "2.6.1"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "stage"

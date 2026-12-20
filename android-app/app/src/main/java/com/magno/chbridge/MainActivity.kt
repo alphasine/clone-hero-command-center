@@ -47,6 +47,24 @@ private const val DEFAULT_PHONE_ADDR = ""
 private const val DEFAULT_DESKTOP_URL = "http://<YOUR_PC_IP>:18770"
 private const val DEFAULT_MSI_URL = "http://<YOUR_GAMING_LAPTOP_IP>:18770"
 
+private fun isConfiguredBridgeUrl(raw: String): Boolean {
+    val u = raw.trim()
+    return u.isNotBlank() && !u.contains("<YOUR_")
+}
+
+private fun normalizeBridgeUrl(raw: String): String {
+    val t = raw.trim().trimEnd('/')
+    if (t.isBlank() || t.contains("<YOUR_")) return t
+    val withScheme = if (t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true)) t else "http://$t"
+    val afterScheme = withScheme.substringAfter("://")
+    val hostPart = afterScheme.substringBefore("/")
+    val pathPart = if (afterScheme.contains("/")) "/" + afterScheme.substringAfter("/") else ""
+    val hasPort = hostPart.contains(":")
+    val finalHost = if (hasPort) hostPart else "$hostPart:18770"
+    val scheme = withScheme.substringBefore("://").lowercase()
+    return "$scheme://$finalHost$pathPart"
+}
+
 enum class TargetDevice(val key: String, val label: String, val shortLabel: String) {
     PHONE("phone", "Phone", "Phone"),
     DESKTOP("desktop", "Desktop (HDMI)", "Desktop"),
@@ -309,7 +327,7 @@ fun CloneHeroBridgeScreen() {
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "3-Device Guitar, HDMI & Sync Hub · v2.6.0",
+                    text = "3-Device Guitar, HDMI & Sync Hub · v2.6.1",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -429,6 +447,45 @@ fun CloneHeroBridgeScreen() {
         if (sunoSection) {
             SunoChSection(desktopBridgeUrl = desktopUrl, msiBridgeUrl = msiUrl)
         } else {
+
+        // Quick Connect Setup card (shown on brand-new phones before pairing any PC)
+        if (!sunoSection && !isConfiguredBridgeUrl(desktopUrl) && !isConfiguredBridgeUrl(msiUrl)) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF14212B)),
+                border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.55f)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "QUICK CONNECT SETUP",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp,
+                        color = Color(0xFF38BDF8)
+                    )
+                    Text(
+                        text = "Open http://localhost:18770/pair on your PC and scan the QR code to connect automatically — or enter your PC IP below.",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Button(
+                        onClick = { settingsExpanded = true },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF38BDF8),
+                            contentColor = Color(0xFF071824)
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(42.dp)
+                    ) {
+                        Text("Enter PC IP Manually", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
 
         // Feedback Banner (slim dismissible pill for routine refreshes)
         bannerText?.let { msg ->
@@ -936,10 +993,16 @@ fun CloneHeroBridgeScreen() {
                     ) {
                         Button(
                             onClick = {
+                                val cleanDesktop = normalizeBridgeUrl(desktopUrl)
+                                val cleanMsi = normalizeBridgeUrl(msiUrl)
+                                val cleanPhone = phoneAddr.trim()
+                                desktopUrl = cleanDesktop
+                                msiUrl = cleanMsi
+                                phoneAddr = cleanPhone
                                 prefs.edit()
-                                    .putString("pc_url", desktopUrl.trim())
-                                    .putString("msi_url", msiUrl.trim())
-                                    .putString("phone_addr", phoneAddr.trim())
+                                    .putString("pc_url", cleanDesktop)
+                                    .putString("msi_url", cleanMsi)
+                                    .putString("phone_addr", cleanPhone)
                                     .apply()
                                 showBanner("Connection settings saved")
                                 scope.launch { refreshAllStatuses() }
