@@ -2,6 +2,8 @@ package com.magno.chbridge
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
@@ -55,6 +57,49 @@ private const val DEFAULT_MSI_URL = "http://<YOUR_GAMING_LAPTOP_IP>:18770"
 private fun isConfiguredBridgeUrl(raw: String): Boolean {
     val u = raw.trim()
     return u.isNotBlank() && !u.contains("<YOUR_")
+}
+
+private fun isTailscaleBridgeUrl(raw: String): Boolean {
+    val m = Regex("https?://(\\d{1,3})\\.(\\d{1,3})\\.\\d{1,3}\\.\\d{1,3}").find(raw.trim()) ?: return false
+    val a = m.groupValues[1].toIntOrNull() ?: return false
+    val b = m.groupValues[2].toIntOrNull() ?: return false
+    return a == 100 && b in 64..127
+}
+
+private fun isNetworkAvailable(context: Context): Boolean = runCatching {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching true
+    val net = cm.activeNetwork ?: return@runCatching false
+    val caps = cm.getNetworkCapabilities(net) ?: return@runCatching false
+    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+}.getOrDefault(true)
+
+private fun isVpnActive(context: Context): Boolean = runCatching {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching false
+    cm.allNetworks.any { net ->
+        cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    }
+}.getOrDefault(false)
+
+private fun openTailscaleOrVpn(context: Context) {
+    val tsIntent = context.packageManager.getLaunchIntentForPackage("com.tailscale.ipn")
+    if (tsIntent != null) {
+        tsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(tsIntent)
+        return
+    }
+    runCatching {
+        context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.onFailure {
+        context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+}
+
+private fun openWifiSettings(context: Context) {
+    runCatching {
+        context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.onFailure {
+        context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
 }
 
 private fun normalizeBridgeUrl(raw: String): String {
@@ -316,6 +361,42 @@ fun CloneHeroBridgeScreen() {
         TargetDevice.MSI -> msiStatus.online
     }
     val onlineCount = listOf(phoneStatus.online, desktopStatus.online, msiStatus.online).count { it }
+    val networkUp = isNetworkAvailable(context)
+    val vpnUp = isVpnActive(context)
+    val needsTailscale = (!desktopStatus.online && isTailscaleBridgeUrl(desktopUrl) && !vpnUp) ||
+        (!msiStatus.online && isTailscaleBridgeUrl(msiUrl) && !vpnUp)
+
+    fun smartFixBridge(label: String, url: String) {
+        if (!isConfiguredBridgeUrl(url)) {
+            settingsOpen = true
+            return
+        }
+        if (!isNetworkAvailable(context)) {
+            showBanner("Phone offline — turn on Wi-Fi", isError = true)
+            openWifiSettings(context)
+            return
+        }
+        if (isTailscaleBridgeUrl(url) && !isVpnActive(context)) {
+            showBanner("Tailscale VPN is off — opening Tailscale", isError = true)
+            openTailscaleOrVpn(context)
+            return
+        }
+        scope.launch {
+            showBanner("Checking $label...")
+            refreshAllStatuses()
+            val okNow = when (label) {
+                "Desktop" -> desktopStatus.online
+                "MSI" -> msiStatus.online
+                else -> phoneStatus.online
+            }
+            if (okNow) {
+                showBanner("$label connected!")
+            } else {
+                showBanner("$label unreachable — check IP or power", isError = true)
+                settingsOpen = true
+            }
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(ChColors.Bg)) {
         Column(Modifier.fillMaxSize()) {
@@ -508,6 +589,61 @@ fun CloneHeroBridgeScreen() {
                             }
                         }
 
+                        // Smart Network / Tailscale Alert Banner (shown before generic Fix popups)
+                        if (!networkUp) {
+                            Surface(
+                                color = Color(0xFF331317),
+                                border = BorderStroke(1.dp, ChColors.Red.copy(alpha = 0.7f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    GlowingIconTile(Icons.Rounded.WifiOff, ChColors.Red, size = 34.dp, iconSize = 18.dp)
+                                    Column(Modifier.weight(1f)) {
+                                        Text("No Network", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = ChColors.Text)
+                                        Text("Turn on Wi-Fi to reach PCs", fontSize = 11.sp, color = ChColors.Muted)
+                                    }
+                                    Button(
+                                        onClick = { openWifiSettings(context) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = ChColors.Red, contentColor = Color.White),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.height(34.dp),
+                                    ) { Text("Wi-Fi", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                                }
+                            }
+                        } else if (needsTailscale) {
+                            Surface(
+                                color = Color(0xFF2A1F0D),
+                                border = BorderStroke(1.dp, ChColors.Amber.copy(alpha = 0.7f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    GlowingIconTile(Icons.Rounded.VpnKey, ChColors.Amber, size = 34.dp, iconSize = 18.dp)
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Tailscale VPN Off", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = ChColors.Text)
+                                        Text("Turn on Tailscale to reconnect", fontSize = 11.sp, color = ChColors.Muted)
+                                    }
+                                    Button(
+                                        onClick = { openTailscaleOrVpn(context) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = ChColors.Amber, contentColor = ChColors.AmberDark),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.height(34.dp),
+                                    ) { Text("Open", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                                }
+                            }
+                        }
+
                         // Compact dismissible status toast pill
                         bannerText?.let { msg ->
                             val isRoutine = !bannerIsError && msg.endsWith("refreshed")
@@ -666,25 +802,7 @@ fun CloneHeroBridgeScreen() {
                                 accent = if (isCurrentOnline) ChColors.Green else ChColors.Red,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
-                                    val url = activePcUrl(selectedDevice)
-                                    if (!isConfiguredBridgeUrl(url)) {
-                                        settingsOpen = true
-                                    } else {
-                                        scope.launch {
-                                            refreshAllStatuses()
-                                            val okNow = when (selectedDevice) {
-                                                TargetDevice.PHONE -> phoneStatus.online
-                                                TargetDevice.DESKTOP -> desktopStatus.online
-                                                TargetDevice.MSI -> msiStatus.online
-                                            }
-                                            if (okNow) {
-                                                showBanner("${selectedDevice.shortLabel} connected")
-                                            } else {
-                                                showBanner("${selectedDevice.shortLabel} unreachable — check IP/power", isError = true)
-                                                settingsOpen = true
-                                            }
-                                        }
-                                    }
+                                    smartFixBridge(selectedDevice.shortLabel, activePcUrl(selectedDevice))
                                 },
                             )
                             val guitars = if (isPhone) phoneStatus.xinputCount else pc.xinputCount
@@ -809,19 +927,8 @@ fun CloneHeroBridgeScreen() {
                                         onClick = {
                                             if (desktopStatus.online) {
                                                 selectedDevice = TargetDevice.DESKTOP
-                                            } else if (!isConfiguredBridgeUrl(desktopUrl)) {
-                                                settingsOpen = true
                                             } else {
-                                                scope.launch {
-                                                    showBanner("Checking Desktop...")
-                                                    refreshAllStatuses()
-                                                    if (desktopStatus.online) {
-                                                        showBanner("Desktop online!")
-                                                    } else {
-                                                        showBanner("Desktop offline — check IP or power", isError = true)
-                                                        settingsOpen = true
-                                                    }
-                                                }
+                                                smartFixBridge("Desktop", desktopUrl)
                                             }
                                         },
                                     )
@@ -835,19 +942,8 @@ fun CloneHeroBridgeScreen() {
                                         onClick = {
                                             if (msiStatus.online) {
                                                 selectedDevice = TargetDevice.MSI
-                                            } else if (!isConfiguredBridgeUrl(msiUrl)) {
-                                                settingsOpen = true
                                             } else {
-                                                scope.launch {
-                                                    showBanner("Checking MSI...")
-                                                    refreshAllStatuses()
-                                                    if (msiStatus.online) {
-                                                        showBanner("MSI online!")
-                                                    } else {
-                                                        showBanner("MSI offline — check IP or power", isError = true)
-                                                        settingsOpen = true
-                                                    }
-                                                }
+                                                smartFixBridge("MSI", msiUrl)
                                             }
                                         },
                                     )
