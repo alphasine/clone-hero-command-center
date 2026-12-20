@@ -291,7 +291,7 @@ function fileInstallSource(file) {
 }
 
 function sameFileIdentity(left, right) {
-  return Boolean(left && right && left.dev === right.dev && left.ino === right.ino);
+  return Boolean(left && right && (left.dev === right.dev || (process.platform === "win32" && (left.dev === 0 || right.dev === 0))) && left.ino === right.ino);
 }
 
 async function lstatIfPresent(filePath) {

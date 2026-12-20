@@ -1534,7 +1534,9 @@ def _run_autochart_v3(
         stderr_txt = proc.stderr.read() if proc.stderr else ""
         rc = proc.wait()
         if rc != 0 or not result_obj or not result_obj.get("ok"):
-            raise RuntimeError(f"Autochart v3 failed (rc={rc}): {stderr_txt[-400:]}")
+            err_lines = [ln.strip() for ln in stderr_txt.splitlines() if ln.strip() and not ln.strip().startswith("at ")]
+            err_summary = " | ".join(err_lines[-3:]) if err_lines else stderr_txt[-300:].strip()
+            raise RuntimeError(f"Autochart v3 failed (rc={rc}): {err_summary[:360]}")
         return result_obj
     finally:
         if opts_file and opts_file.exists():

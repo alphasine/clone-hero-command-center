@@ -39,9 +39,13 @@ function identityFromStat(stat) {
   };
 }
 
+function devicesMatch(leftDevice, rightDevice) {
+  return leftDevice === rightDevice || (process.platform === "win32" && (leftDevice === 0 || rightDevice === 0));
+}
+
 function sameIdentity(left, right, { includeTimes = true } = {}) {
   if (!left || !right) return false;
-  if (left.device != null && right.device != null && left.device !== right.device) return false;
+  if (left.device != null && right.device != null && !devicesMatch(left.device, right.device)) return false;
   if (left.inode != null && right.inode != null && left.inode !== right.inode) return false;
   if (left.size != null && right.size != null && left.size !== right.size) return false;
   if (includeTimes && left.lastModified != null && right.lastModified != null && left.lastModified !== right.lastModified) return false;
@@ -67,7 +71,7 @@ function sameDeviceInode(left, right) {
   const rightDevice = right?.dev ?? right?.device;
   const rightInode = right?.ino ?? right?.inode;
   return leftDevice != null && leftInode != null && rightDevice != null && rightInode != null &&
-    leftDevice === rightDevice && leftInode === rightInode;
+    devicesMatch(leftDevice, rightDevice) && leftInode === rightInode;
 }
 // Linux procfs supports child lookups beneath directory descriptors. macOS
 // /dev/fd exists but does not support /dev/fd/<directory-fd>/<child>; treating
@@ -443,10 +447,10 @@ async function openVerifiedExclusiveOutput(filePath, {
   const parentAfterValidation = await fs.lstat(canonicalParent);
   const realParentAfterValidation = await fs.realpath(canonicalParent);
   if (
-    rootAfterValidation.dev !== rootBefore.dev ||
+    !devicesMatch(rootAfterValidation.dev, rootBefore.dev) ||
     rootAfterValidation.ino !== rootBefore.ino ||
     realRootAfterValidation !== canonicalRoot ||
-    parentAfterValidation.dev !== parentBefore.dev ||
+    !devicesMatch(parentAfterValidation.dev, parentBefore.dev) ||
     parentAfterValidation.ino !== parentBefore.ino ||
     realParentAfterValidation !== canonicalParent ||
     (canonicalParent !== canonicalRoot && !isStrictChild(canonicalRoot, canonicalParent))
@@ -470,10 +474,10 @@ async function openVerifiedExclusiveOutput(filePath, {
     if (
       !opened.isFile() ||
       opened.nlink !== 1 ||
-      rootAfterOpen.dev !== rootBefore.dev ||
+      !devicesMatch(rootAfterOpen.dev, rootBefore.dev) ||
       rootAfterOpen.ino !== rootBefore.ino ||
       realRootAfterOpen !== canonicalRoot ||
-      parentAfterOpen.dev !== parentBefore.dev ||
+      !devicesMatch(parentAfterOpen.dev, parentBefore.dev) ||
       parentAfterOpen.ino !== parentBefore.ino ||
       realParentAfterOpen !== canonicalParent
     ) {
@@ -516,10 +520,10 @@ async function verifyExclusiveOutput(output, label = "Output") {
       { device: output.identity.device, inode: output.identity.inode },
       { includeTimes: false }
     ) ||
-    rootAfter.dev !== output.rootIdentity.device ||
+    !devicesMatch(rootAfter.dev, output.rootIdentity.device) ||
     rootAfter.ino !== output.rootIdentity.inode ||
     realRootAfter !== output.root ||
-    parentAfter.dev !== output.parentIdentity.device ||
+    !devicesMatch(parentAfter.dev, output.parentIdentity.device) ||
     parentAfter.ino !== output.parentIdentity.inode ||
     realParentAfter !== output.parent
   ) {
@@ -684,7 +688,7 @@ async function promoteStagedFile(temporary, filePath, {
   let linkSucceeded = false;
   try {
     const parentAfter = await fs.lstat(canonicalParent);
-    if (parentBefore.dev !== parentAfter.dev || parentBefore.ino !== parentAfter.ino) {
+    if (!devicesMatch(parentBefore.dev, parentAfter.dev) || parentBefore.ino !== parentAfter.ino) {
       throw new Error(`${label} parent changed before promotion.`);
     }
     let destinationAfter = null;
@@ -736,7 +740,7 @@ async function promoteStagedFile(temporary, filePath, {
       throw new Error(`${label} staging parent changed during promotion.`);
     }
     if (
-      parentAfterHook.dev !== parentBefore.dev ||
+      !devicesMatch(parentAfterHook.dev, parentBefore.dev) ||
       parentAfterHook.ino !== parentBefore.ino ||
       realParentAfterHook !== canonicalParent ||
       (realParentAfterHook !== canonicalRoot && !isStrictChild(canonicalRoot, realParentAfterHook))

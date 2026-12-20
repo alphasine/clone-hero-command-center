@@ -341,7 +341,7 @@ async function archiveLstatIfPresent(filePath) {
 }
 function sameArchiveIdentity(left, right, { includeTimes = true } = {}) {
   return Boolean(left && right) &&
-    left.dev === right.dev &&
+    (left.dev === right.dev || (process.platform === "win32" && (left.dev === 0 || right.dev === 0))) &&
     left.ino === right.ino &&
     (!includeTimes || (left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs));
 }

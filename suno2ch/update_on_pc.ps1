@@ -100,6 +100,22 @@ foreach ($dir in $SunoDirs) {
     foreach ($f in $SunoFiles) {
         Install-UpdatedFile -RepoRelPath "suno2ch\$f" -DestPath (Join-Path $dir $f)
     }
+    foreach ($rtFile in @("fileSafety.cjs", "assetInstaller.cjs", "archiveSafety.cjs")) {
+        $rtPath = Join-Path $dir "autochart_runtime\electron\$rtFile"
+        if (Test-Path $rtPath) {
+            Install-UpdatedFile -RepoRelPath "suno2ch\autochart_runtime\electron\$rtFile" -DestPath $rtPath
+        }
+    }
+    $licDir = Join-Path $dir "autochart_runtime\engine\licenses"
+    if (Test-Path $licDir) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        Get-ChildItem $licDir -Filter "*.txt" -File | ForEach-Object {
+            $raw = [System.IO.File]::ReadAllText($_.FullName)
+            if ($raw.Contains("`r`n")) {
+                [System.IO.File]::WriteAllText($_.FullName, ($raw -replace "`r`n", "`n"), $utf8NoBom)
+            }
+        }
+    }
 }
 
 foreach ($dir in $BridgeDirs) {
