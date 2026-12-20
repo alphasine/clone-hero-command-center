@@ -982,6 +982,53 @@ def _safe_rel_path(name: str) -> Optional[str]:
     return None
 
 
+def _parse_profiles_ini_sections(text: str) -> list[tuple[str, dict[str, str]]]:
+    """Parse Clone Hero profiles.ini into an ordered list of (player_key, ordered_kv_dict)."""
+    sections: list[tuple[str, dict[str, str]]] = []
+    cur_name: Optional[str] = None
+    cur_kv: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if cur_name is not None:
+                pkey = cur_kv.get("player_name", "").strip().lower() or cur_name.lower()
+                sections.append((pkey, cur_kv))
+            cur_name = line[1:-1].strip()
+            cur_kv = {}
+        elif cur_name is not None and "=" in line:
+            k, v = line.split("=", 1)
+            cur_kv[k.strip()] = v.strip()
+    if cur_name is not None:
+        pkey = cur_kv.get("player_name", "").strip().lower() or cur_name.lower()
+        sections.append((pkey, cur_kv))
+    return sections
+
+
+def merge_profiles_ini(local_text: str, incoming_text: str) -> str:
+    """Union-merge Clone Hero profiles.ini by player_name so local profiles are never wiped."""
+    merged: list[tuple[str, dict[str, str]]] = _parse_profiles_ini_sections(local_text)
+    index_by_key: dict[str, int] = {k: i for i, (k, _) in enumerate(merged)}
+    for key, kv in _parse_profiles_ini_sections(incoming_text):
+        if key in index_by_key:
+            idx = index_by_key[key]
+            updated = dict(merged[idx][1])
+            updated.update(kv)
+            merged[idx] = (key, updated)
+        else:
+            index_by_key[key] = len(merged)
+            merged.append((key, dict(kv)))
+    newline = "\r\n" if os.name == "nt" else "\n"
+    blocks: list[str] = []
+    for i, (_, kv) in enumerate(merged):
+        lines = [f"[profile{i}]"]
+        for k, v in kv.items():
+            lines.append(f"{k} = {v}")
+        blocks.append(newline.join(lines))
+    return (newline + newline).join(blocks) + (newline if blocks else "")
+
+
 def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
     if len(raw_zip) > MAX_BUNDLE_BYTES:
         return {"ok": False, "error": "Bundle too large"}
@@ -1020,6 +1067,14 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                         buf += chunk
 
                 dst.parent.mkdir(parents=True, exist_ok=True)
+                if safe.lower() == "documents/profiles.ini" and dst.exists() and dst.is_file():
+                    try:
+                        local_txt = dst.read_text(encoding="utf-8", errors="replace")
+                        inc_txt = bytes(buf).decode("utf-8", errors="replace")
+                        merged_txt = merge_profiles_ini(local_txt, inc_txt)
+                        buf = bytearray(merged_txt.encode("utf-8"))
+                    except Exception as m_exc:
+                        log.warning("profiles.ini merge fallback to overwrite: %s", m_exc)
                 if dst.exists() and dst.is_file():
                     b_dst = backup_dir / safe
                     b_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1036,6 +1091,19 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                         os.remove(tmp_path)
                     raise
                 applied.append(safe)
+
+                # Mirror merged profiles.ini into portable PlayerData\ if present
+                if safe.lower() == "documents/profiles.ini":
+                    portable_prof = BRIDGE_DIR / "CloneHero" / "PlayerData" / "profiles.ini"
+                    if portable_prof.is_file():
+                        try:
+                            p_local = portable_prof.read_text(encoding="utf-8", errors="replace")
+                            p_inc = bytes(buf).decode("utf-8", errors="replace")
+                            p_merged = merge_profiles_ini(p_local, p_inc)
+                            shutil.copy2(portable_prof, portable_prof.with_suffix(".ini.bak"))
+                            portable_prof.write_text(p_merged, encoding="utf-8")
+                        except Exception as p_exc:
+                            log.warning("portable PlayerData profiles.ini merge failed: %s", p_exc)
     except zipfile.BadZipFile:
         return {"ok": False, "error": "Invalid zip bundle"}
     except Exception as exc:

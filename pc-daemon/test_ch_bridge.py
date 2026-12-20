@@ -319,5 +319,23 @@ def test_all_songs_smart_sync() -> None:
             srv.SONGS_DIR = old_root
 
 
+def test_merge_profiles_ini() -> None:
+    local = (
+        "[profile0]\nplayer_name = Momy\nnote_speed = 8\n\n"
+        "[profile1]\nplayer_name = Daddy :)\nnote_speed = 7\n"
+    )
+    incoming = (
+        "[profile0]\nplayer_name = AA\nnote_speed = 7\n\n"
+        "[profile1]\nplayer_name = Daddy :)\nnote_speed = 9\n"
+    )
+    merged = srv.merge_profiles_ini(local, incoming)
+    assert "player_name = Momy" in merged
+    assert "player_name = Daddy :)" in merged
+    assert "player_name = AA" in merged
+    assert "note_speed = 9" in merged  # updated Daddy :) from incoming
+    assert "[profile0]" in merged and "[profile1]" in merged and "[profile2]" in merged
+
+
+test_merge_profiles_ini()
 test_all_songs_smart_sync()
 print("ALL PC DAEMON UNIT TESTS PASSED")
