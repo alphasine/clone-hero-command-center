@@ -1054,7 +1054,11 @@ fun SunoChSection(
                 accent = ChColors.PurpleBright,
                 trailing = {
                     if (serverOk && serverInfo.isNotBlank()) {
-                        Text(serverInfo, fontSize = 10.sp, color = ChColors.Green, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val isCpu = serverInfo.contains("CPU", ignoreCase = true)
+                        StatusDotPill(
+                            text = if (isCpu) "CPU (slower)" else "GPU Fast",
+                            accent = if (isCpu) ChColors.Amber else ChColors.Green,
+                        )
                     }
                 },
             )

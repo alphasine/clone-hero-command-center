@@ -73,6 +73,7 @@ private fun isNetworkAvailable(context: Context): Boolean = runCatching {
     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
 }.getOrDefault(true)
 
+@Suppress("DEPRECATION")
 private fun isVpnActive(context: Context): Boolean = runCatching {
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching false
     cm.allNetworks.any { net ->
