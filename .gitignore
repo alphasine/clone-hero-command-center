@@ -97,3 +97,6 @@ dist-release/
 *.apk
 __pycache__/
 *.pyc
+
+# ---- Local runtime data (game, songs, venv, models, private config) - never commit ----
+local/
