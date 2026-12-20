@@ -112,9 +112,28 @@ document.querySelectorAll("#densityPills .pill").forEach(el => {
   });
 });
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
+function authToken() {
+  try { return sessionStorage.getItem("ch_bridge_token") || ""; } catch { return ""; }
+}
+async function authFetch(url, opts = {}) {
+  const headers = new Headers(opts.headers || {});
+  const tok = authToken();
+  if (tok && !headers.has("Authorization")) headers.set("Authorization", "Bearer " + tok);
+  let res = await fetch(url, { ...opts, headers });
+  if (res.status === 401) {
+    const entered = window.prompt("Enter your Clone Hero Bridge token:");
+    if (entered && entered.trim()) {
+      const clean = entered.trim();
+      try { sessionStorage.setItem("ch_bridge_token", clean); } catch {}
+      headers.set("Authorization", "Bearer " + clean);
+      res = await fetch(url, { ...opts, headers });
+    }
+  }
+  return res;
+}
 async function loadHealth() {
   try {
-    const r = await fetch(API_BASE + "/api/health");
+    const r = await authFetch(API_BASE + "/api/health");
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     const b = document.getElementById("statusBadge");
@@ -125,7 +144,7 @@ async function loadHealth() {
 async function loadSongs() {
   const list = document.getElementById("songList");
   try {
-    const r = await fetch(API_BASE + "/api/songs");
+    const r = await authFetch(API_BASE + "/api/songs");
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     document.getElementById("songCount").textContent = d.songs.length + " song" + (d.songs.length === 1 ? "" : "s");
@@ -142,7 +161,7 @@ async function loadSongs() {
 }
 async function deleteSong(folder) {
   if (!confirm("Delete " + folder + " from Clone Hero?")) return;
-  const r = await fetch(API_BASE + "/api/songs/" + encodeURIComponent(folder), { method: "DELETE" });
+  const r = await authFetch(API_BASE + "/api/songs/" + encodeURIComponent(folder), { method: "DELETE" });
   if (!r.ok) alert("Could not delete " + folder + " (HTTP " + r.status + ")");
   loadSongs();
 }
@@ -161,13 +180,13 @@ document.getElementById("chartForm").addEventListener("submit", async (e) => {
   fd.append("density", selectedDensity);
   btn.disabled = true; progWrap.style.display = "block"; progBar.style.width = "5%"; progMsg.className = "prog-msg"; progMsg.textContent = "Uploading...";
   try {
-    const res = await fetch(API_BASE + "/api/chart", { method: "POST", body: fd });
+    const res = await authFetch(API_BASE + "/api/chart", { method: "POST", body: fd });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Upload failed");
     let pollErrors = 0;
     const poll = setInterval(async () => {
       try {
-        const jr = await fetch(API_BASE + "/api/jobs/" + data.job_id);
+        const jr = await authFetch(API_BASE + "/api/jobs/" + data.job_id);
         if (!jr.ok) throw new Error("HTTP " + jr.status);
         const job = await jr.json();
         pollErrors = 0;

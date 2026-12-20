@@ -6,17 +6,22 @@ from __future__ import annotations
 import sys
 
 import configparser
+import hashlib
+import hmac
+import io
 import json
 import os
 import shlex
 import shutil
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,6 +29,7 @@ import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import chart_inspector
 import suno2ch
@@ -39,6 +45,7 @@ if sys.stdout is None or sys.stderr is None:
     if sys.stderr is None:
         sys.stderr = _log_f
 
+APP_VERSION = "2.7.0"
 PORT = int(os.environ.get("SUNO2CH_PORT", "18771"))
 DEFAULT_SONGS_DIR = Path.home() / "CloneHeroBridge" / "Songs" / "Suno Originals"
 SONGS_DIR = Path(os.environ.get("SUNO2CH_SONGS_DIR", str(DEFAULT_SONGS_DIR)))
@@ -48,10 +55,99 @@ UI_HTML_PATH = Path(__file__).parent / "mobile_ui.html"
 
 MAX_UPLOAD_BYTES = 120 * 1024 * 1024
 MAX_UNZIPPED_BYTES = 200 * 1024 * 1024
+MAX_SMALL_BODY_BYTES = 1 * 1024 * 1024
+MAX_ZIP_ENTRIES = 500
 MAX_JOBS_RETAINED = 100
+SYNC_LEDGER_FILENAME = ".chcc_sync_state.json"
+_TEMP_DIR_PREFIXES = (".staging_", ".incoming_", ".replace_")
 
 SONGS_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _load_config() -> dict:
+    for cand in (
+        os.environ.get("CHCC_CONFIG", ""),
+        str(Path.home() / "CloneHeroBridge" / "config.json"),
+        str(Path(__file__).resolve().parent / "config.json"),
+    ):
+        if cand and Path(cand).is_file():
+            try:
+                data = json.loads(Path(cand).read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {}
+
+
+_CFG = _load_config()
+
+
+def _real(value: str) -> str:
+    """Treat unfilled <PLACEHOLDER> values from config.example.json as unset."""
+    return "" if value.startswith("<") else value
+
+
+def _is_truthy(value: str) -> bool:
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_bridge_token() -> str:
+    for env_name in ("CH_BRIDGE_TOKEN", "BRIDGE_AUTH_TOKEN"):
+        val = _real(os.environ.get(env_name, "").strip())
+        if val:
+            return val
+    cfg = _load_config()
+    for key in ("auth_token", "bridge_token"):
+        val = _real(str(cfg.get(key) or "").strip())
+        if val:
+            return val
+    return ""
+
+
+def _auth_headers() -> dict[str, str]:
+    tok = get_bridge_token()
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def _allowed_cors_origins() -> list[str]:
+    raw = os.environ.get("SUNO2CH_CORS_ORIGINS") or os.environ.get("CH_BRIDGE_CORS_ORIGINS") or ""
+    origins: list[str] = []
+    for item in raw.split(","):
+        origin = item.strip()
+        if origin and origin != "*":
+            origins.append(origin)
+    return origins
+
+
+def get_bind_host() -> str:
+    explicit = os.environ.get("SUNO2CH_HOST", "").strip()
+    if explicit:
+        return explicit
+    if _is_truthy(os.environ.get("SUNO2CH_ALLOW_LAN", "")):
+        return "0.0.0.0"
+    return "127.0.0.1"
+
+
+def _cleanup_stale_temp_dirs(max_age_sec: float = 600.0) -> int:
+    removed = 0
+    if not SONGS_DIR.exists():
+        return removed
+    now = time.time()
+    for d in list(SONGS_DIR.iterdir()):
+        if not d.is_dir() or not d.name.startswith(_TEMP_DIR_PREFIXES):
+            continue
+        try:
+            if (now - d.stat().st_mtime) >= max_age_sec:
+                shutil.rmtree(d, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+_cleanup_stale_temp_dirs()
 
 
 def _is_within_dir(target: Path, root: Path) -> bool:
@@ -71,8 +167,130 @@ def _torch_device_info() -> tuple[str, Optional[str]]:
         pass
     return "cpu", None
 
-app = FastAPI(title="Suno2CH Phone Studio", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+class _BodySizeLimitMiddleware:
+    """Enforce request body size limits before FastAPI buffers bodies into memory."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def _send_413(self, send: Send, limit: int) -> None:
+        payload = json.dumps({"ok": False, "detail": f"Request body too large (max {limit} bytes)"}).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = (scope.get("path") or "").rstrip("/")
+        if path == "/api/songs/import":
+            limit = MAX_UPLOAD_BYTES
+        elif path == "/api/chart":
+            limit = MAX_UPLOAD_BYTES + (64 * 1024)
+        else:
+            limit = MAX_SMALL_BODY_BYTES
+
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        raw_cl = headers.get(b"content-length")
+        if raw_cl is not None:
+            try:
+                cl = int(raw_cl.decode("ascii").strip())
+            except ValueError:
+                cl = -1
+            if cl > limit:
+                await self._send_413(send, limit)
+                return
+
+        seen = 0
+        exceeded = False
+        response_started = False
+
+        async def guarded_receive() -> Message:
+            nonlocal seen, exceeded
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                seen += len(msg.get("body") or b"")
+                if seen > limit:
+                    exceeded = True
+                    raise _BodyTooLargeError()
+            return msg
+
+        async def tracking_send(msg: Message) -> None:
+            nonlocal response_started
+            if exceeded:
+                return
+            if msg.get("type") == "http.response.start":
+                response_started = True
+            await send(msg)
+
+        try:
+            await self.app(scope, guarded_receive, tracking_send)
+        except _BodyTooLargeError:
+            pass
+        if exceeded and not response_started:
+            await self._send_413(send, limit)
+
+
+class _BodyTooLargeError(Exception):
+    pass
+
+
+class _AuthMiddleware:
+    """Enforce CH_BRIDGE_TOKEN on direct port 18771 requests when configured."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        if (scope.get("method") or "").upper() == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+        expected = get_bridge_token()
+        if expected:
+            headers = {k.lower(): v.decode("latin-1").strip() for k, v in (scope.get("headers") or [])}
+            provided = ""
+            auth = headers.get(b"authorization", "")
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+            if not provided:
+                provided = headers.get(b"x-bridge-token", "")
+            if not provided or not hmac.compare_digest(provided, expected):
+                payload = json.dumps({"ok": False, "detail": "Unauthorized"}).encode("utf-8")
+                await send({
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(payload)).encode("ascii")),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": payload, "more_body": False})
+                return
+        await self.app(scope, receive, send)
+
+
+app = FastAPI(title="Suno2CH Phone Studio", version=APP_VERSION)
+app.add_middleware(_BodySizeLimitMiddleware)
+app.add_middleware(_AuthMiddleware)
+_cors_origins = _allowed_cors_origins()
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "HEAD", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Bridge-Token", "Range"],
+    )
 
 _jobs_lock = threading.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
@@ -81,10 +299,54 @@ _worker_lock = threading.Lock()
 
 def _check_bridge_online() -> bool:
     try:
-        with urllib.request.urlopen(BRIDGE_STATUS_URL, timeout=1.2) as r:
+        req = urllib.request.Request(BRIDGE_STATUS_URL, method="GET")
+        for k, v in _auth_headers().items():
+            req.add_header(k, v)
+        with urllib.request.urlopen(req, timeout=1.2) as r:
             return r.status == 200
     except Exception:
         return False
+
+
+def _summarize_sync(sync_dict: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(sync_dict, dict):
+        return {"sync_state": "skipped", "partial": False, "summary": "No sync targets configured."}
+    me = _role()
+    failed: list[str] = []
+    ok_targets: list[str] = []
+    if sync_dict.get("error"):
+        return {
+            "sync_state": "partial",
+            "partial": True,
+            "summary": f"Saved locally; sync failed ({str(sync_dict.get('error'))[:120]})",
+        }
+    for k, v in sync_dict.items():
+        if k in (me, "from", "sync_state", "partial", "error"):
+            continue
+        vs = str(v) if v is not None else "offline"
+        if vs == "skipped":
+            continue
+        if vs in ("ok", "deleted", "already_absent"):
+            ok_targets.append(k)
+        else:
+            failed.append(f"{k}: {vs[:60]}")
+    if failed:
+        return {
+            "sync_state": "partial",
+            "partial": True,
+            "summary": "Saved locally; sync incomplete (" + "; ".join(failed) + ")",
+        }
+    if ok_targets:
+        return {
+            "sync_state": "full",
+            "partial": False,
+            "summary": "Synced to " + ", ".join(ok_targets) + "!",
+        }
+    return {
+        "sync_state": "skipped",
+        "partial": False,
+        "summary": "Saved locally (no sync targets configured).",
+    }
 
 
 def _update_job(job_id: str, **kwargs: Any) -> None:
@@ -227,6 +489,7 @@ def _run_chart_job(
                 if not urls:
                     raise RuntimeError("No songs found in that Suno playlist URL.")
                 results = []
+                any_partial = False
                 for idx, u in enumerate(urls, 1):
                     def sub_cb(st: str, p: int, m: str, i: int = idx, n: int = len(urls)) -> None:
                         overall = int(((i - 1) + (p / 100.0)) * 100.0 / n)
@@ -235,15 +498,32 @@ def _run_chart_job(
                         u, SONGS_DIR, artist_override=artist, album_override=album,
                         density=density, progress_cb=sub_cb, gen_options=gen_options,
                     )
-                    res["validation"] = validate_chart.validate_package(Path(res["song_dir"]))
+                    val = validate_chart.validate_package(Path(res["song_dir"]))
+                    res["validation"] = val
+                    if not val.get("ok"):
+                        errs = "; ".join(val.get("errors") or ["validation failed"])
+                        raise RuntimeError(f"Chart validation failed for {res.get('title', u)}: {errs}")
+                    _clear_song_tombstone(res["folder_name"])
                     try:
                         res["sync"] = sync_song(res["folder_name"])
                     except Exception as sync_exc:
                         res["sync"] = {"error": str(sync_exc)}
+                    smeta = _summarize_sync(res.get("sync"))
+                    res["sync_state"] = smeta["sync_state"]
+                    res["partial"] = smeta["partial"]
+                    if smeta["partial"]:
+                        any_partial = True
                     results.append(res)
+                playlist_msg = (
+                    f"Charted {len(results)} songs; some sync targets were offline."
+                    if any_partial
+                    else f"Charted {len(results)} songs to Clone Hero!"
+                )
                 _update_job(
                     job_id, status="done", stage="done", pct=100,
-                    message=f"Charted {len(results)} songs to Clone Hero!",
+                    message=playlist_msg,
+                    sync_state="partial" if any_partial else "full",
+                    partial=any_partial,
                     result={"playlist_count": len(results), "songs": results},
                 )
             else:
@@ -260,19 +540,34 @@ def _run_chart_job(
                 )
                 val = validate_chart.validate_package(Path(res["song_dir"]))
                 res["validation"] = val
+                if not val.get("ok"):
+                    errs = "; ".join(val.get("errors") or ["validation failed"])
+                    raise RuntimeError(f"Chart validation failed: {errs}")
+                _clear_song_tombstone(res["folder_name"])
                 _update_job(job_id, stage="syncing", pct=97, message="Syncing to Desktop, MSI and Phone...")
                 try:
                     res["sync"] = sync_song(res["folder_name"])
                 except Exception as sync_exc:
                     res["sync"] = {"error": str(sync_exc)}
+                smeta = _summarize_sync(res.get("sync"))
+                res["sync_state"] = smeta["sync_state"]
+                res["partial"] = smeta["partial"]
+                if smeta["partial"]:
+                    msg = f"Charted locally ({res['title']} · {res['bpm']} BPM) — {smeta['summary']}"
+                elif smeta["sync_state"] == "full":
+                    msg = f"Ready in Clone Hero! ({res['title']} · {res['bpm']} BPM) · {smeta['summary']}"
+                else:
+                    msg = f"Ready locally! ({res['title']} · {res['bpm']} BPM) · {smeta['summary']}"
                 _update_job(
                     job_id,
                     status="done",
                     stage="done",
                     pct=100,
-                    message=f"Ready in Clone Hero! ({res['title']} · {res['bpm']} BPM)",
+                    message=msg,
                     result=res,
                     sync=res.get("sync"),
+                    sync_state=smeta["sync_state"],
+                    partial=smeta["partial"],
                 )
     except Exception as exc:
         _update_job(job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
@@ -289,7 +584,7 @@ def _list_charted_songs() -> list[dict[str, Any]]:
     if not SONGS_DIR.exists():
         return songs
     for d in sorted(SONGS_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if not d.is_dir():
+        if not d.is_dir() or d.name.startswith("."):
             continue
         ini_p = d / "song.ini"
         chart_p = d / "notes.chart"
@@ -320,6 +615,7 @@ def api_health() -> dict[str, Any]:
     dev, gpu_name = _torch_device_info()
     return {
         "ok": True,
+        "version": APP_VERSION,
         "hostname": socket.gethostname(),
         "port": PORT,
         "songs_dir": str(SONGS_DIR),
@@ -418,14 +714,28 @@ async def api_apply_take(folder: str, take_id: str, request: Request) -> JSONRes
     except Exception:
         body = {}
     do_sync = bool(body.get("sync", True)) if isinstance(body, dict) else True
+
+    def _validate_and_apply() -> tuple[dict[str, Any], dict[str, Any]]:
+        with takes_store.song_lock(song_dir):
+            take_chart_p = takes_store.resolve_take_chart_path(song_dir, take_id)
+            pre_val = validate_chart.validate_package(song_dir, chart_path_override=take_chart_p)
+            if not pre_val.get("ok"):
+                errs = "; ".join(pre_val.get("errors") or ["validation failed"])
+                raise HTTPException(status_code=422, detail=f"Take chart is invalid and cannot be applied: {errs}")
+            applied = takes_store.apply_take(song_dir, take_id)
+            suno2ch.update_song_ini_for_chart(song_dir, song_dir / "notes.chart")
+            post_val = validate_chart.validate_package(song_dir)
+            return applied, post_val
+
     try:
-        take = await run_in_threadpool(takes_store.apply_take, song_dir, take_id)
+        take, val = await run_in_threadpool(_validate_and_apply)
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Take not found")
-    await run_in_threadpool(suno2ch.update_song_ini_for_chart, song_dir, song_dir / "notes.chart")
-    val = await run_in_threadpool(validate_chart.validate_package, song_dir)
+    _clear_song_tombstone(folder)
     sync_job_id: Optional[str] = None
     if do_sync:
         sync_job_id = _create_job(f"Syncing {folder} to all devices...")
@@ -433,7 +743,18 @@ async def api_apply_take(folder: str, take_id: str, request: Request) -> JSONRes
             try:
                 _update_job(sync_job_id, status="running", stage="syncing", pct=30, message="Syncing to Desktop, MSI & Phone...")
                 sres = sync_song(folder)
-                _update_job(sync_job_id, status="done", stage="done", pct=100, message="Synced to all devices!", sync=sres)
+                smeta = _summarize_sync(sres)
+                msg = "Synced to all devices!" if smeta["sync_state"] == "full" else smeta["summary"]
+                _update_job(
+                    sync_job_id,
+                    status="done",
+                    stage="done",
+                    pct=100,
+                    message=msg,
+                    sync=sres,
+                    sync_state=smeta["sync_state"],
+                    partial=smeta["partial"],
+                )
             except Exception as exc:
                 _update_job(sync_job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
         threading.Thread(target=_bg_sync, daemon=True).start()
@@ -534,6 +855,10 @@ async def api_song_reroll(folder: str, request: Request) -> JSONResponse:
                     out_chart_path=tmp_draft,
                 )
                 if is_draft and tmp_draft is not None:
+                    draft_val = validate_chart.validate_package(song_dir, chart_path_override=tmp_draft)
+                    if not draft_val.get("ok"):
+                        errs = "; ".join(draft_val.get("errors") or ["validation failed"])
+                        raise RuntimeError(f"Re-roll chart validation failed: {errs}")
                     use_label = label or f"Full Re-roll ({recipe or gen_options.get('presetId', 'standard')})"
                     take_entry = takes_store.save_draft_take(
                         song_dir,
@@ -549,9 +874,7 @@ async def api_song_reroll(folder: str, request: Request) -> JSONResponse:
                     res["take_id"] = take_entry["id"]
                     res["take"] = take_entry
                     res["draft"] = True
-                    res["validation"] = validate_chart.validate_package(
-                        song_dir, chart_path_override=takes_store.resolve_take_chart_path(song_dir, take_entry["id"])
-                    )
+                    res["validation"] = draft_val
                     _update_job(
                         job_id,
                         status="done",
@@ -561,21 +884,35 @@ async def api_song_reroll(folder: str, request: Request) -> JSONResponse:
                         result=res,
                     )
                 else:
-                    res["validation"] = validate_chart.validate_package(song_dir)
+                    val = validate_chart.validate_package(song_dir)
+                    res["validation"] = val
+                    if not val.get("ok"):
+                        errs = "; ".join(val.get("errors") or ["validation failed"])
+                        raise RuntimeError(f"Re-roll chart validation failed: {errs}")
+                    _clear_song_tombstone(folder)
+                    smeta = {"sync_state": "skipped", "partial": False, "summary": "Sync skipped."}
                     if do_sync:
                         _update_job(job_id, stage="syncing", pct=97, message="Syncing re-rolled chart...")
                         try:
                             res["sync"] = sync_song(folder)
                         except Exception as sync_exc:
                             res["sync"] = {"error": str(sync_exc)}
+                        smeta = _summarize_sync(res.get("sync"))
+                    res["sync_state"] = smeta["sync_state"]
+                    res["partial"] = smeta["partial"]
+                    msg = f"Re-rolled! ({res['title']} · seed {res.get('used_seed')})"
+                    if do_sync and smeta["partial"]:
+                        msg += f" — {smeta['summary']}"
                     _update_job(
                         job_id,
                         status="done",
                         stage="done",
                         pct=100,
-                        message=f"Re-rolled! ({res['title']} · seed {res.get('used_seed')})",
+                        message=msg,
                         result=res,
                         sync=res.get("sync"),
+                        sync_state=smeta["sync_state"],
+                        partial=smeta["partial"],
                     )
         except Exception as exc:
             _update_job(job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
@@ -662,6 +999,10 @@ async def api_song_inpaint(folder: str, request: Request) -> JSONResponse:
                     out_chart_path=tmp_draft,
                 )
                 if is_draft and tmp_draft is not None:
+                    draft_val = validate_chart.validate_package(song_dir, chart_path_override=tmp_draft)
+                    if not draft_val.get("ok"):
+                        errs = "; ".join(draft_val.get("errors") or ["validation failed"])
+                        raise RuntimeError(f"Section redo validation failed: {errs}")
                     use_label = label or (
                         f"Bars {region_bars[0]}–{region_bars[1]}" if region_bars and len(region_bars) == 2 else "Section Redo"
                     )
@@ -683,9 +1024,7 @@ async def api_song_inpaint(folder: str, request: Request) -> JSONResponse:
                     res["take_id"] = take_entry["id"]
                     res["take"] = take_entry
                     res["draft"] = True
-                    res["validation"] = validate_chart.validate_package(
-                        song_dir, chart_path_override=takes_store.resolve_take_chart_path(song_dir, take_entry["id"])
-                    )
+                    res["validation"] = draft_val
                     _update_job(
                         job_id,
                         status="done",
@@ -695,21 +1034,35 @@ async def api_song_inpaint(folder: str, request: Request) -> JSONResponse:
                         result=res,
                     )
                 else:
-                    res["validation"] = validate_chart.validate_package(song_dir)
+                    val = validate_chart.validate_package(song_dir)
+                    res["validation"] = val
+                    if not val.get("ok"):
+                        errs = "; ".join(val.get("errors") or ["validation failed"])
+                        raise RuntimeError(f"Section redo validation failed: {errs}")
+                    _clear_song_tombstone(folder)
+                    smeta = {"sync_state": "skipped", "partial": False, "summary": "Sync skipped."}
                     if do_sync:
                         _update_job(job_id, stage="syncing", pct=97, message="Syncing updated chart...")
                         try:
                             res["sync"] = sync_song(folder)
                         except Exception as sync_exc:
                             res["sync"] = {"error": str(sync_exc)}
+                        smeta = _summarize_sync(res.get("sync"))
+                    res["sync_state"] = smeta["sync_state"]
+                    res["partial"] = smeta["partial"]
+                    msg = f"Updated {', '.join(res.get('updated_sections', []))}!"
+                    if do_sync and smeta["partial"]:
+                        msg += f" — {smeta['summary']}"
                     _update_job(
                         job_id,
                         status="done",
                         stage="done",
                         pct=100,
-                        message=f"Updated {', '.join(res.get('updated_sections', []))}!",
+                        message=msg,
                         result=res,
                         sync=res.get("sync"),
+                        sync_state=smeta["sync_state"],
+                        partial=smeta["partial"],
                     )
         except Exception as exc:
             _update_job(job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
@@ -827,39 +1180,101 @@ def api_job_status(job_id: str) -> dict[str, Any]:
 
 
 # ===================== All-device sync (Desktop <-> Gaming Laptop <-> Phone) =====================
-import io
-import zipfile
 
 # Peer PC addresses for cross-device song sync. Leave empty to disable peer sync.
 # Prefer config.json (see /config.example.json); env vars override it.
-def _load_config() -> dict:
-    for cand in (os.environ.get("CHCC_CONFIG", ""), str(Path.home() / "CloneHeroBridge" / "config.json"),
-                 str(Path(__file__).resolve().parent / "config.json")):
-        if cand and Path(cand).is_file():
-            try:
-                return json.loads(Path(cand).read_text(encoding="utf-8"))
-            except Exception:
-                pass
-    return {}
-
-_CFG = _load_config()
 _PEERS = _CFG.get("peers", {}) if isinstance(_CFG.get("peers", {}), dict) else {}
-DESKTOP_TS = os.environ.get("SUNO2CH_DESKTOP_TS", str(_PEERS.get("desktop", ""))).strip()
-MSI_TS = os.environ.get("SUNO2CH_MSI_TS", str(_PEERS.get("laptop", ""))).strip()
-PHONE_SERIAL = os.environ.get("SUNO2CH_PHONE_SERIAL", str(_CFG.get("phone_adb_serial", ""))).strip()
-
-
-def _real(value: str) -> str:
-    """Treat unfilled <PLACEHOLDER> values from config.example.json as unset."""
-    return "" if value.startswith("<") else value
-
-
-DESKTOP_TS = _real(DESKTOP_TS)
-MSI_TS = _real(MSI_TS)
-PHONE_SERIAL = _real(PHONE_SERIAL)
+DESKTOP_TS = _real(os.environ.get("SUNO2CH_DESKTOP_TS", str(_PEERS.get("desktop", ""))).strip())
+MSI_TS = _real(os.environ.get("SUNO2CH_MSI_TS", str(_PEERS.get("laptop", ""))).strip())
+PHONE_SERIAL = _real(os.environ.get("SUNO2CH_PHONE_SERIAL", str(_CFG.get("phone_adb_serial", ""))).strip())
 PHONE_SONGS_DIR = "/sdcard/Documents/Clone Hero/Songs"
 BRIDGE_DIR_PC = Path.home() / "CloneHeroBridge"
 _sync_lock = threading.Lock()
+_ledger_lock = threading.Lock()
+
+
+def _compute_song_sha256(song_dir: Path) -> str:
+    h = hashlib.sha256()
+    rel_files: list[tuple[str, Path]] = []
+    if not song_dir.is_dir():
+        return ""
+    for f in sorted(song_dir.rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(song_dir)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        rel_files.append((rel.as_posix(), f))
+    rel_files.sort(key=lambda item: item[0])
+    for rel_name, fp in rel_files:
+        fh = hashlib.sha256()
+        try:
+            with fp.open("rb") as fh_in:
+                for chunk in iter(lambda: fh_in.read(65536), b""):
+                    fh.update(chunk)
+        except OSError:
+            continue
+        h.update(rel_name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(fh.hexdigest().encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _update_tombstone_file(ledger_path: Path, key: str, entry: Optional[dict[str, Any]]) -> None:
+    try:
+        data: dict[str, Any] = {"file_cache": {}, "tombstones": {}}
+        if ledger_path.is_file():
+            loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = {
+                    "file_cache": loaded.get("file_cache") if isinstance(loaded.get("file_cache"), dict) else {},
+                    "tombstones": loaded.get("tombstones") if isinstance(loaded.get("tombstones"), dict) else {},
+                }
+        tombs = data.setdefault("tombstones", {})
+        if entry is None:
+            if key not in tombs:
+                return
+            tombs.pop(key, None)
+        else:
+            prev = tombs.get(key)
+            if isinstance(prev, dict) and float(prev.get("deleted_at") or 0.0) > float(entry.get("deleted_at") or 0.0):
+                return
+            tombs[key] = entry
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".chcc_sync_", suffix=".tmp", dir=str(ledger_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(data, indent=2))
+            os.replace(tmp_name, ledger_path)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def _record_song_tombstone(folder: str, deleted_sha256: str = "", deleted_at: Optional[float] = None) -> None:
+    ts = round(float(deleted_at if deleted_at is not None else time.time()), 2)
+    entry = {"deleted_at": ts, "deleted_sha256": str(deleted_sha256 or "")}
+    with _ledger_lock:
+        _update_tombstone_file(SONGS_DIR / SYNC_LEDGER_FILENAME, folder, entry)
+        if SONGS_DIR.name == "Suno Originals":
+            _update_tombstone_file(SONGS_DIR.parent / SYNC_LEDGER_FILENAME, f"Suno Originals/{folder}", entry)
+
+
+def _clear_song_tombstone(folder: str) -> None:
+    with _ledger_lock:
+        _update_tombstone_file(SONGS_DIR / SYNC_LEDGER_FILENAME, folder, None)
+        if SONGS_DIR.name == "Suno Originals":
+            _update_tombstone_file(SONGS_DIR.parent / SYNC_LEDGER_FILENAME, f"Suno Originals/{folder}", None)
+
+
+def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    return ((info.external_attr >> 16) & 0o170000) == 0o120000
 
 
 def _role() -> str:
@@ -906,18 +1321,26 @@ def _extract_song_zip(data: bytes) -> str:
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail="Not a valid zip")
     with zf_ctx as z:
-        names = [n for n in z.namelist() if not n.endswith("/")]
-        if not names:
+        infos = [info for info in z.infolist() if not info.is_dir()]
+        if not infos:
             raise HTTPException(status_code=400, detail="Empty zip")
-        for n in names:
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise HTTPException(status_code=400, detail=f"Too many files in zip (max {MAX_ZIP_ENTRIES})")
+        for info in infos:
+            n = info.filename
+            if _is_zip_symlink(info):
+                raise HTTPException(status_code=400, detail=f"Symlink entry not allowed in zip: {n}")
             parts = Path(n.replace("\\", "/")).parts
             if n.startswith(("/", "\\")) or ".." in parts or (len(n) > 1 and n[1] == ":"):
                 raise HTTPException(status_code=400, detail=f"Unsafe path in zip: {n}")
+        names = [info.filename for info in infos]
         tops = {Path(n.replace("\\", "/")).parts[0] for n in names}
         has_top_dir = all(len(Path(n.replace("\\", "/")).parts) > 1 for n in names) and len(tops) == 1
         if not has_top_dir:
             raise HTTPException(status_code=400, detail="Zip must contain one song folder")
         folder = next(iter(tops))
+        if folder.startswith(".") or folder in (".", ".."):
+            raise HTTPException(status_code=400, detail="Invalid song folder name")
         chart_names = [Path(n).name.lower() for n in names]
         if "notes.chart" not in chart_names and not any(c.endswith(".sng") for c in chart_names):
             raise HTTPException(status_code=400, detail="Zip does not contain notes.chart")
@@ -926,13 +1349,14 @@ def _extract_song_zip(data: bytes) -> str:
         tmp.mkdir(parents=True, exist_ok=True)
         total_extracted = 0
         try:
-            for n in names:
+            for info in infos:
+                n = info.filename
                 rel = Path(*Path(n.replace("\\", "/")).parts[1:])
                 out = (tmp / rel).resolve()
                 if not _is_within_dir(out, tmp):
                     raise HTTPException(status_code=400, detail=f"Unsafe path in zip: {n}")
                 out.parent.mkdir(parents=True, exist_ok=True)
-                with z.open(n) as srcf, open(out, "wb") as dstf:
+                with z.open(info) as srcf, open(out, "wb") as dstf:
                     while True:
                         chunk = srcf.read(256 * 1024)
                         if not chunk:
@@ -941,12 +1365,45 @@ def _extract_song_zip(data: bytes) -> str:
                         if total_extracted > MAX_UNZIPPED_BYTES:
                             raise HTTPException(status_code=413, detail="Extracted zip exceeds size limit")
                         dstf.write(chunk)
-            if dest.exists():
-                shutil.rmtree(dest)
-            shutil.move(str(tmp), str(dest))
+            if (tmp / "song.ini").is_file() and (tmp / "song.ogg").is_file() and (tmp / "notes.chart").is_file():
+                val = validate_chart.validate_package(tmp)
+                if not val.get("ok"):
+                    errs = "; ".join(val.get("errors") or ["validation failed"])
+                    raise HTTPException(status_code=422, detail=f"Imported chart is invalid: {errs}")
+            with takes_store.song_lock(dest):
+                saved_takes: Optional[Path] = None
+                old_backup: Optional[Path] = None
+                if dest.exists():
+                    existing_takes = dest / takes_store.TAKES_DIRNAME
+                    if existing_takes.is_dir():
+                        saved_takes = SONGS_DIR / f".replace_{uuid.uuid4().hex}_takes"
+                        shutil.move(str(existing_takes), str(saved_takes))
+                    old_backup = SONGS_DIR / f".replace_{uuid.uuid4().hex}"
+                    shutil.move(str(dest), str(old_backup))
+                try:
+                    shutil.move(str(tmp), str(dest))
+                    if saved_takes is not None and saved_takes.is_dir():
+                        dst_takes = dest / takes_store.TAKES_DIRNAME
+                        if dst_takes.exists():
+                            shutil.rmtree(dst_takes, ignore_errors=True)
+                        shutil.move(str(saved_takes), str(dst_takes))
+                    if old_backup is not None and old_backup.exists():
+                        shutil.rmtree(old_backup, ignore_errors=True)
+                except Exception:
+                    if old_backup is not None and old_backup.exists() and not dest.exists():
+                        shutil.move(str(old_backup), str(dest))
+                    if saved_takes is not None and saved_takes.is_dir() and dest.exists():
+                        shutil.move(str(saved_takes), str(dest / takes_store.TAKES_DIRNAME))
+                    raise
+                finally:
+                    if saved_takes is not None and saved_takes.exists():
+                        shutil.rmtree(saved_takes, ignore_errors=True)
+                    if old_backup is not None and old_backup.exists():
+                        shutil.rmtree(old_backup, ignore_errors=True)
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
+    _clear_song_tombstone(folder)
     return folder
 
 
@@ -1021,6 +1478,8 @@ def _http_json(url: str, data: Optional[bytes] = None, method: str = "GET", ctyp
     req = urllib.request.Request(url, data=data, method=method)
     if ctype:
         req.add_header("Content-Type", ctype)
+    for k, v in _auth_headers().items():
+        req.add_header(k, v)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
@@ -1068,11 +1527,14 @@ def delete_song_everywhere(folder: str, propagate: bool = True, delete_phone: bo
         me, peer = _role(), _peer_role()
         result: dict[str, Any] = {me: None, peer: None, "phone": None, "from": me}
         target = _safe_song_dir(folder)
-        if target.exists():
-            shutil.rmtree(target)
-            result[me] = "deleted"
-        else:
-            result[me] = "already_absent"
+        with takes_store.song_lock(target):
+            pre_sha = _compute_song_sha256(target) if target.is_dir() else ""
+            if target.exists():
+                shutil.rmtree(target)
+                result[me] = "deleted"
+            else:
+                result[me] = "already_absent"
+            _record_song_tombstone(folder, deleted_sha256=pre_sha)
 
         phone_done = False
         peer_base = _peer_base()
@@ -1161,15 +1623,27 @@ def api_song_zip(folder: str):
 @app.post("/api/songs/import")
 async def api_song_import(request: Request, propagate: int = 0, sync_phone: int = 0) -> dict[str, Any]:
     from starlette.concurrency import run_in_threadpool
-    data = await request.body()
-    if len(data) > 120 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Zip too large")
+    total = 0
+    with tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024) as spool:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Zip too large")
+            spool.write(chunk)
+        spool.seek(0)
+        data = spool.read()
     folder = await run_in_threadpool(_extract_song_zip, data)
     out: dict[str, Any] = {"ok": True, "folder": folder, "host": socket.gethostname()}
     if sync_phone:
         out["phone"] = await run_in_threadpool(_push_phone, folder)
     if propagate:
-        out["sync"] = await run_in_threadpool(sync_song, folder, True, bool(sync_phone))
+        sync = await run_in_threadpool(sync_song, folder, True, bool(sync_phone))
+        smeta = _summarize_sync(sync)
+        out["sync"] = sync
+        out["sync_state"] = smeta["sync_state"]
+        out["partial"] = smeta["partial"]
     return out
 
 
@@ -1179,7 +1653,15 @@ async def api_song_sync(folder: str) -> dict[str, Any]:
     if not _safe_song_dir(folder).is_dir():
         raise HTTPException(status_code=404, detail="Song not found")
     sync = await run_in_threadpool(sync_song, folder, True, True)
-    return {"ok": True, "folder": folder, "sync": sync}
+    smeta = _summarize_sync(sync)
+    return {
+        "ok": not smeta["partial"],
+        "folder": folder,
+        "sync": sync,
+        "sync_state": smeta["sync_state"],
+        "partial": smeta["partial"],
+        "message": smeta["summary"],
+    }
 
 
 @app.get("/api/songs/{folder}/phone-presence")
@@ -1225,4 +1707,4 @@ def index() -> HTMLResponse:
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info", log_config=None)
+    uvicorn.run(app, host=get_bind_host(), port=PORT, log_level="info", log_config=None)

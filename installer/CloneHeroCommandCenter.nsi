@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.6.1"
+  !define APP_VERSION "2.7.0"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "stage"
@@ -102,8 +102,13 @@ Section "Uninstall"
   ; Remove auto-start entry
   DeleteRegValue HKCU "${RUN_KEY}" "CloneHeroCommandCenter"
 
-  ; Remove Windows Firewall rule
+  ; Remove Windows Firewall rules (including legacy 18771 rules)
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Clone Hero Command Center Bridge (TCP 18770)"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Clone Hero Command Center Bridge (TCP 18770 Private)"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Clone Hero Command Center Bridge (TCP 18770 LocalSubnet)"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Clone Hero Command Center Suno2CH (TCP 18771 Private)"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Clone Hero Command Center Suno2CH (TCP 18771 LocalSubnet)"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Suno2CH Phone Server (TCP 18771)"'
 
   ; Remove shortcuts
   Delete "$DESKTOP\Clone Hero Command Center — Pair Phone (QR).lnk"

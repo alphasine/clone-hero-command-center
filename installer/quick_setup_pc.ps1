@@ -173,14 +173,20 @@ if (-not (Test-Path $ApkPath)) {
     }
 }
 
-# 7. Windows Firewall rules (Private + Public scoped to LocalSubnet)
-Write-Host "Configuring Windows Firewall rules (TCP 18770, 18771)..." -ForegroundColor Cyan
+# 7. Windows Firewall rule for Bridge daemon (TCP 18770).
+#    Port 18771 stays loopback-only unless SUNO2CH_ALLOW_LAN=1 is explicitly set.
+$AllowSunoLan = ($env:SUNO2CH_ALLOW_LAN -match '^(1|true|yes|on)$')
+Write-Host "Configuring Windows Firewall rules (TCP 18770)..." -ForegroundColor Cyan
 $RuleDefs = @(
     @{ Name = "Clone Hero Command Center Bridge (TCP 18770 Private)"; Port = 18770; Profile = "private"; RemoteIp = "any" },
-    @{ Name = "Clone Hero Command Center Bridge (TCP 18770 LocalSubnet)"; Port = 18770; Profile = "public"; RemoteIp = "localsubnet" },
-    @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 Private)"; Port = 18771; Profile = "private"; RemoteIp = "any" },
-    @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 LocalSubnet)"; Port = 18771; Profile = "public"; RemoteIp = "localsubnet" }
+    @{ Name = "Clone Hero Command Center Bridge (TCP 18770 LocalSubnet)"; Port = 18770; Profile = "public"; RemoteIp = "localsubnet" }
 )
+& netsh advfirewall firewall delete rule name="Clone Hero Command Center Suno2CH (TCP 18771 Private)" 2>$null | Out-Null
+& netsh advfirewall firewall delete rule name="Clone Hero Command Center Suno2CH (TCP 18771 LocalSubnet)" 2>$null | Out-Null
+if ($AllowSunoLan) {
+    $RuleDefs += @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 Private)"; Port = 18771; Profile = "private"; RemoteIp = "any" }
+    $RuleDefs += @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 LocalSubnet)"; Port = 18771; Profile = "public"; RemoteIp = "localsubnet" }
+}
 foreach ($rd in $RuleDefs) {
     try {
         & netsh advfirewall firewall delete rule name="$($rd.Name)" 2>$null | Out-Null
@@ -223,6 +229,19 @@ Start-Sleep -Seconds 1
 })
 
 # 10. Wait for health & open offline QR pairing page
+$AuthHeaders = @{}
+$tok = $env:CH_BRIDGE_TOKEN
+if (-not $tok) { $tok = $env:BRIDGE_AUTH_TOKEN }
+if (-not $tok -and (Test-Path $CfgPath)) {
+    try {
+        $cfg = Get-Content -Raw $CfgPath | ConvertFrom-Json
+        if ($cfg.auth_token -and -not ($cfg.auth_token -like "<*")) { $tok = [string]$cfg.auth_token }
+        elseif ($cfg.bridge_token -and -not ($cfg.bridge_token -like "<*")) { $tok = [string]$cfg.bridge_token }
+    } catch {}
+}
+if ($tok -and -not ($tok -like "<*")) {
+    $AuthHeaders = @{ Authorization = "Bearer $tok" }
+}
 Write-Host "Waiting for services to come online..." -ForegroundColor Cyan
 $PairOk = $false
 $SunoOk = $false
@@ -230,13 +249,13 @@ for ($i = 0; $i -lt 30; $i++) {
     Start-Sleep -Seconds 2
     if (-not $PairOk) {
         try {
-            $pi = Invoke-RestMethod -Uri "http://127.0.0.1:18770/api/pair-info" -TimeoutSec 4
+            $pi = Invoke-RestMethod -Uri "http://127.0.0.1:18770/api/pair-info" -Headers $AuthHeaders -TimeoutSec 4
             if ($pi.ok) { $PairOk = $true }
         } catch {}
     }
     if (-not $SunoOk) {
         try {
-            $sh = Invoke-RestMethod -Uri "http://127.0.0.1:18770/suno/api/health" -TimeoutSec 4
+            $sh = Invoke-RestMethod -Uri "http://127.0.0.1:18770/suno/api/health" -Headers $AuthHeaders -TimeoutSec 4
             if ($sh.ok) { $SunoOk = $true }
         } catch {}
     }

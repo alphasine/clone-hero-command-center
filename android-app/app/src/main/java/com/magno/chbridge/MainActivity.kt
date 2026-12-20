@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -139,7 +140,8 @@ data class PairRequest(
     val host: String,
     val port: Int,
     val name: String?,
-    val target: String? = null
+    val target: String? = null,
+    val ticket: String? = null,
 )
 
 object PairInbox {
@@ -149,6 +151,7 @@ object PairInbox {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BridgeAuth.init(this)
         val darkScheme = darkColorScheme(
             primary = ChColors.Green,
             onPrimary = ChColors.GreenDark,
@@ -196,6 +199,7 @@ class MainActivity : ComponentActivity() {
         val port = uri.getQueryParameter("port")?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 18770
         val name = uri.getQueryParameter("name")?.trim()?.ifBlank { null }
         val target = uri.getQueryParameter("target")?.trim()?.lowercase()?.ifBlank { null }
+        val ticket = uri.getQueryParameter("ticket")?.trim()?.ifBlank { null }
         val url = "http://$host:$port"
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val useMsi = target == "msi" || (target == null && name?.contains("msi", ignoreCase = true) == true)
@@ -203,8 +207,14 @@ class MainActivity : ComponentActivity() {
             .putString(if (useMsi) "msi_url" else "pc_url", url)
             .putString("target_device", if (useMsi) TargetDevice.MSI.key else TargetDevice.DESKTOP.key)
             .apply()
-        PairInbox.pending = PairRequest(host = host, port = port, name = name, target = if (useMsi) "msi" else "desktop")
-        Log.i(TAG, "Deep-link pair request: $url (name=" + (name ?: "PC") + ", target=" + (if (useMsi) "msi" else "desktop") + ")")
+        PairInbox.pending = PairRequest(
+            host = host,
+            port = port,
+            name = name,
+            target = if (useMsi) "msi" else "desktop",
+            ticket = ticket,
+        )
+        Log.i(TAG, "Deep-link pair request: $url (name=" + (name ?: "PC") + ", target=" + (if (useMsi) "msi" else "desktop") + ", hasTicket=" + (ticket != null) + ")")
     }
 
     private fun handleShareIntent(intent: Intent?) {
@@ -236,6 +246,7 @@ fun CloneHeroBridgeScreen() {
     var phoneAddr by remember { mutableStateOf(prefs.getString("phone_addr", DEFAULT_PHONE_ADDR) ?: DEFAULT_PHONE_ADDR) }
     var desktopUrl by remember { mutableStateOf(prefs.getString("pc_url", DEFAULT_DESKTOP_URL) ?: DEFAULT_DESKTOP_URL) }
     var msiUrl by remember { mutableStateOf(prefs.getString("msi_url", DEFAULT_MSI_URL) ?: DEFAULT_MSI_URL) }
+    var bridgeTokenInput by remember { mutableStateOf(BridgeAuth.getToken()) }
 
     var phoneStatus by remember { mutableStateOf(BridgeStatus()) }
     var desktopStatus by remember { mutableStateOf(PcStatus()) }
@@ -344,9 +355,23 @@ fun CloneHeroBridgeScreen() {
             selectedDevice = TargetDevice.DESKTOP
         }
         val label = req.name ?: req.host
-        val msg = "Paired with $label"
-        showBanner(msg, isError = false)
-        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        var pairNote = "Paired with $label"
+        var pairErr = false
+        if (!req.ticket.isNullOrBlank()) {
+            val (exOk, exToken) = api.exchangePairTicket(newUrl, req.ticket)
+            if (exOk && exToken != null) {
+                if (exToken.isNotBlank()) {
+                    BridgeAuth.setToken(context, exToken)
+                    bridgeTokenInput = exToken
+                    pairNote = "Paired & authorized with $label"
+                }
+            } else {
+                pairNote = "Paired with $label (re-open QR or enter bridge token)"
+                pairErr = true
+            }
+        }
+        showBanner(pairNote, isError = pairErr)
+        Toast.makeText(context, pairNote, Toast.LENGTH_LONG).show()
         PairInbox.pending = null
         refreshAllStatuses()
     }
@@ -444,7 +469,7 @@ fun CloneHeroBridgeScreen() {
                     }
                     Text(
                         text = when (currentTab) {
-                            AppNavTab.PLAY -> "${selectedDevice.shortLabel} · v2.7"
+                            AppNavTab.PLAY -> "${selectedDevice.shortLabel} · v2.7.0"
                             AppNavTab.STUDIO -> "Suno → Clone Hero"
                             AppNavTab.LIBRARY -> if (sunoSongCount > 0) "$sunoSongCount songs" else "Song Library"
                         },
@@ -1331,6 +1356,15 @@ fun CloneHeroBridgeScreen() {
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    OutlinedTextField(
+                        value = bridgeTokenInput,
+                        onValueChange = { bridgeTokenInput = it },
+                        label = { Text("Bridge Token (optional)") },
+                        leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         IconChipButton(
@@ -1366,6 +1400,7 @@ fun CloneHeroBridgeScreen() {
                                     .putString("msi_url", cleanMsi)
                                     .putString("phone_addr", cleanPhone)
                                     .apply()
+                                BridgeAuth.setToken(context, bridgeTokenInput)
                                 settingsOpen = false
                                 showBanner("Connections saved")
                                 scope.launch { refreshAllStatuses() }

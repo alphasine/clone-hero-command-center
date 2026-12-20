@@ -50,9 +50,15 @@ if ($UseUv) {
     & $Py -m pip install --extra-index-url $TorchIndex torch torchaudio demucs librosa scipy soundfile pillow fastapi uvicorn python-multipart httpx basic-pitch onnxruntime
 }
 
-try {
-    New-NetFirewallRule -DisplayName "Suno2CH Phone Server (TCP 18771)" -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
-} catch {}
+if ($env:SUNO2CH_ALLOW_LAN -match '^(1|true|yes|on)$') {
+    try {
+        New-NetFirewallRule -DisplayName "Suno2CH Phone Server (TCP 18771)" -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Private -ErrorAction SilentlyContinue | Out-Null
+    } catch {}
+} else {
+    try {
+        Remove-NetFirewallRule -DisplayName "Suno2CH Phone Server (TCP 18771)" -ErrorAction SilentlyContinue | Out-Null
+    } catch {}
+}
 
 # Register auto-start at logon via Task Scheduler (runs outside any remote shell job)
 $PyW = Join-Path $VenvDir "Scripts\pythonw.exe"
@@ -68,10 +74,26 @@ Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinu
 }
 Start-ScheduledTask -TaskName "Suno2CH_Server"
 
+$AuthHeaders = @{}
+$tok = $env:CH_BRIDGE_TOKEN
+if (-not $tok) { $tok = $env:BRIDGE_AUTH_TOKEN }
+if (-not $tok) {
+    $cfgPath = Join-Path $BridgeDir "config.json"
+    if (Test-Path $cfgPath) {
+        try {
+            $cfg = Get-Content -Raw $cfgPath | ConvertFrom-Json
+            if ($cfg.auth_token -and -not ($cfg.auth_token -like "<*")) { $tok = [string]$cfg.auth_token }
+            elseif ($cfg.bridge_token -and -not ($cfg.bridge_token -like "<*")) { $tok = [string]$cfg.bridge_token }
+        } catch {}
+    }
+}
+if ($tok -and -not ($tok -like "<*")) {
+    $AuthHeaders = @{ Authorization = "Bearer $tok" }
+}
 $Health = $null
 for ($i = 0; $i -lt 30; $i++) {
     Start-Sleep -Seconds 3
-    try { $Health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/health" -TimeoutSec 5; break } catch {}
+    try { $Health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/health" -Headers $AuthHeaders -TimeoutSec 5; break } catch {}
 }
 if ($Health) {
     Write-Host "=== Suno2CH is LIVE! ===" -ForegroundColor Green

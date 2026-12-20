@@ -93,7 +93,7 @@ try:
         info = json.loads(resp.read().decode("utf-8"))
         assert info["ok"] is True
         assert info["port"] == port
-        assert info["version"] == "2.6.1"
+        assert info["version"] == "2.7.0"
         assert info["apk_available"] is False
         assert info["pair_url"].endswith(f":{port}/pair?from=qr")
         assert info["deep_link"].startswith("chbridge://pair?host=")
@@ -336,6 +336,322 @@ def test_merge_profiles_ini() -> None:
     assert "[profile0]" in merged and "[profile1]" in merged and "[profile2]" in merged
 
 
+def test_routes_auth_and_sync_regressions() -> None:
+    import time
+    from http.server import BaseHTTPRequestHandler
+    from unittest import mock
+
+    # 1. merge_profiles_ini(prefer_incoming=False) preserves newer local settings
+    local_ini = "[profile0]\nplayer_name = Alice\nnote_speed = 9\n"
+    incoming_ini = "[profile0]\nplayer_name = Alice\nnote_speed = 6\n\n[profile1]\nplayer_name = Bob\nnote_speed = 7\n"
+    merged_keep = srv.merge_profiles_ini(local_ini, incoming_ini, prefer_incoming=False)
+    assert "note_speed = 9" in merged_keep
+    assert "player_name = Bob" in merged_keep
+
+    # 2. push_docs_to_phone returns (False, msg) when adb push fails
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as td:
+        docs_dir = Path(td) / "Docs"
+        docs_dir.mkdir()
+        (docs_dir / "profiles.ini").write_text("[profile0]\nplayer_name = Alice\n", encoding="utf-8")
+
+        def fake_hidden(args, timeout=15.0):
+            if "push" in args:
+                return SimpleNamespace(returncode=1, stdout="", stderr="permission denied")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(srv, "get_pc_ch_docs", return_value=docs_dir),
+            mock.patch.object(srv, "_find_adb_exe", return_value=Path("adb.exe")),
+            mock.patch.object(srv, "adb_is_connected", return_value=True),
+            mock.patch.object(srv, "_run_hidden", side_effect=fake_hidden),
+        ):
+            ok_push, _ = srv.push_docs_to_phone("127.0.0.1:5555")
+            assert ok_push is False
+
+    # 3. HTTP route regressions, body order, auth, CORS, opaque pairing ticket & single-use exchange
+    token = "test-secret-token-for-regression-only"
+    with tempfile.TemporaryDirectory() as td:
+        bridge_dir = Path(td) / "Bridge"
+        root = Path(td) / "Songs"
+        backups = Path(td) / "Backups"
+        docs = Path(td) / "Docs"
+        locallow = Path(td) / "LocalLow"
+        bridge_dir.mkdir()
+        root.mkdir()
+        backups.mkdir()
+        docs.mkdir()
+        locallow.mkdir()
+        song_a = root / "Suno Originals" / "Artist - Alpha"
+        song_a.mkdir(parents=True)
+        (song_a / "notes.chart").write_text("[Song]\n{\n  Name = \"Alpha\"\n}\n", encoding="utf-8")
+        (song_a / "song.ini").write_text("[song]\nname = Alpha\n", encoding="utf-8")
+
+        old_vals = (
+            srv.BRIDGE_DIR,
+            srv.STATE_FILE,
+            srv.SONGS_DIR,
+            srv.SYNC_BACKUPS_DIR,
+            srv.SUNO2CH_UPSTREAM,
+            os.environ.get("CH_BRIDGE_TOKEN"),
+        )
+        seen_upstream_auth = []
+
+        class _AuthEchoUpstream(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+            def do_GET(self):
+                seen_upstream_auth.append(self.headers.get("Authorization"))
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        up_srv = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), _AuthEchoUpstream)
+        http_srv = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.BridgeHandler)
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{http_srv.server_address[1]}"
+
+        srv.BRIDGE_DIR = bridge_dir
+        srv.STATE_FILE = bridge_dir / "daemon_state.json"
+        srv.SONGS_DIR = root
+        srv.SYNC_BACKUPS_DIR = backups
+        srv.SUNO2CH_UPSTREAM = ("127.0.0.1", up_srv.server_address[1])
+        os.environ["CH_BRIDGE_TOKEN"] = token
+        srv.invalidate_song_cache()
+
+        def req_status(path, method="GET", headers=None, data=None):
+            r = urllib.request.Request(f"{base}{path}", data=data, method=method, headers=headers or {})
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, dict(resp.headers), resp.read()
+            except urllib.error.HTTPError as e:
+                return e.code, dict(e.headers), e.read()
+
+        auth_h = {"Authorization": f"Bearer {token}"}
+        try:
+            with (
+                mock.patch.object(srv, "get_pc_ch_docs", return_value=docs),
+                mock.patch.object(srv, "get_pc_ch_local", return_value=locallow),
+            ):
+                # 3a. Unauthorized calls rejected across GET, HEAD, POST, proxy
+                for path, meth in [
+                    ("/status", "GET"),
+                    ("/api/pair-info", "GET"),
+                    ("/sync/manifest", "GET"),
+                    ("/sync/songs-manifest", "GET"),
+                    ("/sync/songs-manifest", "HEAD"),
+                    ("/sync/songs-diff", "POST"),
+                    ("/sync/song-delete", "POST"),
+                    ("/suno/api/health", "GET"),
+                ]:
+                    st, hdrs, _ = req_status(path, method=meth, data=(b"{}" if meth == "POST" else None))
+                    assert st == 401, f"Expected 401 on {meth} {path}, got {st}"
+                    assert hdrs.get("Access-Control-Allow-Origin") != "*", "Wildcard CORS must not be emitted"
+
+                # 3b. Proxy injects Authorization header upstream and strips wildcard CORS
+                st, hdrs, _ = req_status("/suno/api/health", headers=auth_h)
+                assert st == 200
+                assert seen_upstream_auth and seen_upstream_auth[-1] == f"Bearer {token}"
+                assert hdrs.get("Access-Control-Allow-Origin") != "*"
+
+                # 3c. /pair is accessible on loopback without exposing raw token; ticket exchange is single-use
+                st, _, raw_html = req_status("/pair?from=qr")
+                assert st == 200
+                html_txt = raw_html.decode("utf-8")
+                assert token not in html_txt, "Raw bridge token must NEVER appear in /pair HTML"
+                import re
+                m = re.search(r"ticket=([A-Za-z0-9_-]+)", html_txt)
+                assert m, "Expected opaque ticket in /pair deep link"
+                ticket = m.group(1)
+                ex_body = json.dumps({"ticket": ticket}).encode("utf-8")
+                st, _, raw_ex = req_status("/api/pair-exchange", method="POST", data=ex_body, headers={"Content-Type": "application/json"})
+                assert st == 200
+                assert json.loads(raw_ex.decode("utf-8"))["token"] == token
+                st2, _, _ = req_status("/api/pair-exchange", method="POST", data=ex_body, headers={"Content-Type": "application/json"})
+                assert st2 == 401, "Pair ticket must be single-use"
+
+                # 3d. Duplicated GET ADB handlers now return 405
+                for path in ("/adb/auto-connect", "/adb/pair"):
+                    st, _, _ = req_status(path, method="GET", headers=auth_h)
+                    assert st == 405, f"Expected 405 on GET {path}, got {st}"
+
+                # 3e. Malformed JSON returns 400
+                st, _, _ = req_status("/sync/songs-diff", method="POST", data=b"{not-json", headers={**auth_h, "Content-Type": "application/json"})
+                assert st == 400, f"Expected 400 on malformed JSON, got {st}"
+
+                # 3f. Oversized /sync/song-import and /sync/apply-bundle return 413
+                old_max_zip = srv.MAX_SONG_ZIP_BYTES
+                old_max_bundle = srv.MAX_BUNDLE_BYTES
+                srv.MAX_SONG_ZIP_BYTES = 128
+                srv.MAX_BUNDLE_BYTES = 128
+                try:
+                    st, _, _ = req_status("/sync/song-import?path=Suno%20Originals/Big", method="POST", data=b"X" * 512, headers={**auth_h, "Content-Type": "application/zip"})
+                    assert st == 413, f"Expected 413 on oversized song-import, got {st}"
+                    st, _, _ = req_status("/sync/apply-bundle", method="POST", data=b"X" * 512, headers={**auth_h, "Content-Type": "application/zip"})
+                    assert st == 413, f"Expected 413 on oversized apply-bundle, got {st}"
+                finally:
+                    srv.MAX_SONG_ZIP_BYTES = old_max_zip
+                    srv.MAX_BUNDLE_BYTES = old_max_bundle
+
+                # 3g. Real HTTP POST /sync/songs-diff no longer throws UnboundLocalError and reports offline phone truthfully
+                with mock.patch.object(srv, "_list_phone_songs", return_value=None):
+                    diff_req = json.dumps({"peer_url": "", "push_phone": True, "phone": "192.0.2.5:5555"}).encode("utf-8")
+                    st, _, raw = req_status("/sync/songs-diff", method="POST", data=diff_req, headers={**auth_h, "Content-Type": "application/json"})
+                    assert st == 200, f"Expected 200 on POST /sync/songs-diff, got {st}: {raw!r}"
+                    jid = json.loads(raw.decode("utf-8"))["job_id"]
+                    final = None
+                    for _ in range(40):
+                        st_j, _, raw_j = req_status(f"/sync/songs-job/{jid}", headers=auth_h)
+                        assert st_j == 200
+                        jj = json.loads(raw_j.decode("utf-8"))
+                        if jj.get("status") in ("done", "error"):
+                            final = jj
+                            break
+                        time.sleep(0.05)
+                    assert final is not None and final["status"] == "done"
+                    assert final["ok"] is False and final["partial"] is True
+                    assert final["phone_status"] == "offline"
+
+                # 3h. Score conflict preservation: older rejected, divergent same-second preserved as conflict copy
+                score_path = locallow / "scoredata.bin"
+                score_path.write_bytes(b"NEW_SCORE_DATA")
+                new_mtime = time.time()
+                os.utime(score_path, (new_mtime, new_mtime))
+                older_buf = io.BytesIO()
+                with zipfile.ZipFile(older_buf, "w") as z:
+                    z.writestr("LocalLow/scoredata.bin", b"OLD_SCORE_DATA")
+                    z.writestr("_chcc_bundle_meta.json", json.dumps({"files": {"LocalLow/scoredata.bin": {"mtime": new_mtime - 60.0, "sha256": "aaa"}}}))
+                srv.apply_sync_bundle_bytes(older_buf.getvalue())
+                assert score_path.read_bytes() == b"NEW_SCORE_DATA", "Older scoredata.bin must not overwrite newer"
+                older_conflicts = list(locallow.glob("scoredata.conflict_*.bin"))
+                assert older_conflicts and any(c.read_bytes() == b"OLD_SCORE_DATA" for c in older_conflicts), "Unseen older scoredata.bin must be preserved"
+
+                div_buf = io.BytesIO()
+                with zipfile.ZipFile(div_buf, "w") as z:
+                    z.writestr("LocalLow/scoredata.bin", b"OTHER_NEW_SCORE")
+                    z.writestr("_chcc_bundle_meta.json", json.dumps({"files": {"LocalLow/scoredata.bin": {"mtime": new_mtime, "sha256": "bbb"}}}))
+                srv.apply_sync_bundle_bytes(div_buf.getvalue())
+                all_score_copies = {score_path.read_bytes()} | {c.read_bytes() for c in locallow.glob("scoredata.conflict_*.bin")}
+                assert b"NEW_SCORE_DATA" in all_score_copies and b"OTHER_NEW_SCORE" in all_score_copies, "Both divergent scoredata.bin copies must be preserved"
+
+                # 3i. Offline deletion tombstone prevents resurrection & changed song pulls with backup
+                del_res = srv.delete_local_song_with_tombstone("Suno Originals/Artist - Alpha")
+                assert del_res["ok"] is True and not song_a.exists()
+                srv.invalidate_song_cache()
+                st_m, _, raw_m = req_status("/sync/songs-manifest", headers=auth_h)
+                assert st_m == 200
+                m_data = json.loads(raw_m.decode("utf-8"))
+                assert "Suno Originals/Artist - Alpha" in m_data["tombstones"]
+
+                # Recreate peer holding deleted Alpha (older mtime) + a newer Beta song
+                peer_root = Path(td) / "PeerSongs"
+                peer_alpha = peer_root / "Suno Originals" / "Artist - Alpha"
+                peer_alpha.mkdir(parents=True)
+                (peer_alpha / "notes.chart").write_text("[Song]\n{\n  Name = \"Alpha\"\n}\n", encoding="utf-8")
+                (peer_alpha / "song.ini").write_text("[song]\nname = Alpha\n", encoding="utf-8")
+                old_ts = time.time() - 120.0
+                for fp in peer_alpha.iterdir():
+                    os.utime(fp, (old_ts, old_ts))
+
+                peer_beta = peer_root / "Custom" / "Beta"
+                peer_beta.mkdir(parents=True)
+                (peer_beta / "notes.chart").write_text("[Song]\n{\n  Name = \"Beta v2\"\n}\n", encoding="utf-8")
+                (peer_beta / "song.ini").write_text("[song]\nname = Beta v2\n", encoding="utf-8")
+                local_beta = root / "Custom" / "Beta"
+                local_beta.mkdir(parents=True)
+                (local_beta / "notes.chart").write_text("[Song]\n{\n  Name = \"Beta v1\"\n}\n", encoding="utf-8")
+                (local_beta / "song.ini").write_text("[song]\nname = Beta v1\n", encoding="utf-8")
+                for fp in local_beta.iterdir():
+                    os.utime(fp, (old_ts, old_ts))
+
+                peer_deleted = []
+
+                class _FakePeer(BaseHTTPRequestHandler):
+                    def log_message(self, format, *args):
+                        return
+                    def do_GET(self):
+                        if self.path.startswith("/sync/songs-manifest"):
+                            songs = srv._list_all_songs(peer_root)
+                            payload = json.dumps({"ok": True, "songs": songs, "tombstones": {}}).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                        elif self.path.startswith("/sync/song-zip"):
+                            buf = io.BytesIO()
+                            with zipfile.ZipFile(buf, "w") as z:
+                                for fp in peer_beta.iterdir():
+                                    z.write(fp, fp.name)
+                            payload = buf.getvalue()
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/zip")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                        else:
+                            self.send_response(404)
+                            self.end_headers()
+                    def do_POST(self):
+                        ln = int(self.headers.get("Content-Length") or "0")
+                        body = self.rfile.read(ln)
+                        if self.path == "/sync/song-delete":
+                            peer_deleted.append(json.loads(body.decode("utf-8"))["path"])
+                        payload = json.dumps({"ok": True, "status": "deleted"}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+
+                peer_srv = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), _FakePeer)
+                threading.Thread(target=peer_srv.serve_forever, daemon=True).start()
+                try:
+                    peer_url = f"http://127.0.0.1:{peer_srv.server_address[1]}"
+                    for _ in range(2):  # repeat sync must be idempotent
+                        diff_req = json.dumps({"peer_url": peer_url, "push_phone": False}).encode("utf-8")
+                        st, _, raw = req_status("/sync/songs-diff", method="POST", data=diff_req, headers={**auth_h, "Content-Type": "application/json"})
+                        assert st == 200
+                        jid = json.loads(raw.decode("utf-8"))["job_id"]
+                        for _ in range(40):
+                            _, _, raw_j = req_status(f"/sync/songs-job/{jid}", headers=auth_h)
+                            jj = json.loads(raw_j.decode("utf-8"))
+                            if jj.get("status") in ("done", "error"):
+                                break
+                            time.sleep(0.05)
+                    assert not song_a.exists(), "Deleted song must NEVER resurrect during sync"
+                    assert "Suno Originals/Artist - Alpha" in peer_deleted
+                    assert "Beta v2" in (local_beta / "notes.chart").read_text(encoding="utf-8")
+                    assert list((backups / "songs").rglob("notes.chart")), "Replaced song version must be backed up"
+                finally:
+                    peer_srv.shutdown()
+                    peer_srv.server_close()
+        finally:
+            http_srv.shutdown()
+            http_srv.server_close()
+            up_srv.shutdown()
+            up_srv.server_close()
+            (
+                srv.BRIDGE_DIR,
+                srv.STATE_FILE,
+                srv.SONGS_DIR,
+                srv.SYNC_BACKUPS_DIR,
+                srv.SUNO2CH_UPSTREAM,
+                prev_tok,
+            ) = old_vals
+            if prev_tok is not None:
+                os.environ["CH_BRIDGE_TOKEN"] = prev_tok
+            else:
+                os.environ.pop("CH_BRIDGE_TOKEN", None)
+            srv.invalidate_song_cache()
+
+
 test_merge_profiles_ini()
 test_all_songs_smart_sync()
+test_routes_auth_and_sync_regressions()
 print("ALL PC DAEMON UNIT TESTS PASSED")

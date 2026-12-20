@@ -2,8 +2,9 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_VERSION="${APP_VERSION:-2.6.1}"
-APK_SRC="${APK_PATH:-$REPO_ROOT/android-app/app/build/outputs/apk/debug/app-debug.apk}"
+APP_VERSION="${APP_VERSION:-2.7.0}"
+APK_SRC="${APK_PATH:-$REPO_ROOT/android-app/app/build/outputs/apk/release/app-release.apk}"
+ALLOW_DEBUG_APK="${ALLOW_DEBUG_APK:-0}"
 OUT_DIR="$REPO_ROOT/dist-release"
 OUT_EXE="$OUT_DIR/CloneHeroCommandCenter-Setup.exe"
 OUT_APK="$OUT_DIR/CloneHeroCommandCenter-v${APP_VERSION}.apk"
@@ -13,9 +14,18 @@ if ! command -v makensis >/dev/null 2>&1; then
   exit 1
 fi
 
+APK_BASE="$(basename "$APK_SRC")"
+if [[ "$ALLOW_DEBUG_APK" != "1" ]]; then
+  if [[ "$APK_BASE" == *"app-debug.apk"* || "$APK_BASE" == *"unsigned"* ]]; then
+    echo "ERROR: Refusing to package non-release/unsigned APK ($APK_BASE)." >&2
+    echo "Provide a signed release APK via APK_PATH or configure keystore signing, or set ALLOW_DEBUG_APK=1 for local testing." >&2
+    exit 1
+  fi
+fi
+
 if [[ ! -f "$APK_SRC" ]]; then
   echo "ERROR: Built APK not found at $APK_SRC" >&2
-  echo "Build it first with: (cd android-app && ./gradlew assembleDebug)" >&2
+  echo "Build a signed release APK first with: (cd android-app && ./gradlew assembleRelease)" >&2
   exit 1
 fi
 

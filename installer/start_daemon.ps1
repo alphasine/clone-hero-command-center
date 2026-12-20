@@ -7,9 +7,35 @@ $ErrorActionPreference = "SilentlyContinue"
 $Port = 18770
 $PairInfoUrl = "http://127.0.0.1:$Port/api/pair-info"
 
+function Get-BridgeAuthHeaders {
+    param([string]$RootDir)
+    $tok = $env:CH_BRIDGE_TOKEN
+    if (-not $tok) { $tok = $env:BRIDGE_AUTH_TOKEN }
+    if (-not $tok) {
+        foreach ($cfgPath in @(
+            (Join-Path $RootDir "config.json"),
+            (Join-Path $env:USERPROFILE "CloneHeroBridge\config.json")
+        )) {
+            if ($cfgPath -and (Test-Path $cfgPath)) {
+                try {
+                    $cfg = Get-Content -Raw $cfgPath | ConvertFrom-Json
+                    if ($cfg.auth_token -and -not ($cfg.auth_token -like "<*")) { $tok = [string]$cfg.auth_token; break }
+                    if ($cfg.bridge_token -and -not ($cfg.bridge_token -like "<*")) { $tok = [string]$cfg.bridge_token; break }
+                } catch {}
+            }
+        }
+    }
+    if ($tok -and -not ($tok -like "<*")) {
+        return @{ Authorization = "Bearer $tok" }
+    }
+    return @{}
+}
+
+$AuthHeaders = Get-BridgeAuthHeaders -RootDir $InstallDir
+
 # If already running, exit cleanly
 try {
-    $resp = Invoke-WebRequest -Uri $PairInfoUrl -UseBasicParsing -TimeoutSec 2
+    $resp = Invoke-WebRequest -Uri $PairInfoUrl -Headers $AuthHeaders -UseBasicParsing -TimeoutSec 2
     if ($resp.StatusCode -eq 200) {
         exit 0
     }
@@ -62,7 +88,7 @@ $SunoPy = Join-Path $SunoDir "phone_server.py"
 if (Test-Path $SunoPy) {
     $sunoUp = $false
     try {
-        $sr = Invoke-WebRequest -Uri "http://127.0.0.1:18771/api/health" -UseBasicParsing -TimeoutSec 2
+        $sr = Invoke-WebRequest -Uri "http://127.0.0.1:18771/api/health" -Headers $AuthHeaders -UseBasicParsing -TimeoutSec 2
         if ($sr.StatusCode -eq 200) { $sunoUp = $true }
     } catch {}
     if (-not $sunoUp) {

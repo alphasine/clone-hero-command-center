@@ -34,6 +34,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -292,6 +293,8 @@ data class JobState(
     val summary: JobResultSummary? = null,
     val draftTakeId: String? = null,
     val draftTake: TakeInfo? = null,
+    val syncState: String = "",
+    val partial: Boolean = false,
 )
 
 // Parsed chart models for ChartPreviewDialog
@@ -362,6 +365,7 @@ fun encodeFolderSegment(folder: String): String =
 
 class SunoApi {
     private val client = OkHttpClient.Builder()
+        .addInterceptor(BridgeAuth.interceptor())
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(300, TimeUnit.SECONDS)
@@ -731,6 +735,8 @@ class SunoApi {
                 summary = summary,
                 draftTakeId = draftTakeId,
                 draftTake = draftTake,
+                syncState = j.optString("sync_state", ""),
+                partial = j.optBoolean("partial", false),
             )
         }
     }
@@ -1247,6 +1253,8 @@ fun SunoChSection(
                                                     if (js.status == "error") { isError = true; break }
                                                 }
                                                 refresh()
+                                            } catch (e: CancellationException) {
+                                                throw e
                                             } catch (e: Exception) {
                                                 isError = true
                                                 status = e.message ?: "Model install failed"
@@ -1289,6 +1297,8 @@ fun SunoChSection(
                                 delay(1500)
                                 val js = try {
                                     api.job(base, id).also { consecutivePollErrors = 0 }
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (pollErr: Exception) {
                                     consecutivePollErrors += 1
                                     if (consecutivePollErrors >= 5) throw pollErr
@@ -1300,7 +1310,7 @@ fun SunoChSection(
                                 status = js.message
                                 if (st == "done") {
                                     pct = 100
-                                    isError = false
+                                    isError = js.partial
                                     fileUri = null
                                     fileName = null
                                     syncBadges = js.sync
@@ -1310,6 +1320,8 @@ fun SunoChSection(
                                 if (st == "error") { isError = true; break }
                             }
                             refresh()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             isError = true
                             status = e.message ?: "Failed"

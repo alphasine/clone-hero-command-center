@@ -93,7 +93,15 @@ Get-NetTCPConnection -LocalPort 18771 -State Listen -ErrorAction SilentlyContinu
 Get-NetTCPConnection -LocalPort 18770 -State Listen -ErrorAction SilentlyContinue | ForEach-Object {
     Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
 }
-Start-Sleep -Seconds 2
+Get-CimInstance Win32_Process | Where-Object { $_.Name -match "^python" -and ([string]$_.CommandLine -match "phone_server\.py|ch_bridge_server\.py") } | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
+for ($w = 0; $w -lt 10; $w++) {
+    $still = Get-NetTCPConnection -LocalPort 18770,18771 -State Listen -ErrorAction SilentlyContinue
+    if (-not $still) { break }
+    Start-Sleep -Milliseconds 500
+}
+Start-Sleep -Seconds 1
 
 foreach ($dir in $SunoDirs) {
     Write-Host "Updating Suno2CH in: $dir" -ForegroundColor Cyan
@@ -156,9 +164,20 @@ if ($sunoTask) {
 
 # Restart PC Bridge daemon detached
 $bridgeTask = Get-ScheduledTask -TaskName "CH_Bridge_Daemon" -ErrorAction SilentlyContinue
+$localBridgeStarter = $null
+foreach ($bd in $BridgeDirs) {
+    $cand = Join-Path (Split-Path -Parent $bd) "local\start_bridge.ps1"
+    if (Test-Path $cand) { $localBridgeStarter = $cand; break }
+}
 if ($bridgeTask) {
     Write-Host "Starting Scheduled Task: CH_Bridge_Daemon" -ForegroundColor Green
     Start-ScheduledTask -TaskName "CH_Bridge_Daemon"
+} elseif ($localBridgeStarter) {
+    Write-Host "Starting PC Bridge via local\start_bridge.ps1..." -ForegroundColor Green
+    [void](Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine      = "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$localBridgeStarter`""
+        CurrentDirectory = (Split-Path -Parent $localBridgeStarter)
+    })
 } elseif ($RunningBridge.Count -gt 0) {
     $primary = $RunningBridge[0]
     $exe = $primary.Exe
@@ -191,13 +210,29 @@ if ($bridgeTask) {
     }
 }
 
-# Verify health and v2.6.0 /takes endpoint
+# Verify health and v2.7.0 /takes endpoint
+$AuthHeaders = @{}
+$tok = $env:CH_BRIDGE_TOKEN
+if (-not $tok) { $tok = $env:BRIDGE_AUTH_TOKEN }
+if (-not $tok) {
+    $cfgPath = Join-Path $BridgeDir "config.json"
+    if (Test-Path $cfgPath) {
+        try {
+            $cfg = Get-Content -Raw $cfgPath | ConvertFrom-Json
+            if ($cfg.auth_token -and -not ($cfg.auth_token -like "<*")) { $tok = [string]$cfg.auth_token }
+            elseif ($cfg.bridge_token -and -not ($cfg.bridge_token -like "<*")) { $tok = [string]$cfg.bridge_token }
+        } catch {}
+    }
+}
+if ($tok -and -not ($tok -like "<*")) {
+    $AuthHeaders = @{ Authorization = "Bearer $tok" }
+}
 Write-Host "Waiting for Suno2CH health check..." -ForegroundColor Cyan
 $Health = $null
 for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Seconds 2
     try {
-        $Health = Invoke-RestMethod -Uri "http://127.0.0.1:18770/suno/api/health" -TimeoutSec 5
+        $Health = Invoke-RestMethod -Uri "http://127.0.0.1:18770/suno/api/health" -Headers $AuthHeaders -TimeoutSec 5
         if ($Health.ok) { break }
     } catch {}
 }
@@ -205,22 +240,22 @@ for ($i = 0; $i -lt 20; $i++) {
 if (-not $Health -or -not $Health.ok) {
     Write-Host "Warning: http://127.0.0.1:18770/suno/api/health did not respond yet." -ForegroundColor Yellow
     Write-Host "Trying direct port 18771..." -ForegroundColor Yellow
-    try { $Health = Invoke-RestMethod -Uri "http://127.0.0.1:18771/api/health" -TimeoutSec 5 } catch {}
+    try { $Health = Invoke-RestMethod -Uri "http://127.0.0.1:18771/api/health" -Headers $AuthHeaders -TimeoutSec 5 } catch {}
 }
 
 if ($Health -and $Health.ok) {
     Write-Host "=== Suno2CH is LIVE ($($Health.song_count) songs) ===" -ForegroundColor Green
     $base = "http://127.0.0.1:18770/suno"
     try {
-        $songsResp = Invoke-RestMethod -Uri "$base/api/songs" -TimeoutSec 8
+        $songsResp = Invoke-RestMethod -Uri "$base/api/songs" -Headers $AuthHeaders -TimeoutSec 8
         if ($songsResp.songs -and $songsResp.songs.Count -gt 0) {
             $folder = [uri]::EscapeDataString($songsResp.songs[0].folder)
-            $takesResp = Invoke-RestMethod -Uri "$base/api/songs/$folder/takes" -TimeoutSec 8
+            $takesResp = Invoke-RestMethod -Uri "$base/api/songs/$folder/takes" -Headers $AuthHeaders -TimeoutSec 8
             if ($takesResp.ok) {
-                Write-Host "=== v2.6.0 Drafts & A/B Compare VERIFIED (/takes OK) ===" -ForegroundColor Green
+                Write-Host "=== v2.7.0 Drafts & A/B Compare VERIFIED (/takes OK) ===" -ForegroundColor Green
             }
         } else {
-            Write-Host "v2.6.0 files installed (no songs in library yet to probe /takes)." -ForegroundColor Green
+            Write-Host "v2.7.0 files installed (no songs in library yet to probe /takes)." -ForegroundColor Green
         }
     } catch {
         Write-Host "Note: /takes check returned: $($_.Exception.Message)" -ForegroundColor Yellow

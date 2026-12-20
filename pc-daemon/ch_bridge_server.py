@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
+import hmac
 import html
 import ipaddress
 import io
@@ -21,6 +22,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -52,9 +54,14 @@ REMOTE_SETTINGS_PATH = f"{REMOTE_CH_DIR}/settings.ini"
 # Phone adb address (IP:port or serial). Configure via CH_BRIDGE_PHONE env var or the saved daemon state.
 DEFAULT_PHONE = os.environ.get("CH_BRIDGE_PHONE", "").strip()
 PORT = 18770
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.7.0"
 MAX_BUNDLE_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
 MAX_UNZIPPED_BUNDLE_BYTES = 100 * 1024 * 1024  # 100 MB extracted safety cap
+MAX_ZIP_ENTRIES = 500
+SYNC_LEDGER_FILENAME = ".chcc_sync_state.json"
+BUNDLE_LEDGER_FILENAME = ".sync_bundle_ledger.json"
+PAIR_TICKET_TTL_SEC = 600.0
+PAIR_TICKET_MAX = 32
 BRIDGE_AUTH_TOKEN = os.environ.get("CH_BRIDGE_TOKEN", "").strip()
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -133,9 +140,119 @@ log = setup_logging()
 
 # --- Shared State ---
 _state_lock = threading.Lock()
+_bundle_sync_lock = threading.RLock()
 _scrcpy_target: Optional[str] = None
 _cal_cache: dict[str, Any] = {"ts": 0.0, "phone": None, "data": None}
 _song_count_cache: dict[str, Any] = {"ts": 0.0, "count": 0}
+_pair_tickets: dict[str, float] = {}
+
+
+def _clean_secret(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s or s.startswith("<"):
+        return ""
+    return s
+
+
+def _load_bridge_config() -> dict[str, Any]:
+    for cand in (
+        os.environ.get("CHCC_CONFIG", "").strip(),
+        str(BRIDGE_DIR / "config.json"),
+    ):
+        if cand:
+            p = Path(cand)
+            if p.is_file():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return data
+                except Exception:
+                    pass
+    return {}
+
+
+def get_bridge_token() -> str:
+    env_tok = _clean_secret(os.environ.get("CH_BRIDGE_TOKEN", ""))
+    if env_tok:
+        return env_tok
+    mod_tok = _clean_secret(BRIDGE_AUTH_TOKEN)
+    if mod_tok:
+        return mod_tok
+    cfg = _load_bridge_config()
+    return _clean_secret(cfg.get("auth_token") or cfg.get("bridge_token"))
+
+
+def _auth_headers() -> dict[str, str]:
+    tok = get_bridge_token()
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def _allowed_cors_origins() -> set[str]:
+    raw = os.environ.get("CH_BRIDGE_CORS_ORIGINS", "")
+    return {o.strip().rstrip("/") for o in raw.split(",") if o.strip() and o.strip() != "*"}
+
+
+def _is_loopback_ip(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip).is_loopback
+    except ValueError:
+        return False
+
+
+def _prune_pair_tickets_locked(now: float) -> None:
+    expired = [k for k, exp in _pair_tickets.items() if exp <= now]
+    for k in expired:
+        _pair_tickets.pop(k, None)
+    if len(_pair_tickets) > PAIR_TICKET_MAX:
+        oldest = sorted(_pair_tickets.items(), key=lambda kv: kv[1])
+        for k, _ in oldest[: len(_pair_tickets) - PAIR_TICKET_MAX]:
+            _pair_tickets.pop(k, None)
+
+
+def mint_pair_ticket() -> str:
+    now = time.monotonic()
+    ticket = secrets.token_urlsafe(24)
+    with _state_lock:
+        _prune_pair_tickets_locked(now)
+        _pair_tickets[ticket] = now + PAIR_TICKET_TTL_SEC
+        _prune_pair_tickets_locked(now)
+    return ticket
+
+
+def is_valid_pair_ticket(ticket: str) -> bool:
+    t = (ticket or "").strip()
+    if not t:
+        return False
+    now = time.monotonic()
+    with _state_lock:
+        _prune_pair_tickets_locked(now)
+        for stored, exp in _pair_tickets.items():
+            if hmac.compare_digest(stored, t) and exp > now:
+                return True
+    return False
+
+
+def consume_pair_ticket(ticket: str) -> bool:
+    t = (ticket or "").strip()
+    if not t:
+        return False
+    now = time.monotonic()
+    with _state_lock:
+        _prune_pair_tickets_locked(now)
+        matched_key: Optional[str] = None
+        for stored, exp in _pair_tickets.items():
+            if hmac.compare_digest(stored, t) and exp > now:
+                matched_key = stored
+                break
+        if matched_key is not None:
+            _pair_tickets.pop(matched_key, None)
+            return True
+    return False
+
+
+def invalidate_song_cache() -> None:
+    with _state_lock:
+        _song_count_cache["ts"] = 0.0
 
 
 def load_state() -> dict[str, Any]:
@@ -487,14 +604,15 @@ def read_calibration(phone: str, use_cache: bool = False) -> Optional[dict[str, 
         ):
             return dict(_cal_cache["data"])
 
-    if not ADB_EXE.exists() or not adb_is_connected(phone):
+    adb = _find_adb_exe()
+    if not adb or not adb_is_connected(phone):
         return None
 
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix="ch_settings_", suffix=".ini")
         os.close(fd)
-        res = _run_hidden([str(ADB_EXE), "-s", phone, "pull", REMOTE_SETTINGS_PATH, tmp_path], timeout=8.0)
+        res = _run_hidden([str(adb), "-s", phone, "pull", REMOTE_SETTINGS_PATH, tmp_path], timeout=8.0)
         if res.returncode != 0 or not os.path.exists(tmp_path):
             log.warning("adb pull settings.ini failed: %s %s", res.stdout, res.stderr)
             return None
@@ -517,7 +635,8 @@ def read_calibration(phone: str, use_cache: bool = False) -> Optional[dict[str, 
 
 
 def write_calibration(phone: str, audio_offset: int, video_offset: int) -> tuple[bool, str, Optional[dict[str, Optional[int]]]]:
-    if not ADB_EXE.exists():
+    adb = _find_adb_exe()
+    if not adb:
         return False, "adb.exe not found", None
     if not adb_is_connected(phone):
         ok, msg = adb_connect(phone)
@@ -528,7 +647,7 @@ def write_calibration(phone: str, audio_offset: int, video_offset: int) -> tuple
     try:
         fd, tmp_path = tempfile.mkstemp(prefix="ch_settings_edit_", suffix=".ini")
         os.close(fd)
-        res = _run_hidden([str(ADB_EXE), "-s", phone, "pull", REMOTE_SETTINGS_PATH, tmp_path], timeout=8.0)
+        res = _run_hidden([str(adb), "-s", phone, "pull", REMOTE_SETTINGS_PATH, tmp_path], timeout=8.0)
         if res.returncode != 0:
             return False, f"Failed to pull settings.ini: {(res.stderr or res.stdout).strip()}", None
 
@@ -536,7 +655,7 @@ def write_calibration(phone: str, audio_offset: int, video_offset: int) -> tuple
         updated = update_settings_ini_offsets(original, audio_offset, video_offset)
         Path(tmp_path).write_text(updated, encoding="utf-8")
 
-        push_res = _run_hidden([str(ADB_EXE), "-s", phone, "push", tmp_path, REMOTE_SETTINGS_PATH], timeout=8.0)
+        push_res = _run_hidden([str(adb), "-s", phone, "push", tmp_path, REMOTE_SETTINGS_PATH], timeout=8.0)
         if push_res.returncode != 0:
             return False, f"Failed to push settings.ini: {(push_res.stderr or push_res.stdout).strip()}", None
 
@@ -611,12 +730,13 @@ def count_local_songs(use_cache: bool = True) -> int:
 
 
 def count_phone_songs(phone: str) -> Optional[int]:
-    if not ADB_EXE.exists() or not adb_is_connected(phone):
+    adb = _find_adb_exe()
+    if not adb or not adb_is_connected(phone):
         return None
     try:
         remote_songs = shlex.quote(f"{REMOTE_CH_DIR}/Songs")
         cmd = [
-            str(ADB_EXE), "-s", phone, "shell",
+            str(adb), "-s", phone, "shell",
             f"find {remote_songs} -type f \\( -iname 'song.ini' -o -iname '*.sng' \\) 2>/dev/null | wc -l",
         ]
         res = _run_hidden(cmd, timeout=12.0)
@@ -841,11 +961,15 @@ if ($proc -and $proc.MainWindowHandle -ne 0) {
 def send_space_keyevent(phone: str, delay_sec: float) -> None:
     if delay_sec > 0:
         time.sleep(delay_sec)
+    adb = _find_adb_exe()
+    if not adb:
+        log.warning("open-controls failed: adb not found")
+        return
     if not adb_is_connected(phone):
         adb_connect(phone)
     try:
-        res = _run_hidden([str(ADB_EXE), "-s", phone, "shell", "input", "keyevent", "62"], timeout=6.0)
-        log.info("open-controls keyevent 62 rc=%s phone=%s", res.returncode, phone)
+        res = _run_hidden([str(adb), "-s", phone, "shell", "input", "keyevent", "62"], timeout=6.0)
+        log.info("open-controls keyevent 62 rc=%s", res.returncode)
     except Exception as exc:
         log.warning("open-controls failed: %s", exc)
 
@@ -894,41 +1018,116 @@ def _file_meta(path: Path) -> Optional[dict[str, Any]]:
     return {"size": st.st_size, "mtime": st.st_mtime, "sha256": h.hexdigest()}
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _bundle_ledger_path() -> Path:
+    return BRIDGE_DIR / BUNDLE_LEDGER_FILENAME
+
+
+def _load_bundle_ledger() -> dict[str, str]:
+    p = _bundle_ledger_path()
+    try:
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items()}
+    except Exception as exc:
+        log.warning("Failed to read bundle ledger: %s", exc)
+    return {}
+
+
+def _save_bundle_ledger(ledger: dict[str, str]) -> None:
+    p = _bundle_ledger_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".bundle_ledger_", suffix=".tmp", dir=str(p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(ledger, indent=2))
+            os.replace(tmp_path, p)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+    except Exception as exc:
+        log.warning("Failed to save bundle ledger: %s", exc)
+
+
+def _select_newest_score_path(ch_local: Path) -> Optional[Path]:
+    cands = [
+        ch_local / "scoredata.bin",
+        BRIDGE_DIR / "CloneHero" / "GameData" / "scoredata.bin",
+    ]
+    existing = [p for p in cands if p.is_file()]
+    if not existing:
+        return None
+    return max(existing, key=lambda p: p.stat().st_mtime)
+
+
+def _read_effective_profiles(ch_docs: Path) -> Optional[tuple[bytes, float]]:
+    doc_p = ch_docs / "profiles.ini"
+    port_p = BRIDGE_DIR / "CloneHero" / "PlayerData" / "profiles.ini"
+    has_doc = doc_p.is_file()
+    has_port = port_p.is_file()
+    if not has_doc and not has_port:
+        return None
+    if has_doc and not has_port:
+        return doc_p.read_bytes(), doc_p.stat().st_mtime
+    if has_port and not has_doc:
+        return port_p.read_bytes(), port_p.stat().st_mtime
+    doc_mt = doc_p.stat().st_mtime
+    port_mt = port_p.stat().st_mtime
+    doc_txt = doc_p.read_text(encoding="utf-8", errors="replace")
+    port_txt = port_p.read_text(encoding="utf-8", errors="replace")
+    merged = merge_profiles_ini(doc_txt, port_txt, prefer_incoming=(port_mt > doc_mt + 1.0))
+    return merged.encode("utf-8"), max(doc_mt, port_mt)
+
+
 def build_sync_manifest(phone: Optional[str] = None) -> dict[str, Any]:
-    ch_docs = get_pc_ch_docs()
-    ch_local = get_pc_ch_local()
-    files: dict[str, Any] = {}
+    with _bundle_sync_lock:
+        ch_docs = get_pc_ch_docs()
+        ch_local = get_pc_ch_local()
+        files: dict[str, Any] = {}
 
-    score = _file_meta(ch_local / "scoredata.bin")
-    if score:
-        files["LocalLow/scoredata.bin"] = score
+        score_p = _select_newest_score_path(ch_local)
+        if score_p is not None:
+            score = _file_meta(score_p)
+            if score:
+                files["LocalLow/scoredata.bin"] = score
 
-    profiles = _file_meta(ch_docs / "profiles.ini")
-    if profiles:
-        files["Documents/profiles.ini"] = profiles
+        prof_eff = _read_effective_profiles(ch_docs)
+        if prof_eff is not None:
+            p_bytes, p_mtime = prof_eff
+            files["Documents/profiles.ini"] = {
+                "size": len(p_bytes),
+                "mtime": p_mtime,
+                "sha256": _sha256_bytes(p_bytes),
+            }
 
-    for sub in ("Setlists", "Custom"):
-        sdir = ch_docs / sub
-        if sdir.exists():
-            for item in sorted(sdir.rglob("*")):
-                if item.is_file():
-                    rel = item.relative_to(ch_docs).as_posix()
-                    meta = _file_meta(item)
-                    if meta:
-                        files[f"Documents/{rel}"] = meta
+        for sub in ("Setlists", "Custom"):
+            sdir = ch_docs / sub
+            if sdir.exists():
+                for item in sorted(sdir.rglob("*")):
+                    if item.is_file():
+                        rel = item.relative_to(ch_docs).as_posix()
+                        meta = _file_meta(item)
+                        if meta:
+                            files[f"Documents/{rel}"] = meta
 
-    newest_mtime = max((m["mtime"] for m in files.values()), default=0.0)
-    score_mtime = files.get("LocalLow/scoredata.bin", {}).get("mtime", 0.0)
+        newest_mtime = max((m["mtime"] for m in files.values()), default=0.0)
+        score_mtime = files.get("LocalLow/scoredata.bin", {}).get("mtime", 0.0)
 
-    out: dict[str, Any] = {
-        "ok": True,
-        "hostname": socket.gethostname(),
-        "score_mtime": score_mtime,
-        "newest_mtime": newest_mtime,
-        "file_count": len(files),
-        "song_count": count_local_songs(use_cache=True),
-        "files": files,
-    }
+        out: dict[str, Any] = {
+            "ok": True,
+            "hostname": socket.gethostname(),
+            "score_mtime": score_mtime,
+            "newest_mtime": newest_mtime,
+            "file_count": len(files),
+            "song_count": count_local_songs(use_cache=True),
+            "files": files,
+        }
 
     if phone:
         target = get_target_phone(phone)
@@ -945,26 +1144,47 @@ def build_sync_manifest(phone: Optional[str] = None) -> dict[str, Any]:
 
 def create_sync_bundle_bytes() -> bytes:
     """Create a zip bundle of scoredata.bin, profiles.ini, Setlists/, Custom/.
+    Includes _chcc_bundle_meta.json with per-file mtimes/hashes for conflict safety.
     Never includes settings.ini or TouchControllerLayouts.
     """
-    ch_docs = get_pc_ch_docs()
-    ch_local = get_pc_ch_local()
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        score = ch_local / "scoredata.bin"
-        if score.exists() and score.is_file():
-            zf.write(score, "LocalLow/scoredata.bin")
-        profiles = ch_docs / "profiles.ini"
-        if profiles.exists() and profiles.is_file():
-            zf.write(profiles, "Documents/profiles.ini")
-        for sub in ("Setlists", "Custom"):
-            sdir = ch_docs / sub
-            if sdir.exists():
-                for item in sorted(sdir.rglob("*")):
-                    if item.is_file():
-                        rel = item.relative_to(ch_docs).as_posix()
-                        zf.write(item, f"Documents/{rel}")
-    return buf.getvalue()
+    with _bundle_sync_lock:
+        ch_docs = get_pc_ch_docs()
+        ch_local = get_pc_ch_local()
+        meta_files: dict[str, dict[str, Any]] = {}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            score_p = _select_newest_score_path(ch_local)
+            if score_p is not None:
+                data = score_p.read_bytes()
+                mtime = score_p.stat().st_mtime
+                zf.writestr("LocalLow/scoredata.bin", data)
+                meta_files["LocalLow/scoredata.bin"] = {"mtime": mtime, "sha256": _sha256_bytes(data)}
+
+            prof_eff = _read_effective_profiles(ch_docs)
+            if prof_eff is not None:
+                p_bytes, p_mtime = prof_eff
+                zf.writestr("Documents/profiles.ini", p_bytes)
+                meta_files["Documents/profiles.ini"] = {"mtime": p_mtime, "sha256": _sha256_bytes(p_bytes)}
+
+            for sub in ("Setlists", "Custom"):
+                sdir = ch_docs / sub
+                if sdir.exists():
+                    for item in sorted(sdir.rglob("*")):
+                        if item.is_file():
+                            rel = item.relative_to(ch_docs).as_posix()
+                            arc = f"Documents/{rel}"
+                            data = item.read_bytes()
+                            zf.writestr(arc, data)
+                            meta_files[arc] = {"mtime": item.stat().st_mtime, "sha256": _sha256_bytes(data)}
+
+            bundle_meta = {
+                "files": meta_files,
+                "base_hashes": _load_bundle_ledger(),
+                "hostname": socket.gethostname(),
+                "created_at": time.time(),
+            }
+            zf.writestr("_chcc_bundle_meta.json", json.dumps(bundle_meta, indent=2).encode("utf-8"))
+        return buf.getvalue()
 
 
 def _safe_rel_path(name: str) -> Optional[str]:
@@ -1006,16 +1226,23 @@ def _parse_profiles_ini_sections(text: str) -> list[tuple[str, dict[str, str]]]:
     return sections
 
 
-def merge_profiles_ini(local_text: str, incoming_text: str) -> str:
-    """Union-merge Clone Hero profiles.ini by player_name so local profiles are never wiped."""
+def merge_profiles_ini(local_text: str, incoming_text: str, prefer_incoming: bool = True) -> str:
+    """Union-merge Clone Hero profiles.ini by player_name so local profiles are never wiped.
+    When prefer_incoming=False, local values win for matching players while missing keys/profiles are added.
+    """
     merged: list[tuple[str, dict[str, str]]] = _parse_profiles_ini_sections(local_text)
     index_by_key: dict[str, int] = {k: i for i, (k, _) in enumerate(merged)}
     for key, kv in _parse_profiles_ini_sections(incoming_text):
         if key in index_by_key:
             idx = index_by_key[key]
-            updated = dict(merged[idx][1])
-            updated.update(kv)
-            merged[idx] = (key, updated)
+            if prefer_incoming:
+                updated = dict(merged[idx][1])
+                updated.update(kv)
+                merged[idx] = (key, updated)
+            else:
+                updated = dict(kv)
+                updated.update(merged[idx][1])
+                merged[idx] = (key, updated)
         else:
             index_by_key[key] = len(merged)
             merged.append((key, dict(kv)))
@@ -1029,110 +1256,266 @@ def merge_profiles_ini(local_text: str, incoming_text: str) -> str:
     return (newline + newline).join(blocks) + (newline if blocks else "")
 
 
+def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    return ((info.external_attr >> 16) & 0o170000) == 0o120000
+
+
+def _atomic_write_bytes(dst: Path, data: bytes, mtime: Optional[float] = None) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".chsync_", suffix=".tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "wb") as out_f:
+            out_f.write(data)
+        os.replace(tmp_path, dst)
+        if mtime is not None and mtime > 0:
+            try:
+                os.utime(dst, (mtime, mtime))
+            except OSError:
+                pass
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
 def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
     if len(raw_zip) > MAX_BUNDLE_BYTES:
         return {"ok": False, "error": "Bundle too large"}
-    ch_docs = get_pc_ch_docs()
-    ch_local = get_pc_ch_local()
-    ch_docs.mkdir(parents=True, exist_ok=True)
-    ch_local.mkdir(parents=True, exist_ok=True)
+    with _bundle_sync_lock:
+        ch_docs = get_pc_ch_docs()
+        ch_local = get_pc_ch_local()
+        ch_docs.mkdir(parents=True, exist_ok=True)
+        ch_local.mkdir(parents=True, exist_ok=True)
 
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    backup_dir = SYNC_BACKUPS_DIR / ts
-    applied: list[str] = []
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        backup_dir = SYNC_BACKUPS_DIR / ts
+        applied: list[str] = []
+        skipped_identical: list[str] = []
+        conflicts: list[str] = []
+        ledger = _load_bundle_ledger()
+        ledger_dirty = False
 
-    total_bytes = 0
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
-            for info in zf.infolist():
-                safe = _safe_rel_path(info.filename)
-                if not safe:
-                    continue
-                if safe.startswith("LocalLow/"):
-                    rel = safe[len("LocalLow/"):]
-                    dst = ch_local / rel
-                else:
-                    rel = safe[len("Documents/"):]
-                    dst = ch_docs / rel
+        total_bytes = 0
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_ZIP_ENTRIES:
+                    return {"ok": False, "error": "Bundle contains too many files"}
 
-                buf = bytearray()
-                with zf.open(info) as srcf:
-                    while True:
-                        chunk = srcf.read(256 * 1024)
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                        if total_bytes > MAX_UNZIPPED_BUNDLE_BYTES:
-                            return {"ok": False, "error": "Extracted bundle exceeds size limit"}
-                        buf += chunk
+                bundle_meta_files: dict[str, dict[str, Any]] = {}
+                for info in infos:
+                    if _is_zip_symlink(info):
+                        return {"ok": False, "error": f"Symlinks are not allowed in bundle: {info.filename}"}
+                    if info.filename.replace("\\", "/").lstrip("/") == "_chcc_bundle_meta.json":
+                        raw_meta = zf.read(info)
+                        if len(raw_meta) <= 1024 * 1024:
+                            try:
+                                mobj = json.loads(raw_meta.decode("utf-8"))
+                                if isinstance(mobj, dict) and isinstance(mobj.get("files"), dict):
+                                    bundle_meta_files = mobj["files"]
+                            except Exception:
+                                pass
 
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if safe.lower() == "documents/profiles.ini" and dst.exists() and dst.is_file():
-                    try:
-                        local_txt = dst.read_text(encoding="utf-8", errors="replace")
-                        inc_txt = bytes(buf).decode("utf-8", errors="replace")
-                        merged_txt = merge_profiles_ini(local_txt, inc_txt)
-                        buf = bytearray(merged_txt.encode("utf-8"))
-                    except Exception as m_exc:
-                        log.warning("profiles.ini merge fallback to overwrite: %s", m_exc)
-                if dst.exists() and dst.is_file():
-                    b_dst = backup_dir / safe
-                    b_dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(dst, b_dst)
-                    shutil.copy2(dst, dst.with_suffix(dst.suffix + ".bak"))
+                for info in infos:
+                    safe = _safe_rel_path(info.filename)
+                    if not safe:
+                        continue
+                    if safe.startswith("LocalLow/"):
+                        rel = safe[len("LocalLow/"):]
+                        dst = ch_local / rel
+                    else:
+                        rel = safe[len("Documents/"):]
+                        dst = ch_docs / rel
 
-                fd, tmp_path = tempfile.mkstemp(prefix=".chsync_", suffix=".tmp", dir=str(dst.parent))
-                try:
-                    with os.fdopen(fd, "wb") as out_f:
-                        out_f.write(buf)
-                    os.replace(tmp_path, dst)
-                except Exception:
-                    if os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                    raise
-                applied.append(safe)
+                    buf = bytearray()
+                    with zf.open(info) as srcf:
+                        while True:
+                            chunk = srcf.read(256 * 1024)
+                            if not chunk:
+                                break
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_UNZIPPED_BUNDLE_BYTES:
+                                return {"ok": False, "error": "Extracted bundle exceeds size limit"}
+                            buf += chunk
 
-                # Mirror merged profiles.ini into portable PlayerData\ if present
-                if safe.lower() == "documents/profiles.ini":
-                    portable_prof = BRIDGE_DIR / "CloneHero" / "PlayerData" / "profiles.ini"
-                    if portable_prof.is_file():
-                        try:
-                            p_local = portable_prof.read_text(encoding="utf-8", errors="replace")
-                            p_inc = bytes(buf).decode("utf-8", errors="replace")
-                            p_merged = merge_profiles_ini(p_local, p_inc)
-                            shutil.copy2(portable_prof, portable_prof.with_suffix(".ini.bak"))
-                            portable_prof.write_text(p_merged, encoding="utf-8")
-                        except Exception as p_exc:
-                            log.warning("portable PlayerData profiles.ini merge failed: %s", p_exc)
+                    inc_bytes = bytes(buf)
+                    inc_sha = _sha256_bytes(inc_bytes)
+                    meta_entry = bundle_meta_files.get(safe) if isinstance(bundle_meta_files.get(safe), dict) else {}
+                    inc_mtime = float(meta_entry.get("mtime") or 0.0)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    local_exists = dst.exists() and dst.is_file()
+                    local_bytes = dst.read_bytes() if local_exists else b""
+                    local_sha = _sha256_bytes(local_bytes) if local_exists else ""
+                    local_mtime = dst.stat().st_mtime if local_exists else 0.0
 
-                # Mirror scoredata.bin into portable GameData\ if present
-                if safe.lower() == "locallow/scoredata.bin":
-                    portable_scores = BRIDGE_DIR / "CloneHero" / "GameData" / "scoredata.bin"
-                    if portable_scores.parent.is_dir():
-                        try:
-                            if portable_scores.is_file():
-                                shutil.copy2(portable_scores, portable_scores.with_suffix(".bin.bak"))
-                            portable_scores.write_bytes(bytes(buf))
-                        except Exception as s_exc:
-                            log.warning("portable GameData scoredata.bin mirror failed: %s", s_exc)
-    except zipfile.BadZipFile:
-        return {"ok": False, "error": "Invalid zip bundle"}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+                    if safe.lower() == "documents/profiles.ini":
+                        prefer_inc = (inc_mtime <= 0.0) or (not local_exists) or (inc_mtime >= local_mtime - 1.0)
+                        if local_exists:
+                            if local_sha == inc_sha:
+                                skipped_identical.append(safe)
+                                ledger[safe] = local_sha
+                                ledger_dirty = True
+                                continue
+                            try:
+                                local_txt = local_bytes.decode("utf-8", errors="replace")
+                                inc_txt = inc_bytes.decode("utf-8", errors="replace")
+                                merged_txt = merge_profiles_ini(local_txt, inc_txt, prefer_incoming=prefer_inc)
+                                out_bytes = merged_txt.encode("utf-8")
+                            except Exception as m_exc:
+                                log.warning("profiles.ini merge error, preserving local and backing up incoming: %s", m_exc)
+                                c_dst = backup_dir / f"{safe}.incoming_conflict"
+                                c_dst.parent.mkdir(parents=True, exist_ok=True)
+                                c_dst.write_bytes(inc_bytes)
+                                conflicts.append(f"{safe}: merge failed, kept local")
+                                continue
+                        else:
+                            out_bytes = inc_bytes
 
-    return {
-        "ok": True,
-        "hostname": socket.gethostname(),
-        "applied_count": len(applied),
-        "applied": applied,
-        "backup_dir": str(backup_dir) if backup_dir.exists() else None,
-        "message": f"Applied {len(applied)} files to {socket.gethostname()}",
-    }
+                        out_sha = _sha256_bytes(out_bytes)
+                        if local_exists and out_sha == local_sha:
+                            skipped_identical.append(safe)
+                            ledger[safe] = local_sha
+                            ledger_dirty = True
+                            continue
+                        if local_exists:
+                            b_dst = backup_dir / safe
+                            b_dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(dst, b_dst)
+                            shutil.copy2(dst, dst.with_suffix(dst.suffix + ".bak"))
+                        _atomic_write_bytes(dst, out_bytes, mtime=max(local_mtime, inc_mtime) if (local_mtime or inc_mtime) else None)
+                        ledger[safe] = out_sha
+                        ledger_dirty = True
+                        applied.append(safe)
+
+                        portable_prof = BRIDGE_DIR / "CloneHero" / "PlayerData" / "profiles.ini"
+                        if portable_prof.is_file():
+                            try:
+                                p_local = portable_prof.read_text(encoding="utf-8", errors="replace")
+                                p_inc = out_bytes.decode("utf-8", errors="replace")
+                                p_merged = merge_profiles_ini(p_local, p_inc, prefer_incoming=True)
+                                shutil.copy2(portable_prof, portable_prof.with_suffix(".ini.bak"))
+                                _atomic_write_bytes(portable_prof, p_merged.encode("utf-8"))
+                            except Exception as p_exc:
+                                log.warning("portable PlayerData profiles.ini merge failed: %s", p_exc)
+                        continue
+
+                    if safe.lower() == "locallow/scoredata.bin":
+                        if local_exists and local_sha == inc_sha:
+                            skipped_identical.append(safe)
+                            ledger[safe] = local_sha
+                            ledger_dirty = True
+                            continue
+
+                        if local_exists:
+                            b_dst = backup_dir / safe
+                            b_dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(dst, b_dst)
+                            shutil.copy2(dst, dst.with_suffix(dst.suffix + ".bak"))
+                            last_sha = ledger.get(safe, "")
+                            inc_is_older = inc_mtime > 0.0 and local_mtime > inc_mtime + 1.0
+                            inc_is_ancestor = bool(last_sha) and inc_sha == last_sha
+                            local_is_ancestor = bool(last_sha) and local_sha == last_sha
+                            diverged = bool(last_sha) and (not inc_is_ancestor) and (not local_is_ancestor)
+
+                            if inc_is_older or inc_is_ancestor:
+                                # Keep newer local scoredata.bin; save incoming copy if it holds unseen progress.
+                                if not inc_is_ancestor:
+                                    conflict_copy = ch_local / f"scoredata.conflict_{ts}.bin"
+                                    c_idx = 1
+                                    while conflict_copy.exists():
+                                        conflict_copy = ch_local / f"scoredata.conflict_{ts}_{c_idx}.bin"
+                                        c_idx += 1
+                                    _atomic_write_bytes(conflict_copy, inc_bytes, mtime=inc_mtime or None)
+                                    conflicts.append(f"{safe}: kept newer local; saved incoming copy as {conflict_copy.name}")
+                                else:
+                                    skipped_identical.append(safe)
+                                continue
+
+                            if diverged or inc_mtime <= 0.0 or abs(local_mtime - inc_mtime) <= 1.0:
+                                # Binary scores cannot be merged safely — preserve displaced copy!
+                                conflict_copy = ch_local / f"scoredata.conflict_{ts}.bin"
+                                c_idx = 1
+                                while conflict_copy.exists():
+                                    conflict_copy = ch_local / f"scoredata.conflict_{ts}_{c_idx}.bin"
+                                    c_idx += 1
+                                if inc_mtime > local_mtime + 1.0 or (abs(local_mtime - inc_mtime) <= 1.0 and inc_sha > local_sha):
+                                    _atomic_write_bytes(conflict_copy, local_bytes, mtime=local_mtime)
+                                    _atomic_write_bytes(dst, inc_bytes, mtime=inc_mtime or None)
+                                    ledger[safe] = inc_sha
+                                    ledger_dirty = True
+                                    applied.append(safe)
+                                    conflicts.append(f"{safe}: conflict resolved by newer/hash; saved previous copy as {conflict_copy.name}")
+                                else:
+                                    _atomic_write_bytes(conflict_copy, inc_bytes, mtime=inc_mtime or None)
+                                    conflicts.append(f"{safe}: conflict preserved local; saved incoming copy as {conflict_copy.name}")
+                                    continue
+                            else:
+                                _atomic_write_bytes(dst, inc_bytes, mtime=inc_mtime or None)
+                                ledger[safe] = inc_sha
+                                ledger_dirty = True
+                                applied.append(safe)
+                        else:
+                            _atomic_write_bytes(dst, inc_bytes, mtime=inc_mtime or None)
+                            ledger[safe] = inc_sha
+                            ledger_dirty = True
+                            applied.append(safe)
+
+                        portable_scores = BRIDGE_DIR / "CloneHero" / "GameData" / "scoredata.bin"
+                        if portable_scores.parent.is_dir():
+                            try:
+                                if portable_scores.is_file():
+                                    shutil.copy2(portable_scores, portable_scores.with_suffix(".bin.bak"))
+                                _atomic_write_bytes(portable_scores, dst.read_bytes(), mtime=dst.stat().st_mtime)
+                            except Exception as s_exc:
+                                log.warning("portable GameData scoredata.bin mirror failed: %s", s_exc)
+                        continue
+
+                    # Setlists / Custom files
+                    if local_exists:
+                        if local_sha == inc_sha:
+                            skipped_identical.append(safe)
+                            continue
+                        if inc_mtime > 0.0 and local_mtime > inc_mtime + 1.0:
+                            c_dst = backup_dir / f"{safe}.incoming_conflict"
+                            c_dst.parent.mkdir(parents=True, exist_ok=True)
+                            c_dst.write_bytes(inc_bytes)
+                            conflicts.append(f"{safe}: kept newer local file")
+                            continue
+                        b_dst = backup_dir / safe
+                        b_dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(dst, b_dst)
+                        shutil.copy2(dst, dst.with_suffix(dst.suffix + ".bak"))
+                    _atomic_write_bytes(dst, inc_bytes, mtime=inc_mtime or None)
+                    applied.append(safe)
+        except zipfile.BadZipFile:
+            return {"ok": False, "error": "Invalid zip bundle"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+        if ledger_dirty:
+            _save_bundle_ledger(ledger)
+
+        msg = f"Applied {len(applied)} files to {socket.gethostname()}"
+        if skipped_identical:
+            msg += f", {len(skipped_identical)} unchanged"
+        if conflicts:
+            msg += f" ({len(conflicts)} conflict(s) preserved)"
+        return {
+            "ok": True,
+            "hostname": socket.gethostname(),
+            "applied_count": len(applied),
+            "applied": applied,
+            "skipped_identical": skipped_identical,
+            "conflicts": conflicts,
+            "backup_dir": str(backup_dir) if backup_dir.exists() else None,
+            "message": msg,
+        }
 
 
 def push_docs_to_phone(phone: str) -> tuple[bool, str]:
     """Push profiles.ini, Setlists/, and Custom/ safely to phone via ADB (never settings.ini or TouchControllerLayouts)."""
-    if not ADB_EXE.exists():
+    adb = _find_adb_exe()
+    if not adb:
         return False, "adb.exe not available on this PC"
     if not adb_is_connected(phone):
         ok, msg = adb_connect(phone)
@@ -1141,47 +1524,74 @@ def push_docs_to_phone(phone: str) -> tuple[bool, str]:
 
     ch_docs = get_pc_ch_docs()
     pushed: list[str] = []
+    failures: list[str] = []
     # Backup profiles.ini on phone before overwriting
     remote_prof = shlex.quote(f"{REMOTE_CH_DIR}/profiles.ini")
     remote_prof_bak = shlex.quote(f"{REMOTE_CH_DIR}/profiles.ini.bak")
-    _run_hidden(
-        [
-            str(ADB_EXE), "-s", phone, "shell",
-            f"if [ -f {remote_prof} ]; then cp {remote_prof} {remote_prof_bak}; fi",
-        ],
-        timeout=6.0,
-    )
+    try:
+        _run_hidden(
+            [
+                str(adb), "-s", phone, "shell",
+                f"if [ -f {remote_prof} ]; then cp {remote_prof} {remote_prof_bak}; fi",
+            ],
+            timeout=6.0,
+        )
+    except Exception as exc:
+        log.warning("phone profiles.ini backup skipped: %s", exc)
 
     prof = ch_docs / "profiles.ini"
     if prof.exists():
-        res = _run_hidden([str(ADB_EXE), "-s", phone, "push", str(prof), f"{REMOTE_CH_DIR}/profiles.ini"], timeout=10.0)
-        if res.returncode == 0:
-            pushed.append("profiles.ini")
+        try:
+            res = _run_hidden([str(adb), "-s", phone, "push", str(prof), f"{REMOTE_CH_DIR}/profiles.ini"], timeout=10.0)
+            if res.returncode == 0:
+                pushed.append("profiles.ini")
+            else:
+                failures.append("profiles.ini")
+        except Exception:
+            failures.append("profiles.ini")
 
     for sub in ("Setlists", "Custom"):
         sdir = ch_docs / sub
         if sdir.exists():
-            _run_hidden([str(ADB_EXE), "-s", phone, "shell", f"mkdir -p {shlex.quote(f'{REMOTE_CH_DIR}/{sub}')}"], timeout=6.0)
+            try:
+                mk = _run_hidden([str(adb), "-s", phone, "shell", f"mkdir -p {shlex.quote(f'{REMOTE_CH_DIR}/{sub}')}"], timeout=6.0)
+                if mk.returncode != 0:
+                    failures.append(f"{sub}/ (mkdir)")
+                    continue
+            except Exception:
+                failures.append(f"{sub}/ (mkdir)")
+                continue
             for item in sorted(sdir.rglob("*")):
                 if item.is_file():
                     rel = item.relative_to(sdir).as_posix()
                     remote_dst = f"{REMOTE_CH_DIR}/{sub}/{rel}"
                     remote_parent = os.path.dirname(remote_dst)
-                    _run_hidden([str(ADB_EXE), "-s", phone, "shell", f"mkdir -p {shlex.quote(remote_parent)}"], timeout=5.0)
-                    res = _run_hidden([str(ADB_EXE), "-s", phone, "push", str(item), remote_dst], timeout=10.0)
-                    if res.returncode == 0:
-                        pushed.append(f"{sub}/{rel}")
+                    try:
+                        mkp = _run_hidden([str(adb), "-s", phone, "shell", f"mkdir -p {shlex.quote(remote_parent)}"], timeout=5.0)
+                        if mkp.returncode != 0:
+                            failures.append(f"{sub}/{rel}")
+                            continue
+                        res = _run_hidden([str(adb), "-s", phone, "push", str(item), remote_dst], timeout=10.0)
+                        if res.returncode == 0:
+                            pushed.append(f"{sub}/{rel}")
+                        else:
+                            failures.append(f"{sub}/{rel}")
+                    except Exception:
+                        failures.append(f"{sub}/{rel}")
 
+    if failures:
+        return False, f"Pushed {len(pushed)} files; {len(failures)} failed ({', '.join(failures[:3])})"
     return True, f"Pushed {len(pushed)} files to phone ({', '.join(pushed[:5])})"
 
 
 def push_bundle_to_peer(peer_url: str, bundle: bytes) -> tuple[bool, str]:
     url = peer_url.strip().rstrip("/") + "/sync/apply-bundle"
+    headers = {"Content-Type": "application/zip", **_auth_headers()}
     req = urllib.request.Request(
         url,
         data=bundle,
         method="POST",
-        headers={"Content-Type": "application/zip"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -1196,8 +1606,9 @@ def push_bundle_to_peer(peer_url: str, bundle: bytes) -> tuple[bool, str]:
 
 def fetch_peer_manifest(peer_url: str) -> Optional[dict[str, Any]]:
     url = peer_url.strip().rstrip("/") + "/sync/manifest"
+    req = urllib.request.Request(url, headers=_auth_headers(), method="GET")
     try:
-        with urllib.request.urlopen(url, timeout=6) as resp:
+        with urllib.request.urlopen(req, timeout=6) as resp:
             if resp.status == 200:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
@@ -1207,8 +1618,9 @@ def fetch_peer_manifest(peer_url: str) -> Optional[dict[str, Any]]:
 
 def fetch_peer_bundle(peer_url: str) -> Optional[bytes]:
     url = peer_url.strip().rstrip("/") + "/sync/bundle"
+    req = urllib.request.Request(url, headers=_auth_headers(), method="GET")
     try:
-        with urllib.request.urlopen(url, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status == 200:
                 return resp.read()
     except Exception as exc:
@@ -1297,6 +1709,9 @@ def proxy_suno(handler, method: str) -> None:
     else:
         body = handler.rfile.read(length) if length > 0 else None
     headers = {k: v for k, v in handler.headers.items() if k.lower() not in _HOP_HEADERS}
+    tok = get_bridge_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     if body is not None:
         headers["Content-Length"] = str(len(body))
     upstream_timeout = 900 if method in ("POST", "PUT") else 30
@@ -1306,15 +1721,13 @@ def proxy_suno(handler, method: str) -> None:
         conn.request(method, upstream_path, body=body, headers=headers)
         resp = conn.getresponse()
         handler.send_response(resp.status)
-        sent_acao = False
         for k, v in resp.getheaders():
-            if k.lower() in _HOP_HEADERS:
+            kl = k.lower()
+            if kl in _HOP_HEADERS or kl in ("access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers"):
                 continue
-            if k.lower() == "access-control-allow-origin":
-                sent_acao = True
             handler.send_header(k, v)
-        if not sent_acao:
-            handler.send_header("Access-Control-Allow-Origin", "*")
+        if hasattr(handler, "_apply_cors_headers"):
+            handler._apply_cors_headers()
         data_len = resp.getheader("Content-Length")
         if data_len is None:
             data = resp.read()
@@ -1443,7 +1856,8 @@ def get_apk_path() -> Optional[Path]:
 
 def _probe_suno_ready() -> bool:
     try:
-        with urllib.request.urlopen("http://127.0.0.1:18771/api/health", timeout=0.6) as resp:
+        req = urllib.request.Request("http://127.0.0.1:18771/api/health", headers=_auth_headers(), method="GET")
+        with urllib.request.urlopen(req, timeout=0.6) as resp:
             if resp.status != 200:
                 return False
             data = json.loads(resp.read().decode("utf-8") or "{}")
@@ -1452,17 +1866,19 @@ def _probe_suno_ready() -> bool:
         return False
 
 
-def build_pair_info(port: int = PORT) -> dict[str, Any]:
+def build_pair_info(port: int = PORT, ticket: str = "") -> dict[str, Any]:
     hostname = socket.gethostname()
     lan_ip = detect_lan_ip()
     tailscale_ip = detect_tailscale_ip()
     default_target = "msi" if "msi" in hostname.lower() else "desktop"
-    pair_url = f"http://{lan_ip}:{port}/pair?from=qr"
-    deep_link_desktop = f"chbridge://pair?host={quote(lan_ip)}&port={port}&name={quote(hostname)}&target=desktop"
-    deep_link_msi = f"chbridge://pair?host={quote(lan_ip)}&port={port}&name={quote(hostname)}&target=msi"
+    auth_required = bool(get_bridge_token())
+    t_qs = f"&ticket={quote(ticket, safe='')}" if (auth_required and ticket) else ""
+    pair_url = f"http://{lan_ip}:{port}/pair?from=qr{t_qs}"
+    deep_link_desktop = f"chbridge://pair?host={quote(lan_ip)}&port={port}&name={quote(hostname)}&target=desktop{t_qs}"
+    deep_link_msi = f"chbridge://pair?host={quote(lan_ip)}&port={port}&name={quote(hostname)}&target=msi{t_qs}"
     deep_link = deep_link_msi if default_target == "msi" else deep_link_desktop
     deep_link_tailscale = (
-        f"chbridge://pair?host={quote(tailscale_ip)}&port={port}&name={quote(hostname)}&target={default_target}"
+        f"chbridge://pair?host={quote(tailscale_ip)}&port={port}&name={quote(hostname)}&target={default_target}{t_qs}"
         if tailscale_ip
         else None
     )
@@ -1481,6 +1897,8 @@ def build_pair_info(port: int = PORT) -> dict[str, Any]:
         "deep_link_tailscale": deep_link_tailscale,
         "apk_available": apk is not None,
         "suno_ready": _probe_suno_ready(),
+        "auth_required": auth_required,
+        "ticket_active": bool(auth_required and ticket),
         "version": APP_VERSION,
     }
 
@@ -1527,6 +1945,12 @@ def render_pair_html(info: dict[str, Any]) -> str:
     suno_status_text = "Ready" if suno_ready else "Starting"
     suno_status_color = "#22c55e" if suno_ready else "#f59e0b"
     suno_row = f'<div class="meta-row"><span>Suno2CH Studio</span><code style="color:{suno_status_color}">{suno_status_text}</code></div>'
+    auth_hint = ""
+    if info.get("auth_required"):
+        if info.get("ticket_active"):
+            auth_hint = '<p class="hint" style="color:#86efac">Auth enabled — this QR carries a one-time pairing ticket (never your raw token).</p>'
+        else:
+            auth_hint = '<p class="hint" style="color:#fcd34d">Auth enabled — open <code>http://localhost:' + str(port) + '/pair</code> on the PC to generate a one-time pairing ticket, or enter your Bridge Token in app Connections.</p>'
     ts_btn = (
         f'<a class="btn btn-outline" href="{html.escape(ts_deep_link, quote=True)}">Connect via Tailscale (works anywhere)</a>'
         if ts_deep_link
@@ -1733,6 +2157,7 @@ def render_pair_html(info: dict[str, Any]) -> str:
       <a class="btn btn-secondary" href="{esc_deep_link}">2. Connect App to This PC</a>
       <a class="btn btn-outline" href="{esc_alt_link}">{esc_alt_label}</a>
       {ts_btn}
+      {auth_hint}
       <p class="hint">Already installed? Tap above to auto-pair without typing any IP address.</p>
     </div>
 
@@ -1800,37 +2225,210 @@ def _safe_song_rel_path(rel_path: str) -> Optional[Path]:
     return target
 
 
+def _sync_ledger_path(songs_root: Optional[Path] = None) -> Path:
+    root = (songs_root or SONGS_DIR).resolve()
+    return root / SYNC_LEDGER_FILENAME
+
+
+def _load_song_sync_state(songs_root: Optional[Path] = None) -> dict[str, Any]:
+    p = _sync_ledger_path(songs_root)
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    "file_cache": data.get("file_cache") if isinstance(data.get("file_cache"), dict) else {},
+                    "tombstones": data.get("tombstones") if isinstance(data.get("tombstones"), dict) else {},
+                }
+    except Exception as exc:
+        log.warning("Failed to load song sync state: %s", exc)
+    return {"file_cache": {}, "tombstones": {}}
+
+
+def _save_song_sync_state(state: dict[str, Any], songs_root: Optional[Path] = None) -> None:
+    p = _sync_ledger_path(songs_root)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".chcc_sync_", suffix=".tmp", dir=str(p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(state, indent=2))
+            os.replace(tmp_path, p)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+    except Exception as exc:
+        log.warning("Failed to save song sync state: %s", exc)
+
+
+def _compute_song_digest(song_dir: Path, file_cache: dict[str, Any], root: Path) -> tuple[str, int, float]:
+    h = hashlib.sha256()
+    total_size = 0
+    newest = 0.0
+    rel_files: list[tuple[str, Path]] = []
+    for f in sorted(song_dir.rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(song_dir)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        rel_files.append((rel.as_posix(), f))
+    rel_files.sort(key=lambda item: item[0])
+    for rel_name, fp in rel_files:
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        total_size += st.st_size
+        if st.st_mtime > newest:
+            newest = st.st_mtime
+        ck = fp.relative_to(root).as_posix()
+        cached = file_cache.get(ck)
+        if (
+            isinstance(cached, list)
+            and len(cached) == 3
+            and cached[0] == st.st_size
+            and cached[1] == st.st_mtime_ns
+        ):
+            fsha = str(cached[2])
+        else:
+            fh = hashlib.sha256()
+            try:
+                with fp.open("rb") as fh_in:
+                    for chunk in iter(lambda: fh_in.read(65536), b""):
+                        fh.update(chunk)
+            except OSError:
+                continue
+            fsha = fh.hexdigest()
+            file_cache[ck] = [st.st_size, st.st_mtime_ns, fsha]
+        h.update(rel_name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(fsha.encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest(), total_size, round(newest, 2)
+
+
+def get_song_tombstones(songs_root: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    with _songs_sync_lock:
+        state = _load_song_sync_state(songs_root)
+        return dict(state.get("tombstones") or {})
+
+
+def record_song_tombstone(
+    rel_path: str,
+    deleted_at: Optional[float] = None,
+    deleted_sha256: str = "",
+    songs_root: Optional[Path] = None,
+) -> None:
+    clean = (rel_path or "").replace("\\", "/").strip("/")
+    if not clean:
+        return
+    ts = float(deleted_at) if deleted_at is not None else time.time()
+    with _songs_sync_lock:
+        state = _load_song_sync_state(songs_root)
+        tombs = state.setdefault("tombstones", {})
+        prev = tombs.get(clean)
+        if isinstance(prev, dict) and float(prev.get("deleted_at") or 0.0) > ts:
+            return
+        tombs[clean] = {"deleted_at": round(ts, 2), "deleted_sha256": str(deleted_sha256 or "")}
+        _save_song_sync_state(state, songs_root)
+
+
+def _clear_song_tombstone(rel_path: str, songs_root: Optional[Path] = None) -> None:
+    clean = (rel_path or "").replace("\\", "/").strip("/")
+    if not clean:
+        return
+    with _songs_sync_lock:
+        state = _load_song_sync_state(songs_root)
+        if clean in state.get("tombstones", {}):
+            state["tombstones"].pop(clean, None)
+            _save_song_sync_state(state, songs_root)
+
+
+def _tombstone_matches_song(tomb: dict[str, Any], song_meta: dict[str, Any]) -> bool:
+    t_at = float(tomb.get("deleted_at") or 0.0)
+    t_sha = str(tomb.get("deleted_sha256") or "")
+    s_at = float(song_meta.get("mtime") or 0.0)
+    s_sha = str(song_meta.get("sha256") or "")
+    if t_sha and s_sha and t_sha == s_sha:
+        return True
+    if s_at <= t_at + 1.0:
+        return True
+    return False
+
+
+def delete_local_song_with_tombstone(
+    rel_path: str,
+    deleted_at: Optional[float] = None,
+    deleted_sha256: str = "",
+) -> dict[str, Any]:
+    target = _safe_song_rel_path(rel_path)
+    if target is None:
+        return {"ok": False, "error": "Invalid song path"}
+    clean_rel = target.relative_to(SONGS_DIR.resolve()).as_posix()
+    ts = float(deleted_at) if deleted_at is not None else time.time()
+    with _songs_sync_lock:
+        state = _load_song_sync_state()
+        file_cache = state.get("file_cache", {})
+        if target.is_dir():
+            local_sha, local_size, local_mtime = _compute_song_digest(target, file_cache, SONGS_DIR.resolve())
+            local_meta = {"sha256": local_sha, "size": local_size, "mtime": local_mtime}
+            if deleted_at is not None and not _tombstone_matches_song({"deleted_at": ts, "deleted_sha256": deleted_sha256}, local_meta):
+                # Song was modified after the deletion with new content — preserve newer copy and clear tombstone.
+                state.get("tombstones", {}).pop(clean_rel, None)
+                _save_song_sync_state(state)
+                return {"ok": True, "status": "kept_newer", "path": clean_rel, "sha256": local_sha}
+            shutil.rmtree(target)
+            invalidate_song_cache()
+            state.setdefault("tombstones", {})[clean_rel] = {
+                "deleted_at": round(ts, 2),
+                "deleted_sha256": str(deleted_sha256 or local_sha),
+            }
+            _save_song_sync_state(state)
+            return {"ok": True, "status": "deleted", "path": clean_rel, "sha256": str(deleted_sha256 or local_sha)}
+        else:
+            tombs = state.setdefault("tombstones", {})
+            prev = tombs.get(clean_rel)
+            if not (isinstance(prev, dict) and float(prev.get("deleted_at") or 0.0) > ts):
+                tombs[clean_rel] = {"deleted_at": round(ts, 2), "deleted_sha256": str(deleted_sha256 or "")}
+            _save_song_sync_state(state)
+            return {"ok": True, "status": "already_absent", "path": clean_rel}
+
+
 def _list_all_songs(songs_root: Optional[Path] = None) -> dict[str, dict[str, Any]]:
-    """Return {rel_posix_path: {size, mtime}} for every song folder under songs_root."""
+    """Return {rel_posix_path: {size, mtime, sha256}} for every song folder under songs_root."""
     root = (songs_root or SONGS_DIR).resolve()
     out: dict[str, dict[str, Any]] = {}
     if not root.is_dir():
         return out
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        low_files = {f.lower() for f in filenames if not f.startswith(".")}
-        is_song = ("notes.chart" in low_files) or ("notes.mid" in low_files) or any(f.endswith(".sng") for f in low_files)
-        if is_song:
-            dp = Path(dirpath)
-            try:
-                rel = dp.relative_to(root).as_posix()
-            except ValueError:
-                continue
-            total_size = 0
-            newest = 0.0
-            for f in filenames:
-                if f.startswith("."):
-                    continue
-                fp = dp / f
+    with _songs_sync_lock:
+        state = _load_song_sync_state(root)
+        file_cache: dict[str, Any] = dict(state.get("file_cache") or {})
+        tombs: dict[str, Any] = dict(state.get("tombstones") or {})
+        orig_cache_json = json.dumps(file_cache, sort_keys=True)
+        tombs_changed = False
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            low_files = {f.lower() for f in filenames if not f.startswith(".")}
+            is_song = ("notes.chart" in low_files) or ("notes.mid" in low_files) or any(f.endswith(".sng") for f in low_files)
+            if is_song:
+                dp = Path(dirpath)
                 try:
-                    st = fp.stat()
-                    total_size += st.st_size
-                    if st.st_mtime > newest:
-                        newest = st.st_mtime
-                except OSError:
-                    pass
-            out[rel] = {"size": total_size, "mtime": round(newest, 2)}
-            dirnames[:] = []  # don't descend inside a song folder
+                    rel = dp.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                sha, total_size, newest = _compute_song_digest(dp, file_cache, root)
+                meta = {"size": total_size, "mtime": newest, "sha256": sha}
+                out[rel] = meta
+                if rel in tombs and not _tombstone_matches_song(tombs[rel], meta):
+                    tombs.pop(rel, None)
+                    tombs_changed = True
+                dirnames[:] = []  # don't descend inside a song folder
+        if tombs_changed or json.dumps(file_cache, sort_keys=True) != orig_cache_json:
+            state["file_cache"] = file_cache
+            state["tombstones"] = tombs
+            _save_song_sync_state(state, root)
     return out
 
 
@@ -1850,7 +2448,18 @@ def _zip_song_folder(rel_path: str) -> Optional[bytes]:
     return buf.getvalue()
 
 
-def _extract_song_folder_zip(rel_path: str, data: bytes) -> dict[str, Any]:
+def _backup_song_dir(src: Path, rel_path: str, bucket: str = "songs") -> None:
+    try:
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", rel_path).strip("_")[:64] or "song"
+        bdir = SYNC_BACKUPS_DIR / bucket / f"{ts}_{slug}_{secrets.token_hex(2)}"
+        bdir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, bdir, dirs_exist_ok=True)
+    except Exception as exc:
+        log.warning("Failed to backup replaced song %s: %s", rel_path, exc)
+
+
+def _extract_song_folder_zip(rel_path: str, data: bytes, backup_existing: bool = True) -> dict[str, Any]:
     dest = _safe_song_rel_path(rel_path)
     if dest is None:
         return {"ok": False, "error": "Invalid song path"}
@@ -1859,25 +2468,32 @@ def _extract_song_folder_zip(rel_path: str, data: bytes) -> dict[str, Any]:
     except zipfile.BadZipFile:
         return {"ok": False, "error": "Invalid zip"}
     with zf as z:
-        names = [n for n in z.namelist() if not n.endswith("/")]
-        if not names:
+        infos = [i for i in z.infolist() if not i.filename.endswith("/")]
+        if not infos:
             return {"ok": False, "error": "Empty zip"}
-        tmp = dest.parent / f".incoming_{int(time.time() * 1000)}_{os.getpid()}"
+        if len(infos) > MAX_ZIP_ENTRIES:
+            return {"ok": False, "error": "Zip contains too many files"}
+        for info in infos:
+            if _is_zip_symlink(info):
+                return {"ok": False, "error": f"Symlink not allowed: {info.filename}"}
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.parent / f".incoming_{int(time.time() * 1000)}_{os.getpid()}_{secrets.token_hex(3)}"
         tmp.mkdir(parents=True, exist_ok=True)
         total = 0
         try:
-            for n in names:
+            for info in infos:
+                n = info.filename
                 norm = n.replace("\\", "/").lstrip("/")
                 parts = Path(norm).parts
                 if not parts or ".." in parts or ":" in norm or any(p.startswith(".") for p in parts):
-                    return {"ok": False, "error": f"Unsafe path: {n}"}
+                    return {"ok": False, "error": f"Unsafe path in zip: {n}"}
                 out_path = (tmp / Path(*parts)).resolve()
                 try:
                     out_path.relative_to(tmp.resolve())
                 except ValueError:
-                    return {"ok": False, "error": f"Unsafe path: {n}"}
+                    return {"ok": False, "error": f"Unsafe path in zip: {n}"}
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                with z.open(n) as src, open(out_path, "wb") as dst:
+                with z.open(info) as src, open(out_path, "wb") as dst:
                     while True:
                         chunk = src.read(256 * 1024)
                         if not chunk:
@@ -1886,11 +2502,36 @@ def _extract_song_folder_zip(rel_path: str, data: bytes) -> dict[str, Any]:
                         if total > MAX_SONG_ZIP_BYTES:
                             return {"ok": False, "error": "Song exceeds size limit"}
                         dst.write(chunk)
-            if dest.exists():
-                shutil.rmtree(dest)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(tmp), str(dest))
-            return {"ok": True, "path": dest.relative_to(SONGS_DIR.resolve()).as_posix(), "bytes": total}
+                # Preserve archived mtime when valid so subsequent diffs converge cleanly.
+                try:
+                    if info.date_time and info.date_time[0] >= 1980:
+                        mt = time.mktime((*info.date_time, 0, 0, -1))
+                        os.utime(out_path, (mt, mt))
+                except Exception:
+                    pass
+            clean_rel = dest.relative_to(SONGS_DIR.resolve()).as_posix()
+            with _songs_sync_lock:
+                backup_old: Optional[Path] = None
+                if dest.exists():
+                    if backup_existing:
+                        _backup_song_dir(dest, clean_rel, bucket="songs")
+                    # Preserve .takes history on existing song folders during updates
+                    old_takes = dest / ".takes"
+                    if old_takes.is_dir() and not (tmp / ".takes").exists():
+                        shutil.copytree(old_takes, tmp / ".takes")
+                    backup_old = dest.parent / f".replace_{secrets.token_hex(4)}"
+                    os.replace(dest, backup_old)
+                try:
+                    os.replace(tmp, dest)
+                except Exception:
+                    if backup_old is not None and backup_old.exists() and not dest.exists():
+                        os.replace(backup_old, dest)
+                    raise
+                if backup_old is not None and backup_old.exists():
+                    shutil.rmtree(backup_old, ignore_errors=True)
+            _clear_song_tombstone(clean_rel)
+            invalidate_song_cache()
+            return {"ok": True, "path": clean_rel, "bytes": total}
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
@@ -1942,6 +2583,20 @@ def _push_song_to_phone(phone: str, rel_path: str) -> bool:
         return False
 
 
+def _delete_song_on_phone(phone: str, rel_path: str) -> bool:
+    adb = _find_adb_exe()
+    target = _safe_song_rel_path(rel_path)
+    if not adb or target is None:
+        return False
+    clean_rel = target.relative_to(SONGS_DIR.resolve()).as_posix()
+    remote_dir = f"{REMOTE_CH_DIR}/Songs/{clean_rel}"
+    try:
+        r = _run_hidden([str(adb), "-s", phone, "shell", f"rm -rf {shlex.quote(remote_dir)}"], timeout=20.0)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def _run_songs_diff_job(job_id: str, peer_url: str, push_phone: bool, phone: str) -> None:
     def update(status: str, pct: int, message: str, **extra: Any) -> None:
         with _songs_sync_lock:
@@ -1951,27 +2606,120 @@ def _run_songs_diff_job(job_id: str, peer_url: str, push_phone: bool, phone: str
     try:
         update("running", 5, "Scanning songs...")
         local_songs = _list_all_songs()
-        local_set = set(local_songs.keys())
+        local_tombs = get_song_tombstones()
         pushed = 0
         pulled = 0
+        deleted_local = 0
+        deleted_peer = 0
         phone_pushed = 0
+        phone_deleted = 0
+        conflicts: list[str] = []
         errors: list[str] = []
+        updated_for_phone: set[str] = set()
+        merged_tombs: dict[str, dict[str, Any]] = dict(local_tombs)
+        auth_hdr = _auth_headers()
 
         if peer_url:
             p_base = peer_url.rstrip("/")
             try:
-                with urllib.request.urlopen(f"{p_base}/sync/songs-manifest", timeout=20) as r:
+                req_m = urllib.request.Request(f"{p_base}/sync/songs-manifest", headers=auth_hdr, method="GET")
+                with urllib.request.urlopen(req_m, timeout=20) as r:
                     p_data = json.loads(r.read().decode("utf-8") or "{}")
-                peer_set = set((p_data.get("songs") or {}).keys())
+                peer_songs: Optional[dict[str, dict[str, Any]]] = p_data.get("songs") or {}
+                peer_tombs: dict[str, dict[str, Any]] = p_data.get("tombstones") or {}
             except Exception as exc:
                 errors.append(f"Peer unreachable ({exc})")
-                peer_set = None
+                peer_songs = None
+                peer_tombs = {}
 
-            if peer_set is not None:
-                to_push = sorted(local_set - peer_set)
-                to_pull = sorted(peer_set - local_set)
-                total = max(1, len(to_push) + len(to_pull))
+            if peer_songs is not None:
+                # Merge tombstones (newest deleted_at wins per path)
+                for rel, pt in peer_tombs.items():
+                    if not isinstance(pt, dict):
+                        continue
+                    lt = merged_tombs.get(rel)
+                    if lt is None or float(pt.get("deleted_at") or 0.0) > float(lt.get("deleted_at") or 0.0):
+                        merged_tombs[rel] = pt
+                        record_song_tombstone(rel, pt.get("deleted_at"), str(pt.get("deleted_sha256") or ""))
+
+                # Apply tombstones locally & propagate to peer so deleted songs never resurrect
+                to_push: list[str] = []
+                to_pull: list[str] = []
+                to_delete_peer: list[tuple[str, dict[str, Any]]] = []
+
+                all_rels = sorted(set(local_songs.keys()) | set(peer_songs.keys()) | set(merged_tombs.keys()))
+                for rel in all_rels:
+                    lmeta = local_songs.get(rel)
+                    pmeta = peer_songs.get(rel)
+                    tomb = merged_tombs.get(rel)
+
+                    if tomb is not None:
+                        l_tomb = lmeta is not None and _tombstone_matches_song(tomb, lmeta)
+                        p_tomb = pmeta is not None and _tombstone_matches_song(tomb, pmeta)
+                        if l_tomb:
+                            dres = delete_local_song_with_tombstone(rel, tomb.get("deleted_at"), str(tomb.get("deleted_sha256") or ""))
+                            if dres.get("status") == "deleted":
+                                deleted_local += 1
+                            lmeta = None
+                        if p_tomb:
+                            to_delete_peer.append((rel, tomb))
+                            pmeta = None
+                        elif pmeta is None and rel not in peer_tombs:
+                            to_delete_peer.append((rel, tomb))
+
+                    if lmeta is not None and pmeta is None:
+                        to_push.append(rel)
+                    elif pmeta is not None and lmeta is None:
+                        to_pull.append(rel)
+                    elif lmeta is not None and pmeta is not None:
+                        l_sha = str(lmeta.get("sha256") or "")
+                        p_sha = str(pmeta.get("sha256") or "")
+                        if l_sha and p_sha and l_sha != p_sha:
+                            l_mt = float(lmeta.get("mtime") or 0.0)
+                            p_mt = float(pmeta.get("mtime") or 0.0)
+                            if l_mt > p_mt + 1.0:
+                                to_push.append(rel)
+                                updated_for_phone.add(rel)
+                            elif p_mt > l_mt + 1.0:
+                                to_pull.append(rel)
+                                updated_for_phone.add(rel)
+                            else:
+                                # Concurrent edit within 1s — deterministically converge while preserving loser backup!
+                                if p_sha > l_sha:
+                                    to_pull.append(rel)
+                                    updated_for_phone.add(rel)
+                                else:
+                                    to_push.append(rel)
+                                    updated_for_phone.add(rel)
+                                conflicts.append(f"conflict:{rel}")
+
+                total = max(1, len(to_push) + len(to_pull) + len(to_delete_peer))
                 done = 0
+
+                for rel, tomb in to_delete_peer:
+                    done += 1
+                    update("running", min(80, int(10 + 70 * done / total)), f"Removing deleted {rel.rsplit('/', 1)[-1]} ({done}/{total})")
+                    try:
+                        payload = json.dumps({
+                            "path": rel,
+                            "deleted_at": tomb.get("deleted_at"),
+                            "deleted_sha256": tomb.get("deleted_sha256", ""),
+                        }).encode("utf-8")
+                        req = urllib.request.Request(
+                            f"{p_base}/sync/song-delete",
+                            data=payload,
+                            headers={"Content-Type": "application/json", **auth_hdr},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=30) as r:
+                            resp = json.loads(r.read().decode("utf-8") or "{}")
+                        if resp.get("ok"):
+                            if resp.get("status") == "deleted":
+                                deleted_peer += 1
+                        else:
+                            errors.append(f"delete_peer:{rel}")
+                    except Exception:
+                        errors.append(f"delete_peer:{rel}")
 
                 for rel in to_push:
                     done += 1
@@ -1984,7 +2732,7 @@ def _run_songs_diff_job(job_id: str, peer_url: str, push_phone: bool, phone: str
                         req = urllib.request.Request(
                             f"{p_base}/sync/song-import?path={quote(rel, safe='')}",
                             data=zbytes,
-                            headers={"Content-Type": "application/zip"},
+                            headers={"Content-Type": "application/zip", **auth_hdr},
                             method="POST",
                         )
                         with urllib.request.urlopen(req, timeout=180) as r:
@@ -2000,9 +2748,14 @@ def _run_songs_diff_job(job_id: str, peer_url: str, push_phone: bool, phone: str
                     done += 1
                     update("running", min(80, int(10 + 70 * done / total)), f"Getting {rel.rsplit('/', 1)[-1]} ({done}/{total})")
                     try:
-                        with urllib.request.urlopen(f"{p_base}/sync/song-zip?path={quote(rel, safe='')}", timeout=180) as r:
+                        req_z = urllib.request.Request(
+                            f"{p_base}/sync/song-zip?path={quote(rel, safe='')}",
+                            headers=auth_hdr,
+                            method="GET",
+                        )
+                        with urllib.request.urlopen(req_z, timeout=180) as r:
                             zbytes = r.read()
-                        resp = _extract_song_folder_zip(rel, zbytes)
+                        resp = _extract_song_folder_zip(rel, zbytes, backup_existing=True)
                         if resp.get("ok"):
                             pulled += 1
                         else:
@@ -2010,30 +2763,56 @@ def _run_songs_diff_job(job_id: str, peer_url: str, push_phone: bool, phone: str
                     except Exception:
                         errors.append(f"pull:{rel}")
 
-                if pushed or pulled:
-                    invalidate_song_cache() if "invalidate_song_cache" in globals() else None
+                if pushed or pulled or deleted_local or deleted_peer:
+                    invalidate_song_cache()
                     local_songs = _list_all_songs()
-                    local_set = set(local_songs.keys())
+                    merged_tombs = get_song_tombstones()
 
-        if push_phone and phone and adb_is_connected(phone):
-            update("running", 85, "Checking phone songs...")
-            phone_set = _list_phone_songs(phone)
-            if phone_set is not None:
-                missing_phone = sorted(local_set - phone_set)
-                for idx, rel in enumerate(missing_phone, 1):
-                    update("running", min(98, int(85 + 13 * idx / max(1, len(missing_phone)))), f"Phone {idx}/{len(missing_phone)}: {rel.rsplit('/', 1)[-1]}")
-                    if _push_song_to_phone(phone, rel):
-                        phone_pushed += 1
-                    else:
-                        errors.append(f"phone:{rel}")
+        local_set = set(local_songs.keys())
+        phone_status = "skipped"
+        if push_phone:
+            if not phone or not adb_is_connected(phone):
+                phone_status = "offline"
+                errors.append("phone:offline")
+            else:
+                update("running", 85, "Checking phone songs...")
+                phone_set = _list_phone_songs(phone)
+                if phone_set is None:
+                    phone_status = "offline"
+                    errors.append("phone:list_failed")
+                else:
+                    phone_status = "ok"
+                    # Delete tombstoned songs on phone that weren't recreated locally
+                    phone_tomb_del = sorted((phone_set & set(merged_tombs.keys())) - local_set)
+                    for rel in phone_tomb_del:
+                        if _delete_song_on_phone(phone, rel):
+                            phone_deleted += 1
+                        else:
+                            errors.append(f"phone_del:{rel}")
+                    # Push missing or updated songs to phone
+                    missing_phone = sorted((local_set - phone_set) | (updated_for_phone & local_set))
+                    for idx, rel in enumerate(missing_phone, 1):
+                        update("running", min(98, int(85 + 13 * idx / max(1, len(missing_phone)))), f"Phone {idx}/{len(missing_phone)}: {rel.rsplit('/', 1)[-1]}")
+                        if _push_song_to_phone(phone, rel):
+                            phone_pushed += 1
+                        else:
+                            errors.append(f"phone:{rel}")
 
         parts = []
         if pushed:
             parts.append(f"+{pushed} to peer")
         if pulled:
             parts.append(f"+{pulled} from peer")
+        if deleted_peer:
+            parts.append(f"-{deleted_peer} peer")
+        if deleted_local:
+            parts.append(f"-{deleted_local} local")
         if phone_pushed:
             parts.append(f"+{phone_pushed} to phone")
+        if phone_deleted:
+            parts.append(f"-{phone_deleted} phone")
+        if conflicts:
+            parts.append(f"{len(conflicts)} conflict(s) backed up")
         summary = ", ".join(parts) if parts else "All songs in sync"
         if errors:
             summary += f" ({len(errors)} err)"
@@ -2042,69 +2821,176 @@ def _run_songs_diff_job(job_id: str, peer_url: str, push_phone: bool, phone: str
             100,
             summary,
             ok=(len(errors) == 0),
+            partial=(len(errors) > 0),
             pushed=pushed,
             pulled=pulled,
+            deleted_local=deleted_local,
+            deleted_peer=deleted_peer,
             phone_pushed=phone_pushed,
+            phone_deleted=phone_deleted,
+            phone_status=phone_status,
+            conflicts=conflicts[:10],
             errors=errors[:10],
         )
     except Exception as exc:
-        update("error", 0, str(exc)[:200], ok=False)
+        update("error", 0, str(exc)[:200], ok=False, partial=False)
+
+
+_POST_ONLY_PATHS = {
+    "/start",
+    "/stop",
+    "/sync-wii",
+    "/open-controls",
+    "/pc/start",
+    "/pc/stop",
+    "/pc/open-controls",
+    "/adb/auto-connect",
+    "/adb/pair",
+    "/api/pair-exchange",
+    "/sync/songs-diff",
+    "/sync/song-import",
+    "/sync/song-delete",
+    "/sync/apply-bundle",
+    "/sync/push-peer",
+}
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
-        log.info("%s - %s", self.address_string(), format % args)
+        msg = format % args
+        msg = re.sub(r"((?:ticket|token)=)[^&\s\"]+", r"\1<REDACTED>", msg, flags=re.IGNORECASE)
+        log.info("%s - %s", self.address_string(), msg)
+
+    def _apply_cors_headers(self) -> None:
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin and origin in _allowed_cors_origins():
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
 
     def _send_json(self, code: int, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._apply_cors_headers()
         self.end_headers()
-        self.wfile.write(raw)
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
 
     def _send_bytes(self, code: int, content_type: str, data: bytes) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._apply_cors_headers()
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
 
     def _authorized(self) -> bool:
-        if not BRIDGE_AUTH_TOKEN:
+        expected = get_bridge_token()
+        if not expected:
             return True
         auth = (self.headers.get("Authorization") or "").strip()
-        if auth == f"Bearer {BRIDGE_AUTH_TOKEN}":
+        provided = ""
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+        if not provided:
+            provided = (self.headers.get("X-Bridge-Token") or "").strip()
+        if provided and hmac.compare_digest(provided, expected):
             return True
         self._send_json(401, {"ok": False, "error": "Unauthorized"})
         return False
 
-    def _read_raw_body(self, max_len: int = 65536) -> Optional[bytes]:
+    def _read_raw_body_checked(self, max_len: int = 65536) -> tuple[Optional[bytes], int, str]:
+        chunked = "chunked" in (self.headers.get("Transfer-Encoding") or "").lower()
+        if chunked:
+            try:
+                return _read_chunked_body(self.rfile, max_len), 0, ""
+            except ValueError as exc:
+                self.close_connection = True
+                if str(exc) == "too_large":
+                    return None, 413, "Payload too large"
+                return None, 400, f"Malformed chunked body: {exc}"
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
-            return None
-        if length < 0 or length > max_len:
-            return None
+            self.close_connection = True
+            return None, 400, "Invalid Content-Length header"
+        if length < 0:
+            self.close_connection = True
+            return None, 400, "Invalid Content-Length header"
+        if length > max_len:
+            self.close_connection = True
+            return None, 413, "Payload too large"
         if length == 0:
-            return b""
-        return self.rfile.read(length)
+            return b"", 0, ""
+        out = bytearray()
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 256 * 1024))
+            if not chunk:
+                self.close_connection = True
+                return None, 400, "Incomplete request body"
+            out += chunk
+            remaining -= len(chunk)
+        return bytes(out), 0, ""
 
-    def _read_json_body(self) -> dict[str, Any]:
-        raw = self._read_raw_body(65536)
+    def _read_raw_body(self, max_len: int = 65536) -> Optional[bytes]:
+        raw, status, _ = self._read_raw_body_checked(max_len)
+        return raw if status == 0 else None
+
+    def _read_json_body_checked(self) -> Optional[dict[str, Any]]:
+        raw, status, err = self._read_raw_body_checked(65536)
+        if status != 0 or raw is None:
+            self._send_json(status or 400, {"ok": False, "error": err or "Invalid request body"})
+            return None
         if not raw:
             return {}
         try:
             data = json.loads(raw.decode("utf-8"))
-            return data if isinstance(data, dict) else {}
         except Exception:
-            return {}
+            self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+            return None
+        if not isinstance(data, dict):
+            self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+            return None
+        return data
 
     def do_HEAD(self) -> None:
-        if _is_suno_path(urlparse(self.path).path):
+        parsed = urlparse(self.path)
+        if parsed.path == "/pair":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if parsed.path == "/download/app.apk":
+            apk_path = get_apk_path()
+            if apk_path is None or not apk_path.is_file():
+                self._send_json(404, {"ok": False, "error": "CloneHeroCommandCenter.apk not found on this PC"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Length", str(apk_path.stat().st_size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if not self._authorized():
+            return
+        if _is_suno_path(parsed.path):
             proxy_suno(self, "HEAD")
+            return
+        if parsed.path == "/status":
+            self._send_json(200, build_status(parse_qs(parsed.query).get("phone", [None])[0]))
+            return
+        if parsed.path in _POST_ONLY_PATHS:
+            self._send_json(405, {"ok": False, "error": "Method not allowed"})
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -2118,34 +3004,38 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._apply_cors_headers()
         self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Bridge-Token")
         self.end_headers()
 
     def do_GET(self) -> None:
-        if _is_suno_path(urlparse(self.path).path):
-            proxy_suno(self, "GET")
-            return
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         req_phone = qs.get("phone", [None])[0]
 
-        # --- QR Pairing & APK Hosting endpoints ---
-        if parsed.path == "/api/pair-info":
-            port = self.server.server_address[1] if hasattr(self, "server") and self.server else PORT
-            self._send_json(200, build_pair_info(port=port))
-            return
-
+        # Public QR pairing page & APK download only (never exposes raw auth token)
         if parsed.path == "/pair":
             port = self.server.server_address[1] if hasattr(self, "server") and self.server else PORT
-            html_body = render_pair_html(build_pair_info(port=port)).encode("utf-8")
+            ticket = ""
+            if get_bridge_token():
+                client_ip = self.client_address[0] if self.client_address else ""
+                if _is_loopback_ip(client_ip):
+                    ticket = mint_pair_ticket()
+                else:
+                    cand = (qs.get("ticket", [""])[0] or "").strip()
+                    if is_valid_pair_ticket(cand):
+                        ticket = cand
+            html_body = render_pair_html(build_pair_info(port=port, ticket=ticket)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html_body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(html_body)
+            try:
+                self.wfile.write(html_body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
             return
 
         if parsed.path == "/download/app.apk":
@@ -2160,7 +3050,27 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return
+
+        if not self._authorized():
+            return
+
+        if _is_suno_path(parsed.path):
+            proxy_suno(self, "GET")
+            return
+
+        if parsed.path in _POST_ONLY_PATHS:
+            self._send_json(405, {"ok": False, "error": "Method not allowed; use POST"})
+            return
+
+        # --- Authenticated Pair Info ---
+        if parsed.path == "/api/pair-info":
+            port = self.server.server_address[1] if hasattr(self, "server") and self.server else PORT
+            self._send_json(200, build_pair_info(port=port))
             return
 
         # --- Phone Bridge endpoints ---
@@ -2187,36 +3097,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "hostname": socket.gethostname(), **cal})
             return
 
-        # --- ADB Auto-Reconnect & Wireless Debugging Pairing ---
-        if parsed.path == "/adb/auto-connect":
-            req_phone = str(body.get("phone") or "").strip()
-            res = adb_discover_and_connect(req_phone)
-            self._send_json(200 if res.get("adb_connected") else 200, res)
-            return
-
-        if parsed.path == "/adb/pair":
-            ip = str(body.get("ip") or "").strip()
-            raw_port = str(body.get("port") or "").strip()
-            if ":" in ip and not raw_port:
-                parts = ip.rsplit(":", 1)
-                ip, raw_port = parts[0].strip(), parts[1].strip()
-            code = str(body.get("code") or "").strip()
-            raw_cport = str(body.get("connect_port") or "").strip()
-            try:
-                pair_port = int(raw_port)
-            except ValueError:
-                self._send_json(400, {"ok": False, "adb_connected": False, "message": "Enter a valid Pair IP:Port"})
-                return
-            connect_port: Optional[int] = None
-            if raw_cport:
-                try:
-                    connect_port = int(raw_cport)
-                except ValueError:
-                    connect_port = None
-            res = adb_pair_wireless(ip=ip, pair_port=pair_port, code=code, connect_port=connect_port)
-            self._send_json(200 if res.get("ok") else 400, res)
-            return
-
         # --- Cross-Device Sync endpoints ---
         if parsed.path == "/sync/manifest":
             self._send_json(200, build_sync_manifest(req_phone))
@@ -2236,6 +3116,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "hostname": socket.gethostname(),
                     "song_count": len(songs_map),
                     "songs": songs_map,
+                    "tombstones": get_song_tombstones(),
                 },
             )
             return
@@ -2252,11 +3133,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/sync/songs-job/"):
             jid = parsed.path.rsplit("/", 1)[-1]
             with _songs_sync_lock:
-                job = _songs_sync_jobs.get(jid)
+                job = dict(_songs_sync_jobs[jid]) if jid in _songs_sync_jobs else None
             if not job:
                 self._send_json(404, {"ok": False, "error": "Job not found"})
                 return
-            self._send_json(200, {"ok": True, "job_id": jid, **job})
+            self._send_json(200, {"ok": bool(job.get("ok", True)) if job.get("status") == "done" else (job.get("status") != "error"), "job_id": jid, **job})
             return
 
         if parsed.path == "/sync/songs-status":
@@ -2277,45 +3158,60 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:
-        if not self._authorized():
-            return
-        if _is_suno_path(urlparse(self.path).path):
-            proxy_suno(self, "POST")
-            return
         parsed = urlparse(self.path)
 
+        # One-time pairing ticket exchange (exempt from bearer auth because it issues the token via opaque QR ticket)
+        if parsed.path == "/api/pair-exchange":
+            body = self._read_json_body_checked()
+            if body is None:
+                return
+            expected = get_bridge_token()
+            if not expected:
+                self._send_json(200, {"ok": True, "auth_required": False, "token": ""})
+                return
+            ticket = str(body.get("ticket") or "").strip()
+            if not consume_pair_ticket(ticket):
+                self._send_json(401, {"ok": False, "error": "Invalid or expired pairing ticket"})
+                return
+            self.send_response(200)
+            raw = json.dumps({"ok": True, "auth_required": True, "token": expected}).encode("utf-8")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self._apply_cors_headers()
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return
+
+        if not self._authorized():
+            return
+        if _is_suno_path(parsed.path):
+            proxy_suno(self, "POST")
+            return
+
+        # Raw binary ZIP endpoints (kept separate from JSON body parsing)
         if parsed.path == "/sync/song-import":
             qs = parse_qs(parsed.query)
             rel = qs.get("path", [""])[0] or (self.headers.get("X-Song-Rel-Path") or "")
-            raw = self._read_raw_body(MAX_SONG_ZIP_BYTES)
-            if raw is None:
-                self._send_json(413, {"ok": False, "error": "Song zip too large"})
+            raw, status, err = self._read_raw_body_checked(MAX_SONG_ZIP_BYTES)
+            if status != 0 or raw is None:
+                self._send_json(status or 413, {"ok": False, "error": err or "Song zip too large"})
                 return
-            res = _extract_song_folder_zip(rel, raw)
+            if not raw:
+                self._send_json(400, {"ok": False, "error": "Empty song zip body"})
+                return
+            res = _extract_song_folder_zip(rel, raw, backup_existing=True)
             self._send_json(200 if res.get("ok") else 400, res)
             return
 
-        if parsed.path == "/sync/songs-diff":
-            peer_url = str(body.get("peer_url") or "").strip()
-            push_phone = bool(body.get("push_phone", False))
-            phone = get_target_phone(body.get("phone"))
-            job_id = f"songs_{int(time.time() * 1000)}_{os.getpid()}"
-            with _songs_sync_lock:
-                _songs_sync_jobs[job_id] = {"status": "queued", "pct": 0, "message": "Queued..."}
-            threading.Thread(
-                target=_run_songs_diff_job,
-                args=(job_id, peer_url, push_phone, phone),
-                daemon=True,
-            ).start()
-            self._send_json(200, {"ok": True, "job_id": job_id})
-            return
-
-        # --- Sync apply-bundle (accepts raw zip or JSON with bundle_b64) ---
         if parsed.path == "/sync/apply-bundle":
             ctype = (self.headers.get("Content-Type") or "").lower()
-            raw = self._read_raw_body(MAX_BUNDLE_BYTES)
-            if raw is None:
-                self._send_json(413, {"ok": False, "error": "Bundle too large or invalid Content-Length"})
+            raw, status, err = self._read_raw_body_checked(MAX_BUNDLE_BYTES)
+            if status != 0 or raw is None:
+                self._send_json(status or 413, {"ok": False, "error": err or "Bundle too large or invalid Content-Length"})
                 return
             if not raw:
                 self._send_json(400, {"ok": False, "error": "Empty bundle body"})
@@ -2331,8 +3227,41 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 400, res)
             return
 
-        body = self._read_json_body()
+        body = self._read_json_body_checked()
+        if body is None:
+            return
         req_phone = body.get("phone") if isinstance(body.get("phone"), str) else None
+
+        if parsed.path == "/sync/songs-diff":
+            peer_url = str(body.get("peer_url") or "").strip()
+            push_phone = bool(body.get("push_phone", False))
+            phone = get_target_phone(req_phone)
+            job_id = f"songs_{int(time.time() * 1000)}_{os.getpid()}_{secrets.token_hex(2)}"
+            with _songs_sync_lock:
+                if len(_songs_sync_jobs) >= 100:
+                    done_ids = [k for k, v in _songs_sync_jobs.items() if v.get("status") in ("done", "error")]
+                    for k in done_ids[: max(1, len(_songs_sync_jobs) - 99)]:
+                        _songs_sync_jobs.pop(k, None)
+                _songs_sync_jobs[job_id] = {"status": "queued", "pct": 0, "message": "Queued..."}
+            threading.Thread(
+                target=_run_songs_diff_job,
+                args=(job_id, peer_url, push_phone, phone),
+                daemon=True,
+            ).start()
+            self._send_json(200, {"ok": True, "job_id": job_id})
+            return
+
+        if parsed.path == "/sync/song-delete":
+            rel = str(body.get("path") or "").strip()
+            deleted_at = body.get("deleted_at")
+            try:
+                ts_val = float(deleted_at) if deleted_at is not None else None
+            except (TypeError, ValueError):
+                ts_val = None
+            deleted_sha = str(body.get("deleted_sha256") or "").strip()
+            res = delete_local_song_with_tombstone(rel, deleted_at=ts_val, deleted_sha256=deleted_sha)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
 
         # --- Phone Bridge endpoints ---
         if parsed.path == "/start":
@@ -2445,9 +3374,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         # --- ADB Auto-Reconnect & Wireless Debugging Pairing ---
         if parsed.path == "/adb/auto-connect":
-            req_phone = str(body.get("phone") or "").strip()
-            res = adb_discover_and_connect(req_phone)
-            self._send_json(200 if res.get("adb_connected") else 200, res)
+            req_p = str(body.get("phone") or "").strip()
+            res = adb_discover_and_connect(req_p)
+            self._send_json(200, res)
             return
 
         if parsed.path == "/adb/pair":
@@ -2479,35 +3408,48 @@ class BridgeHandler(BaseHTTPRequestHandler):
             push_phone = bool(body.get("push_phone", False))
             smart = bool(body.get("smart", True))
             results: list[str] = []
+            conflicts: list[str] = []
             all_ok = True
 
-            local_manifest = build_sync_manifest()
-            local_newest = max(
-                float(local_manifest.get("score_mtime") or 0.0),
-                float(local_manifest.get("newest_mtime") or 0.0),
-            )
-
             if peer_url:
-                peer_manifest = fetch_peer_manifest(peer_url) if smart else None
-                peer_newest = max(
-                    float((peer_manifest or {}).get("score_mtime") or 0.0),
-                    float((peer_manifest or {}).get("newest_mtime") or 0.0),
-                )
-                if smart and peer_manifest and peer_newest > local_newest + 1.0:
-                    # Peer has newer scores — pull from peer onto this PC first
-                    peer_bundle = fetch_peer_bundle(peer_url)
-                    if peer_bundle:
-                        applied = apply_sync_bundle_bytes(peer_bundle)
-                        if applied.get("ok"):
-                            results.append(f"Pulled newer saves from {peer_manifest.get('hostname', 'peer')} ({applied.get('applied_count', 0)} files)")
-                        else:
-                            all_ok = False
-                            results.append(f"Pull from peer failed: {applied.get('error')}")
-                    else:
+                if smart:
+                    peer_manifest = fetch_peer_manifest(peer_url)
+                    if peer_manifest is None:
                         all_ok = False
-                        results.append(f"Could not download bundle from {peer_url}")
+                        results.append(f"Peer unreachable ({peer_url}) — skipped bundle overwrite")
+                    else:
+                        peer_bundle = fetch_peer_bundle(peer_url)
+                        if not peer_bundle:
+                            all_ok = False
+                            results.append(f"Could not download bundle from {peer_url}")
+                        else:
+                            applied = apply_sync_bundle_bytes(peer_bundle)
+                            if applied.get("ok"):
+                                results.append(str(applied.get("message") or "Merged peer saves"))
+                                conflicts.extend(applied.get("conflicts") or [])
+                            else:
+                                all_ok = False
+                                results.append(f"Pull from peer failed: {applied.get('error')}")
+
+                        # Push reconciled/newer local bundle back if local differs from peer manifest
+                        local_manifest = build_sync_manifest()
+                        p_files = peer_manifest.get("files") if isinstance(peer_manifest.get("files"), dict) else {}
+                        l_files = local_manifest.get("files") if isinstance(local_manifest.get("files"), dict) else {}
+                        need_push = any(
+                            (k not in p_files)
+                            or (
+                                l_files[k].get("sha256") != p_files[k].get("sha256")
+                                and float(l_files[k].get("mtime") or 0.0) >= float(p_files[k].get("mtime") or 0.0) - 1.0
+                            )
+                            for k in l_files
+                        )
+                        if need_push:
+                            bundle = create_sync_bundle_bytes()
+                            ok_p, msg_p = push_bundle_to_peer(peer_url, bundle)
+                            if not ok_p:
+                                all_ok = False
+                            results.append(msg_p)
                 else:
-                    # Local is newer or equal — push local bundle to peer
                     bundle = create_sync_bundle_bytes()
                     ok_p, msg_p = push_bundle_to_peer(peer_url, bundle)
                     if not ok_p:
@@ -2529,6 +3471,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 200 if all_ok else 207,
                 {
                     "ok": all_ok,
+                    "partial": not all_ok,
+                    "conflicts": conflicts,
                     "hostname": socket.gethostname(),
                     "message": " | ".join(results),
                     "details": results,

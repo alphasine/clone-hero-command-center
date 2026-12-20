@@ -131,4 +131,59 @@ with tempfile.TemporaryDirectory() as td:
     assert len(all_takes) == ts.MAX_TAKES, f"Expected {ts.MAX_TAKES}, got {len(all_takes)}"
     assert any(t["id"] == "take_001" for t in all_takes)
 
+    # 7. Concurrent 8-thread stress test (save/apply/list/delete)
+    import threading
+    errors = []
+
+    def worker(idx: int) -> None:
+        try:
+            for j in range(10):
+                t_new = ts.save_draft_take(song_dir, draft_src if (idx + j) % 2 == 0 else live_chart, label=f"T{idx}-{j}", kind="reroll")
+                listing_now = ts.list_takes(song_dir)
+                assert isinstance(listing_now["takes"], list) and listing_now["takes"]
+                if j % 3 == 0:
+                    ts.apply_take(song_dir, t_new["id"])
+                elif j % 3 == 1:
+                    try:
+                        ts.delete_take(song_dir, t_new["id"])
+                    except (ValueError, FileNotFoundError):
+                        pass
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert errors == [], f"Concurrent take operations raised errors: {errors}"
+    final_listing = ts.list_takes(song_dir)
+    assert final_listing["active_take_id"]
+    assert (song_dir / "notes.chart").is_file() and "[Song]" in (song_dir / "notes.chart").read_text(encoding="utf-8")
+    assert not list((song_dir / ts.TAKES_DIRNAME).glob(".index_*.tmp.json"))
+    assert not list(song_dir.glob(".tmp_*"))
+
+# 8. Chart Year metadata regression (no ", 2026")
+import suno2ch
+assert suno2ch._clean_chart_year(", 2026") == "2026"
+assert suno2ch._clean_chart_year("2026") == "2026"
+assert suno2ch._clean_chart_year('", 2025"') == "2025"
+with tempfile.TemporaryDirectory() as td:
+    meta = suno2ch.SongMeta(title="Year Test", artist="Artist", album="Album", year=", 2026")
+    out_chart = Path(td) / "notes.chart"
+    tm = suno2ch.TempoMap(
+        bpm_median=120.0,
+        events=[(0, 120000)],
+        anchor_ticks=suno2ch.np.array([0]),
+        anchor_secs=suno2ch.np.array([0.0]),
+    )
+    empty_tracks = {k: ([], [], {}) for k in ("EasySingle", "MediumSingle", "HardSingle", "ExpertSingle")}
+    suno2ch.write_notes_chart(out_chart, meta, tm, [(0, "intro")], empty_tracks)
+    txt = out_chart.read_text(encoding="utf-8")
+    assert 'Year = "2026"' in txt and 'Year = ", ' not in txt, f"Malformed Year in chart: {txt[:300]}"
+    out_chart.write_text(txt.replace('Year = "2026"', 'Year = ", 2026"'), encoding="utf-8")
+    suno2ch._rewrite_chart_song_header(out_chart, meta, has_guitar_ogg=False)
+    rewritten = out_chart.read_text(encoding="utf-8")
+    assert 'Year = "2026"' in rewritten and 'Year = ", ' not in rewritten
+
 print("ALL TAKES STORE TESTS PASSED")

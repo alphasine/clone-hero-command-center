@@ -39,10 +39,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -201,9 +203,20 @@ fun ChartPreviewDialog(
     var playGameOpen by remember { mutableStateOf(false) }
 
     val player = remember {
-        ExoPlayer.Builder(context).build().apply {
+        BridgeAuth.buildExoPlayer(context).apply {
             repeatMode = Player.REPEAT_MODE_OFF
         }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                player.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(Unit) {
@@ -524,7 +537,7 @@ fun ChartPreviewDialog(
                             playheadMs.longValue = loopStartMs
                             player.seekTo(loopStartMs)
                             scrollState.animateScrollTo(0)
-                            jobMsg = "Compare A (Before) ↔ B (New) above! (Update $pcLabel to v2.6 for Discard/Undo)"
+                            jobMsg = "Compare A (Before) ↔ B (New) above! (Update $pcLabel to v2.7.0 for Discard/Undo)"
                             onSongUpdated()
                         } else {
                             reloadNonce += 1
@@ -537,6 +550,8 @@ fun ChartPreviewDialog(
                         break
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 jobError = true
                 jobMsg = e.message ?: "Section redo failed"
@@ -625,7 +640,7 @@ fun ChartPreviewDialog(
                             )
                             viewingDraft = true
                             scrollState.animateScrollTo(0)
-                            jobMsg = "Compare A (Before) ↔ B (New) above! (Update $pcLabel to v2.6 for Discard/Undo)"
+                            jobMsg = "Compare A (Before) ↔ B (New) above! (Update $pcLabel to v2.7.0 for Discard/Undo)"
                             onSongUpdated()
                         } else {
                             reloadNonce += 1
@@ -638,6 +653,8 @@ fun ChartPreviewDialog(
                         break
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 jobError = true
                 jobMsg = e.message ?: "Full re-roll failed"
@@ -674,7 +691,11 @@ fun ChartPreviewDialog(
                         delay(1500)
                         val sjs = runCatching { api.job(activeBase, syncJid) }.getOrNull() ?: return@launch
                         if (sjs.status == "done") {
-                            bgSyncBadge = "Synced ✓"
+                            bgSyncBadge = when {
+                                sjs.partial || sjs.syncState == "partial" -> "Sync partial"
+                                sjs.syncState == "skipped" -> "Local only"
+                                else -> "Synced ✓"
+                            }
                             delay(4000)
                             bgSyncBadge = null
                             return@launch
@@ -736,7 +757,12 @@ fun ChartPreviewDialog(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(song.artist, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             bgSyncBadge?.let { sb ->
-                                HealthBadge(sb, if (sb.contains("err")) Color(0xFFEF4444) else Color(0xFF22C55E))
+                                val badgeCol = when {
+                                    sb.contains("err") -> Color(0xFFEF4444)
+                                    sb.contains("partial") || sb.contains("Local") -> Color(0xFFF59E0B)
+                                    else -> Color(0xFF22C55E)
+                                }
+                                HealthBadge(sb, badgeCol)
                             }
                         }
                     }
@@ -785,7 +811,7 @@ fun ChartPreviewDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            "$pcLabel server is on v2.5 — local A/B Compare works, but update $pcLabel to v2.6 for safe Drafts, Discard & Undo.",
+                            "$pcLabel server is on v2.5 — local A/B Compare works, but update $pcLabel to v2.7.0 for safe Drafts, Discard & Undo.",
                             color = Color(0xFFFCD34D),
                             fontSize = 11.sp,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -978,7 +1004,7 @@ fun ChartPreviewDialog(
                                         }
                                     }
                                     Text(
-                                        "$pcLabel is on v2.5 (saved live). Update $pcLabel to v2.6 for safe Discard & Take History.",
+                                        "$pcLabel is on v2.5 (saved live). Update $pcLabel to v2.7.0 for safe Discard & Take History.",
                                         fontSize = 10.sp,
                                         color = Color(0xFFFCD34D),
                                     )

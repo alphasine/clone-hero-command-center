@@ -29,15 +29,20 @@ if (Test-Path $StarterDir) {
     }
 }
 
-# 3. Add Windows Firewall inbound TCP rules for ports 18770 and 18771
-#    Private profile + Public profile scoped to LocalSubnet so fresh PCs pair immediately.
+# 3. Add Windows Firewall inbound TCP rule for port 18770 (bridge daemon).
+#    Port 18771 stays loopback-only unless SUNO2CH_ALLOW_LAN=1 is explicitly set.
+$AllowSunoLan = ($env:SUNO2CH_ALLOW_LAN -match '^(1|true|yes|on)$')
 $RuleDefs = @(
     @{ Name = "Clone Hero Command Center Bridge (TCP 18770 Private)"; Port = 18770; Profile = "private"; RemoteIp = "any" },
-    @{ Name = "Clone Hero Command Center Bridge (TCP 18770 LocalSubnet)"; Port = 18770; Profile = "public"; RemoteIp = "localsubnet" },
-    @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 Private)"; Port = 18771; Profile = "private"; RemoteIp = "any" },
-    @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 LocalSubnet)"; Port = 18771; Profile = "public"; RemoteIp = "localsubnet" }
+    @{ Name = "Clone Hero Command Center Bridge (TCP 18770 LocalSubnet)"; Port = 18770; Profile = "public"; RemoteIp = "localsubnet" }
 )
 & netsh advfirewall firewall delete rule name="Clone Hero Command Center Bridge (TCP 18770)" 2>$null | Out-Null
+& netsh advfirewall firewall delete rule name="Clone Hero Command Center Suno2CH (TCP 18771 Private)" 2>$null | Out-Null
+& netsh advfirewall firewall delete rule name="Clone Hero Command Center Suno2CH (TCP 18771 LocalSubnet)" 2>$null | Out-Null
+if ($AllowSunoLan) {
+    $RuleDefs += @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 Private)"; Port = 18771; Profile = "private"; RemoteIp = "any" }
+    $RuleDefs += @{ Name = "Clone Hero Command Center Suno2CH (TCP 18771 LocalSubnet)"; Port = 18771; Profile = "public"; RemoteIp = "localsubnet" }
+}
 foreach ($rd in $RuleDefs) {
     & netsh advfirewall firewall delete rule name="$($rd.Name)" 2>$null | Out-Null
     & netsh advfirewall firewall add rule name="$($rd.Name)" dir=in action=allow protocol=TCP localport=$($rd.Port) profile=$($rd.Profile) remoteip=$($rd.RemoteIp) 2>$null | Out-Null

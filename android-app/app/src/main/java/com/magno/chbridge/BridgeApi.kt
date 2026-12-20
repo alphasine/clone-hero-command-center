@@ -1,7 +1,13 @@
 package com.magno.chbridge
 
+import android.content.Context
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -9,6 +15,55 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+
+object BridgeAuth {
+    private const val PREFS_NAME = "ch_bridge_prefs"
+    private const val KEY_TOKEN = "bridge_token"
+
+    @Volatile
+    private var cachedToken: String = ""
+
+    fun init(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        cachedToken = prefs.getString(KEY_TOKEN, "")?.trim().orEmpty()
+    }
+
+    fun getToken(): String = cachedToken
+
+    fun setToken(context: Context, token: String) {
+        val clean = token.trim()
+        cachedToken = clean
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TOKEN, clean)
+            .apply()
+    }
+
+    fun interceptor(): Interceptor = Interceptor { chain ->
+        val tok = cachedToken
+        val req = if (tok.isNotBlank() && chain.request().header("Authorization") == null) {
+            chain.request().newBuilder()
+                .header("Authorization", "Bearer $tok")
+                .build()
+        } else {
+            chain.request()
+        }
+        chain.proceed(req)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun buildExoPlayer(context: Context): ExoPlayer {
+        val dsFactory = DefaultHttpDataSource.Factory()
+        val tok = cachedToken
+        if (tok.isNotBlank()) {
+            dsFactory.setDefaultRequestProperties(mapOf("Authorization" to "Bearer $tok"))
+        }
+        return ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+            .build()
+    }
+}
 
 data class BridgeStatus(
     val online: Boolean = false,
@@ -55,6 +110,7 @@ data class ActionResult(
 
 class BridgeApi {
     private val client = OkHttpClient.Builder()
+        .addInterceptor(BridgeAuth.interceptor())
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
@@ -122,6 +178,8 @@ class BridgeApi {
                 }
                 parseStatus(JSONObject(body))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             BridgeStatus(online = false, error = e.message ?: "PC bridge unreachable")
         }
@@ -183,6 +241,8 @@ class BridgeApi {
                 }
                 parsePcStatus(JSONObject(body))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             PcStatus(online = false, error = e.message ?: "PC unreachable")
         }
@@ -244,6 +304,8 @@ class BridgeApi {
                     phoneSongCount = phoneSongs
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             SyncManifest(online = false, error = e.message ?: "Offline")
         }
@@ -299,6 +361,8 @@ class BridgeApi {
                     ?: if (connected) "Phone ADB connected" else "No paired phone found"
                 Pair(ActionResult(connected, msg), target)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Pair(ActionResult(false, e.message ?: "Auto-connect failed"), null)
         }
@@ -330,8 +394,33 @@ class BridgeApi {
                     ?: if (ok) "Paired!" else "Pairing failed"
                 Pair(ActionResult(ok && connected || ok, msg), target)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Pair(ActionResult(false, e.message ?: "Pairing request failed"), null)
+        }
+    }
+
+    suspend fun exchangePairTicket(baseUrl: String, ticket: String): Pair<Boolean, String?> = withContext(Dispatchers.IO) {
+        if (!isConfiguredUrl(baseUrl) || ticket.isBlank()) return@withContext false to null
+        try {
+            val payload = JSONObject().put("ticket", ticket.trim()).toString()
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}/api/pair-exchange")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false to null
+                val obj = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
+                    ?: return@withContext false to null
+                if (!obj.optBoolean("ok", false)) return@withContext false to null
+                val tok = obj.optString("token", "").trim()
+                if (tok.isBlank()) true to "" else true to tok
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false to null
         }
     }
 
@@ -367,8 +456,10 @@ class BridgeApi {
                 notes.add("$dirLabel: failed to read bundle")
             }
         } else if (dMan.online) {
+            if (isConfiguredUrl(msiUrl)) allOk = false
             notes.add("MSI offline (skipped)")
         } else {
+            if (isConfiguredUrl(desktopUrl)) allOk = false
             notes.add("Desktop offline (skipped)")
         }
 
@@ -421,6 +512,8 @@ class BridgeApi {
                         client.newCall(req).execute().use { r ->
                             if (!r.isSuccessful) null else JSONObject(r.body?.string().orEmpty())
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
                         null
                     }
@@ -428,7 +521,7 @@ class BridgeApi {
                         val st = poll.optString("status")
                         if (st == "done") {
                             finalMsg = poll.optString("message", "All songs in sync")
-                            if (!poll.optBoolean("ok", true)) allOk = false
+                            if (!poll.optBoolean("ok", true) || poll.optBoolean("partial", false)) allOk = false
                             break
                         }
                         if (st == "error") {
@@ -438,7 +531,15 @@ class BridgeApi {
                         }
                     }
                 }
-                if (finalMsg != null) notes.add("Songs: $finalMsg")
+                if (finalMsg != null) {
+                    notes.add("Songs: $finalMsg")
+                } else {
+                    allOk = false
+                    notes.add("Songs: timed out waiting for sync job")
+                }
+            } else {
+                allOk = false
+                notes.add("Songs: failed to start song diff job")
             }
         }
 
@@ -468,6 +569,8 @@ class BridgeApi {
                 val pcStatus = if (parsePcStatusObj && obj != null) parsePcStatus(obj) else null
                 ActionResult(ok = ok, message = msg, status = status, pcStatus = pcStatus)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ActionResult(ok = false, message = e.message ?: "Request failed")
         }

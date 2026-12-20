@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -1185,6 +1186,11 @@ def build_difficulty_track(
     return events, sp_phrases, {"contour_acc": contour_acc, "locked_bars": locked_bars}
 
 
+def _clean_chart_year(year: str) -> str:
+    cleaned = re.sub(r'^["\',\s]+', "", str(year or "2026")).strip(' "\'').replace('"', "'")
+    return cleaned or "2026"
+
+
 def write_notes_chart(
     dest: Path,
     meta: SongMeta,
@@ -1201,7 +1207,7 @@ def write_notes_chart(
         f'  Artist = "{esc(meta.artist)}"',
         '  Charter = "Suno2CH v2"',
         f'  Album = "{esc(meta.album)}"',
-        f'  Year = ", {esc(meta.year)}"',
+        f'  Year = "{_clean_chart_year(meta.year)}"',
         "  Offset = 0",
         f"  Resolution = {RESOLUTION}",
         "  Player2 = bass",
@@ -1376,17 +1382,24 @@ def resolve_mix_audio_for_song(song_dir: Path) -> Path:
             not mix_ogg.is_file()
             or mix_ogg.stat().st_mtime < max(song_ogg.stat().st_mtime, guitar_ogg.stat().st_mtime)
         ):
-            tmp_mix = song_dir / ".preview_mix.tmp.ogg"
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", str(song_ogg),
-                "-i", str(guitar_ogg),
-                "-filter_complex", "amix=inputs=2:duration=longest:dropout_transition=0:normalize=0",
-                "-c:a", "libvorbis", "-q:a", "5",
-                str(tmp_mix),
-            ]
-            subprocess.run(cmd, check=True)
-            os.replace(tmp_mix, mix_ogg)
+            tmp_mix = song_dir / f".preview_mix_{uuid.uuid4().hex[:8]}.tmp.ogg"
+            try:
+                cmd = [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(song_ogg),
+                    "-i", str(guitar_ogg),
+                    "-filter_complex", "amix=inputs=2:duration=longest:dropout_transition=0:normalize=0",
+                    "-c:a", "libvorbis", "-q:a", "5",
+                    str(tmp_mix),
+                ]
+                subprocess.run(cmd, check=True)
+                os.replace(tmp_mix, mix_ogg)
+            finally:
+                if tmp_mix.exists():
+                    try:
+                        tmp_mix.unlink()
+                    except OSError:
+                        pass
         return mix_ogg
     if song_ogg.is_file():
         return song_ogg
@@ -1419,13 +1432,20 @@ def _read_song_meta_from_ini(song_dir: Path) -> tuple[SongMeta, float]:
 
 
 def _save_chart_meta(song_dir: Path, payload: dict) -> None:
+    tmp_path: Optional[Path] = None
     try:
         meta_path = song_dir / ".chart_meta.json"
-        tmp_path = song_dir / ".chart_meta.tmp.json"
-        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".chart_meta_", suffix=".tmp.json", dir=str(song_dir))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, indent=2))
         os.replace(tmp_path, meta_path)
     except Exception:
-        pass
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _find_node_bin() -> Optional[str]:
@@ -1458,7 +1478,7 @@ def _rewrite_chart_song_header(chart_path: Path, meta: SongMeta, has_guitar_ogg:
         f'  Artist = "{esc(meta.artist)}"',
         f'  Charter = "Suno2CH v3 (Fretformer 3)"',
         f'  Album = "{esc(meta.album)}"',
-        f'  Year = ", {meta.year}"',
+        f'  Year = "{_clean_chart_year(meta.year)}"',
         "  Offset = 0",
         "  Resolution = 192",
         "  Player2 = bass",
@@ -1601,13 +1621,18 @@ def reroll_existing_song(
         opts["seedMode"] = "random"
 
     dest_chart = out_chart_path if out_chart_path is not None else (song_dir / "notes.chart")
-    tmp_chart = dest_chart.parent / f".reroll_{os.getpid()}.notes.chart"
+    tmp_chart = dest_chart.parent / f".reroll_{os.getpid()}_{uuid.uuid4().hex[:8]}.notes.chart"
     tmp_chart.parent.mkdir(parents=True, exist_ok=True)
     try:
         report("transcribing", 12, f"Re-rolling '{meta.title}' with Fretformer 3...")
         ac_res = _run_autochart_v3(audio_path, tmp_chart, meta, report, gen_options=opts)
         has_gtr = (song_dir / "guitar.ogg").is_file()
         _rewrite_chart_song_header(tmp_chart, meta, has_guitar_ogg=has_gtr)
+        if out_chart_path is None:
+            import validate_chart as _vc
+            val = _vc.validate_package(song_dir, chart_path_override=tmp_chart)
+            if not val.get("ok"):
+                raise RuntimeError("Re-rolled chart failed validation: " + "; ".join(val.get("errors", [])[:3]))
         os.replace(tmp_chart, dest_chart)
     finally:
         if tmp_chart.exists():
@@ -1687,13 +1712,18 @@ def inpaint_existing_song(
     }
 
     dest_chart = out_chart_path if out_chart_path is not None else src_chart
-    tmp_chart = dest_chart.parent / f".inpaint_{os.getpid()}.notes.chart"
+    tmp_chart = dest_chart.parent / f".inpaint_{os.getpid()}_{uuid.uuid4().hex[:8]}.notes.chart"
     tmp_chart.parent.mkdir(parents=True, exist_ok=True)
     try:
         report("inpainting", 12, f"Regenerating bars in '{meta.title}'...")
         ac_res = _run_autochart_v3(audio_path, tmp_chart, meta, report, gen_options=opts)
         has_gtr = (song_dir / "guitar.ogg").is_file()
         _rewrite_chart_song_header(tmp_chart, meta, has_guitar_ogg=has_gtr)
+        if out_chart_path is None:
+            import validate_chart as _vc
+            val = _vc.validate_package(song_dir, chart_path_override=tmp_chart)
+            if not val.get("ok"):
+                raise RuntimeError("Inpainted chart failed validation: " + "; ".join(val.get("errors", [])[:3]))
         os.replace(tmp_chart, dest_chart)
     finally:
         if tmp_chart.exists():
@@ -1776,130 +1806,166 @@ def chart_song(
         else:
             folder_name = sanitize_filename(f"{meta.artist} - {meta.title}")
         song_dir = output_root / folder_name
-        song_dir_existed = song_dir.exists()
-        song_dir.mkdir(parents=True, exist_ok=True)
+        stage_dir = output_root / f".staging_{uuid.uuid4().hex[:10]}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
 
-        use_autochart = (engine in ("auto", "autochart", "v3")) and autochart_available() and cached_stems_dir is None
-        if use_autochart:
-            report("packaging", 17, "Encoding persistent studio song.ogg for cache reuse...")
-            song_ogg = song_dir / "song.ogg"
-            tmp_ogg = work / "song.ogg"
-            encode_ogg(mix_wav, tmp_ogg, quality=6)
-            shutil.copy2(tmp_ogg, song_ogg)
-
-            report("separating", 18, "Running Fretformer 3 (Melsplit + Diffusion Beats + 4 Difficulties)...")
+        def _promote_staged() -> None:
+            import validate_chart as _vc
+            val = _vc.validate_package(stage_dir)
+            if not val.get("ok"):
+                errs = "; ".join(val.get("errors", [])[:4]) or "unknown validation error"
+                raise RuntimeError(f"Generated chart failed validation: {errs}")
+            backup_old: Optional[Path] = None
             try:
-                ac_res = _run_autochart_v3(song_ogg, song_dir / "notes.chart", meta, report, gen_options=gen_options)
+                import takes_store as _ts
+                lock_ctx = _ts.song_lock(song_dir)
             except Exception:
-                if not song_dir_existed and song_dir.exists():
-                    shutil.rmtree(song_dir, ignore_errors=True)
-                raise
-            _rewrite_chart_song_header(song_dir / "notes.chart", meta, has_guitar_ogg=False)
-            info = sf.info(str(mix_wav))
-            duration_sec = float(info.frames) / float(info.samplerate)
-            parts = ac_res.get("parts") or ["guitar"]
-            expert_events = int(ac_res.get("counts", {}).get("ExpertSingle", 0))
-            expert_nps = expert_events / max(1.0, duration_sec)
-            preview_ms = int(round(min(max(15.0, duration_sec * 0.28), max(15.0, duration_sec - 25.0)) * 1000))
-            write_song_ini(song_dir / "song.ini", meta, duration_sec, preview_ms, expert_nps, parts=parts)
-            stale_gtr = song_dir / "guitar.ogg"
-            if stale_gtr.exists():
-                stale_gtr.unlink()
-            has_cover = save_square_album_art(cover_src, song_dir / "album.png") or (song_dir / "album.png").exists()
-            _save_chart_meta(song_dir, {
-                "controls": {k: v for k, v in (gen_options or {}).items() if k != "inpaint"},
-                "used_seed": ac_res.get("usedSeed"),
-                "preset_id": ac_res.get("presetId", (gen_options or {}).get("presetId", "standard")),
-                "parts": parts,
-                "updated_at": time.time(),
-            })
+                import contextlib
+                _ts = None  # type: ignore[assignment]
+                lock_ctx = contextlib.nullcontext()
+            with lock_ctx:
+                if song_dir.exists():
+                    if _ts is not None:
+                        try:
+                            _ts.ensure_original_take(song_dir)
+                        except Exception:
+                            pass
+                    old_takes = song_dir / ".takes"
+                    if old_takes.is_dir() and not (stage_dir / ".takes").exists():
+                        shutil.copytree(old_takes, stage_dir / ".takes")
+                    old_cover = song_dir / "album.png"
+                    if old_cover.is_file() and not (stage_dir / "album.png").exists():
+                        shutil.copy2(old_cover, stage_dir / "album.png")
+                    backup_old = output_root / f".replace_{uuid.uuid4().hex[:8]}"
+                    os.replace(song_dir, backup_old)
+                try:
+                    os.replace(stage_dir, song_dir)
+                except Exception:
+                    if backup_old is not None and backup_old.exists() and not song_dir.exists():
+                        os.replace(backup_old, song_dir)
+                    raise
+                if backup_old is not None and backup_old.exists():
+                    shutil.rmtree(backup_old, ignore_errors=True)
+
+        try:
+            use_autochart = (engine in ("auto", "autochart", "v3")) and autochart_available() and cached_stems_dir is None
+            if use_autochart:
+                report("packaging", 17, "Encoding persistent studio song.ogg for cache reuse...")
+                song_ogg = stage_dir / "song.ogg"
+                tmp_ogg = work / "song.ogg"
+                encode_ogg(mix_wav, tmp_ogg, quality=6)
+                shutil.copy2(tmp_ogg, song_ogg)
+
+                report("separating", 18, "Running Fretformer 3 (Melsplit + Diffusion Beats + 4 Difficulties)...")
+                ac_res = _run_autochart_v3(song_ogg, stage_dir / "notes.chart", meta, report, gen_options=gen_options)
+                _rewrite_chart_song_header(stage_dir / "notes.chart", meta, has_guitar_ogg=False)
+                info = sf.info(str(mix_wav))
+                duration_sec = float(info.frames) / float(info.samplerate)
+                parts = ac_res.get("parts") or ["guitar"]
+                expert_events = int(ac_res.get("counts", {}).get("ExpertSingle", 0))
+                expert_nps = expert_events / max(1.0, duration_sec)
+                preview_ms = int(round(min(max(15.0, duration_sec * 0.28), max(15.0, duration_sec - 25.0)) * 1000))
+                write_song_ini(stage_dir / "song.ini", meta, duration_sec, preview_ms, expert_nps, parts=parts)
+                has_cover = save_square_album_art(cover_src, stage_dir / "album.png") or (song_dir / "album.png").exists()
+                _save_chart_meta(stage_dir, {
+                    "controls": {k: v for k, v in (gen_options or {}).items() if k != "inpaint"},
+                    "used_seed": ac_res.get("usedSeed"),
+                    "preset_id": ac_res.get("presetId", (gen_options or {}).get("presetId", "standard")),
+                    "parts": parts,
+                    "updated_at": time.time(),
+                })
+                _promote_staged()
+                elapsed = round(time.time() - t_start, 2)
+                report("done", 100, f"Charted '{meta.title}' with Fretformer 3 in {elapsed}s!")
+                return {
+                    "ok": True,
+                    "engine": "suno2ch_v3_fretformer3",
+                    "song_dir": str(song_dir),
+                    "folder_name": folder_name,
+                    "title": meta.title,
+                    "artist": meta.artist,
+                    "album": meta.album,
+                    "density": (gen_options or {}).get("presetId", "auto"),
+                    "bpm": ac_res.get("bpm", 120.0),
+                    "duration_sec": round(duration_sec, 2),
+                    "device": ac_res.get("device", "auto"),
+                    "has_cover": has_cover,
+                    "counts": ac_res.get("counts", {}),
+                    "parts": parts,
+                    "used_seed": ac_res.get("usedSeed"),
+                    "elapsed_sec": elapsed,
+                }
+
+            report("separating", 22, "Splitting stems & scoring per-section lead (Demucs htdemucs_6s)...")
+            stem_info = separate_stems(mix_wav, work, cached_stems_dir=cached_stems_dir)
+
+            report("tempo", 62, "Locking beat grid & ballad-aware tempo map...")
+            tempo_map, _, duration_sec = analyze_tempo(mix_wav)
+            sections, preview_ms = detect_sections_and_preview(
+                mix_wav, Path(stem_info["guitar_wav"]), tempo_map, duration_sec
+            )
+
+            report("transcribing", 70, "Transcribing lead notes & classifying real chords (Basic Pitch ONNX)...")
+            raw_notes = transcribe_notes(Path(stem_info["transcribe_wav"]), density=density)
+            feats = _compute_audio_features(Path(stem_info["transcribe_wav"]), Path(stem_info["guitar_wav"]))
+            clusters = _cluster_and_classify_notes(
+                raw_notes, stem_info["window_choices"], stem_info["window_sec"], feats
+            )
+
+            if clusters:
+                all_p = [c["pitch"] for c in clusters]
+                p_low = float(np.percentile(all_p, 5))
+                p_high = float(np.percentile(all_p, 95))
+            else:
+                p_low, p_high = 48.0, 76.0
+
+            report("mapping", 82, "Solving 5-fret Viterbi pitch contour & locking motifs...")
+            diff_tracks = {}
+            for diff in ("ExpertSingle", "HardSingle", "MediumSingle", "EasySingle"):
+                diff_tracks[diff] = build_difficulty_track(
+                    clusters, tempo_map, diff, density=density, p_low=p_low, p_high=p_high
+                )
+
+            report("packaging", 90, "Encoding guitar.ogg + song.ogg and writing notes.chart...")
+            write_notes_chart(stage_dir / "notes.chart", meta, tempo_map, sections, diff_tracks)
+            expert_nps = len(diff_tracks["ExpertSingle"][0]) / max(1.0, duration_sec)
+            write_song_ini(
+                stage_dir / "song.ini", meta, duration_sec, preview_ms, expert_nps,
+                charter_label="Suno2CH v2",
+                loading_phrase="Charted by Suno2CH v2 · 5-fret Guitar Hero",
+            )
+            encode_ogg(Path(stem_info["guitar_wav"]), stage_dir / "guitar.ogg", quality=5)
+            encode_ogg(Path(stem_info["backing_wav"]), stage_dir / "song.ogg", quality=5)
+            has_cover = save_square_album_art(cover_src, stage_dir / "album.png") or (song_dir / "album.png").exists()
+            _promote_staged()
+
             elapsed = round(time.time() - t_start, 2)
-            report("done", 100, f"Charted '{meta.title}' with Fretformer 3 in {elapsed}s!")
+            report("done", 100, f"Charted '{meta.title}' in {elapsed}s!")
+
             return {
                 "ok": True,
-                "engine": "suno2ch_v3_fretformer3",
+                "engine": "suno2ch_v2",
                 "song_dir": str(song_dir),
                 "folder_name": folder_name,
                 "title": meta.title,
                 "artist": meta.artist,
                 "album": meta.album,
-                "density": (gen_options or {}).get("presetId", "auto"),
-                "bpm": ac_res.get("bpm", 120.0),
+                "density": density,
+                "bpm": tempo_map.bpm_median,
                 "duration_sec": round(duration_sec, 2),
-                "device": ac_res.get("device", "auto"),
+                "stem_mode": stem_info["stem_mode"],
+                "routing_pct": stem_info["routing_pct"],
+                "device": stem_info["device"],
                 "has_cover": has_cover,
-                "counts": ac_res.get("counts", {}),
-                "parts": parts,
-                "used_seed": ac_res.get("usedSeed"),
+                "raw_notes": len(raw_notes),
+                "clusters": len(clusters),
+                "expert_contour_acc": diff_tracks["ExpertSingle"][2]["contour_acc"],
+                "expert_locked_bars": diff_tracks["ExpertSingle"][2]["locked_bars"],
                 "elapsed_sec": elapsed,
             }
-
-        report("separating", 22, "Splitting stems & scoring per-section lead (Demucs htdemucs_6s)...")
-        stem_info = separate_stems(mix_wav, work, cached_stems_dir=cached_stems_dir)
-
-        report("tempo", 62, "Locking beat grid & ballad-aware tempo map...")
-        tempo_map, _, duration_sec = analyze_tempo(mix_wav)
-        sections, preview_ms = detect_sections_and_preview(
-            mix_wav, Path(stem_info["guitar_wav"]), tempo_map, duration_sec
-        )
-
-        report("transcribing", 70, "Transcribing lead notes & classifying real chords (Basic Pitch ONNX)...")
-        raw_notes = transcribe_notes(Path(stem_info["transcribe_wav"]), density=density)
-        feats = _compute_audio_features(Path(stem_info["transcribe_wav"]), Path(stem_info["guitar_wav"]))
-        clusters = _cluster_and_classify_notes(
-            raw_notes, stem_info["window_choices"], stem_info["window_sec"], feats
-        )
-
-        if clusters:
-            all_p = [c["pitch"] for c in clusters]
-            p_low = float(np.percentile(all_p, 5))
-            p_high = float(np.percentile(all_p, 95))
-        else:
-            p_low, p_high = 48.0, 76.0
-
-        report("mapping", 82, "Solving 5-fret Viterbi pitch contour & locking motifs...")
-        diff_tracks = {}
-        for diff in ("ExpertSingle", "HardSingle", "MediumSingle", "EasySingle"):
-            diff_tracks[diff] = build_difficulty_track(
-                clusters, tempo_map, diff, density=density, p_low=p_low, p_high=p_high
-            )
-
-        report("packaging", 90, "Encoding guitar.ogg + song.ogg and writing notes.chart...")
-        write_notes_chart(song_dir / "notes.chart", meta, tempo_map, sections, diff_tracks)
-        expert_nps = len(diff_tracks["ExpertSingle"][0]) / max(1.0, duration_sec)
-        write_song_ini(
-            song_dir / "song.ini", meta, duration_sec, preview_ms, expert_nps,
-            charter_label="Suno2CH v2",
-            loading_phrase="Charted by Suno2CH v2 · 5-fret Guitar Hero",
-        )
-        encode_ogg(Path(stem_info["guitar_wav"]), song_dir / "guitar.ogg", quality=5)
-        encode_ogg(Path(stem_info["backing_wav"]), song_dir / "song.ogg", quality=5)
-        has_cover = save_square_album_art(cover_src, song_dir / "album.png")
-
-        elapsed = round(time.time() - t_start, 2)
-        report("done", 100, f"Charted '{meta.title}' in {elapsed}s!")
-
-        return {
-            "ok": True,
-            "engine": "suno2ch_v2",
-            "song_dir": str(song_dir),
-            "folder_name": folder_name,
-            "title": meta.title,
-            "artist": meta.artist,
-            "album": meta.album,
-            "density": density,
-            "bpm": tempo_map.bpm_median,
-            "duration_sec": round(duration_sec, 2),
-            "stem_mode": stem_info["stem_mode"],
-            "routing_pct": stem_info["routing_pct"],
-            "device": stem_info["device"],
-            "has_cover": has_cover,
-            "raw_notes": len(raw_notes),
-            "clusters": len(clusters),
-            "expert_contour_acc": diff_tracks["ExpertSingle"][2]["contour_acc"],
-            "expert_locked_bars": diff_tracks["ExpertSingle"][2]["locked_bars"],
-            "elapsed_sec": elapsed,
-        }
+        finally:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def main() -> int:

@@ -32,17 +32,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.supervisorScope
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sin
 
 private val TAP_FRET_COLORS = listOf(
@@ -61,11 +62,6 @@ private val TAP_FRET_DEEP = listOf(
     Color(0xFF592905),
 )
 
-private const val PERFECT_MS = 65L
-private const val GREAT_MS = 125L
-private const val GOOD_MS = 185L
-private const val MISS_AFTER_MS = 205L
-private const val FLAG_STAR_POWER = 4
 private const val FLAG_HOPO = 1
 private const val FLAG_TAP = 2
 
@@ -94,37 +90,7 @@ private data class SparkParticle(
     val color: Color,
 )
 
-private data class TapGameResult(
-    val score: Long,
-    val maxCombo: Int,
-    val perfect: Int,
-    val great: Int,
-    val good: Int,
-    val miss: Int,
-    val totalNotes: Int,
-) {
-    val accuracy: Double
-        get() {
-            if (totalNotes <= 0) return 100.0
-            val weighted = perfect * 1.0 + great * 0.75 + good * 0.45
-            return (weighted / totalNotes.toDouble()) * 100.0
-        }
-
-    val grade: String
-        get() = when {
-            accuracy >= 98.0 && miss == 0 -> "S+"
-            accuracy >= 93.0 -> "S"
-            accuracy >= 85.0 -> "A"
-            accuracy >= 75.0 -> "B"
-            accuracy >= 60.0 -> "C"
-            else -> "D"
-        }
-
-    val isFullCombo: Boolean
-        get() = totalNotes > 0 && miss == 0 && (perfect + great + good) >= totalNotes
-}
-
-private fun tapNoteLowerBound(notes: List<PreviewNote>, minEndMs: Long): Int {
+private fun previewLowerBound(notes: List<PreviewNote>, minEndMs: Long): Int {
     var lo = 0
     var hi = notes.size
     while (lo < hi) {
@@ -160,12 +126,6 @@ fun TapPlayDialog(
     }
     val lookaheadMs = activeScroll.lookaheadMs
 
-    val bestScoreKey = "best_${song.folder}_$selectedDiff"
-    val bestGradeKey = "grade_${song.folder}_$selectedDiff"
-    var bestScore by remember(bestScoreKey) { mutableLongStateOf(prefs.getLong(bestScoreKey, 0L)) }
-    var bestGrade by remember(bestGradeKey) { mutableStateOf(prefs.getString(bestGradeKey, "") ?: "") }
-    var isNewBest by remember { mutableStateOf(false) }
-
     var started by remember { mutableStateOf(false) }
     var paused by remember { mutableStateOf(false) }
     var finished by remember { mutableStateOf(false) }
@@ -173,7 +133,24 @@ fun TapPlayDialog(
     var durationMs by remember { mutableLongStateOf(max(1000L, song.lengthMs)) }
     val playheadMs = remember { mutableLongStateOf(0L) }
 
-    // Live gameplay state
+    val activeTrack = remember(chart, selectedDiff) {
+        chart?.parts?.get("guitar")?.get(selectedDiff)
+            ?: chart?.parts?.values?.firstOrNull()?.get(selectedDiff)
+            ?: chart?.parts?.values?.firstOrNull()?.values?.firstOrNull()
+    }
+    val notes = activeTrack?.notes.orEmpty()
+    val tapNotes = remember(notes) { notes.map { TapNote(it.ms, it.durMs, it.mask, it.flags) } }
+    val chartVersionHash = remember(tapNotes) { computeChartVersionHash(tapNotes) }
+    val session = remember(tapNotes) { TapArcadeSession(tapNotes) }
+
+    val (bestScoreKey, bestGradeKey) = remember(song.folder, selectedDiff, chartVersionHash) {
+        personalBestKeys(song.folder, selectedDiff, chartVersionHash)
+    }
+    var bestScore by remember(bestScoreKey) { mutableLongStateOf(prefs.getLong(bestScoreKey, 0L)) }
+    var bestGrade by remember(bestGradeKey) { mutableStateOf(prefs.getString(bestGradeKey, "") ?: "") }
+    var isNewBest by remember { mutableStateOf(false) }
+
+    // UI snapshot mirrored from pure TapArcadeSession
     var score by remember { mutableLongStateOf(0L) }
     var combo by remember { mutableIntStateOf(0) }
     var maxCombo by remember { mutableIntStateOf(0) }
@@ -181,6 +158,7 @@ fun TapPlayDialog(
     var greatCount by remember { mutableIntStateOf(0) }
     var goodCount by remember { mutableIntStateOf(0) }
     var missCount by remember { mutableIntStateOf(0) }
+    var overtapCount by remember { mutableIntStateOf(0) }
     var starEnergy by remember { mutableFloatStateOf(0f) } // 0..1
     var feverActive by remember { mutableStateOf(false) }
     var feverEndMs by remember { mutableLongStateOf(0L) }
@@ -198,15 +176,27 @@ fun TapPlayDialog(
     val pressedLanes = remember { mutableStateListOf(false, false, false, false, false) }
     val laneFlashMs = remember { mutableStateListOf(-10_000L, -10_000L, -10_000L, -10_000L, -10_000L) }
     val activeSustainLanes = remember { mutableStateListOf(false, false, false, false, false) }
-    val hitNoteIndices = remember { mutableStateMapOf<Int, Boolean>() }
-    val missedNoteIndices = remember { mutableStateMapOf<Int, Boolean>() }
     val bursts = remember { mutableStateListOf<HitBurst>() }
     val sparks = remember { mutableStateListOf<SparkParticle>() }
 
     val player = remember {
-        ExoPlayer.Builder(context).build().apply {
+        BridgeAuth.buildExoPlayer(context).apply {
             repeatMode = Player.REPEAT_MODE_OFF
         }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                player.pause()
+                if (started && !finished) {
+                    paused = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(Unit) {
@@ -254,14 +244,27 @@ fun TapPlayDialog(
         player.playbackParameters = PlaybackParameters(speed)
     }
 
-    val activeTrack = remember(chart, selectedDiff) {
-        chart?.parts?.get("guitar")?.get(selectedDiff)
-            ?: chart?.parts?.values?.firstOrNull()?.get(selectedDiff)
-            ?: chart?.parts?.values?.firstOrNull()?.values?.firstOrNull()
-    }
-    val notes = activeTrack?.notes.orEmpty()
     val bars = chart?.bars.orEmpty()
     val sections = chart?.sections.orEmpty()
+
+    fun syncSnapshotFromSession() {
+        val snap = session.snapshot()
+        score = snap.score
+        combo = snap.combo
+        maxCombo = snap.maxCombo
+        perfectCount = snap.perfect
+        greatCount = snap.great
+        goodCount = snap.good
+        missCount = snap.miss
+        overtapCount = snap.overtap
+        starEnergy = snap.starEnergy
+        feverActive = snap.feverActive
+        feverEndMs = snap.feverEndMs
+        feverDurationMs = snap.feverDurationMs
+        for (l in 0..4) {
+            activeSustainLanes[l] = (snap.activeSustainMask and (1 shl l)) != 0
+        }
+    }
 
     fun savePrefs() {
         prefs.edit()
@@ -272,17 +275,8 @@ fun TapPlayDialog(
     }
 
     fun resetGameState() {
-        score = 0L
-        combo = 0
-        maxCombo = 0
-        perfectCount = 0
-        greatCount = 0
-        goodCount = 0
-        missCount = 0
-        starEnergy = 0f
-        feverActive = false
-        feverEndMs = 0L
-        feverDurationMs = 1L
+        session.reset()
+        syncSnapshotFromSession()
         lastJudgeText = ""
         lastJudgeSub = ""
         lastMissFlashMs = -10_000L
@@ -295,8 +289,6 @@ fun TapPlayDialog(
             laneFlashMs[l] = -10_000L
             activeSustainLanes[l] = false
         }
-        hitNoteIndices.clear()
-        missedNoteIndices.clear()
         bursts.clear()
         sparks.clear()
         playheadMs.longValue = 0L
@@ -333,8 +325,8 @@ fun TapPlayDialog(
         if (feverActive) baseMul * 2 else baseMul
     }
 
-    val liveAccuracy = remember(perfectCount, greatCount, goodCount, missCount) {
-        val judged = perfectCount + greatCount + goodCount + missCount
+    val liveAccuracy = remember(perfectCount, greatCount, goodCount, missCount, overtapCount) {
+        val judged = perfectCount + greatCount + goodCount + missCount + overtapCount
         if (judged <= 0) 100.0
         else ((perfectCount * 1.0 + greatCount * 0.75 + goodCount * 0.45) / judged.toDouble()) * 100.0
     }
@@ -350,92 +342,59 @@ fun TapPlayDialog(
         }
     }
 
-    fun registerJudge(text: String, sub: String, color: Color, pts: Int, nowMs: Long, isSpBonus: Boolean = false) {
-        lastJudgeText = text
-        lastJudgeSub = sub
-        lastJudgeColor = color
-        lastJudgeTime = nowMs
-        if (pts > 0) {
-            combo += 1
-            if (combo > maxCombo) maxCombo = combo
-            score += (pts * multiplier).toLong()
-            lastHitPulseMs = nowMs
-            if (!feverActive) {
-                val gain = if (isSpBonus) 0.095f else 0.042f
-                starEnergy = (starEnergy + gain).coerceAtMost(1f)
-            }
-        } else {
-            combo = 0
-            lastMissFlashMs = nowMs
-        }
-    }
-
     fun onLaneTap(lane: Int) {
         if (!started || paused || finished || countdown > 0) return
         val now = playheadMs.longValue
-        var bestIdx = -1
-        var bestSignedDt = 0L
-        var bestAbsDt = Long.MAX_VALUE
-        val startIdx = tapNoteLowerBound(notes, now - GOOD_MS)
-        val bit = 1 shl lane
-        for (i in startIdx until notes.size) {
-            val n = notes[i]
-            val dt = n.ms - now
-            if (dt > GOOD_MS) break
-            if (hitNoteIndices[i] == true || missedNoteIndices[i] == true) continue
-            if (dt < -GOOD_MS) continue
-            if ((n.mask and bit) == 0) continue
-            val ad = abs(dt)
-            if (ad < bestAbsDt) {
-                bestAbsDt = ad
-                bestSignedDt = dt
-                bestIdx = i
+        val ev = session.onLaneTap(lane, now)
+        syncSnapshotFromSession()
+        laneFlashMs[lane] = now
+        if (ev == null) return
+
+        when (ev.kind) {
+            TapJudgementKind.CHORD_PARTIAL -> {
+                val col = if (ev.isStarPower || feverActive) ChColors.Cyan else TAP_FRET_COLORS[lane]
+                bursts.add(HitBurst(lane, now, col, intense = false))
+                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             }
-        }
-        if (bestIdx >= 0) {
-            val note = notes[bestIdx]
-            val isSp = (note.flags and FLAG_STAR_POWER) != 0
-            val burstCol = if (isSp || feverActive) ChColors.Cyan else TAP_FRET_COLORS[lane]
-            hitNoteIndices[bestIdx] = true
-            laneFlashMs[lane] = now
-            bursts.add(HitBurst(lane, now, burstCol, intense = bestAbsDt <= PERFECT_MS))
-            emitHitSparks(lane, now, burstCol, if (bestAbsDt <= PERFECT_MS) 9 else 5)
-            view.performHapticFeedback(
-                if (bestAbsDt <= PERFECT_MS) HapticFeedbackConstants.CLOCK_TICK
-                else HapticFeedbackConstants.KEYBOARD_TAP
-            )
-            val timingSub = when {
-                bestAbsDt <= 32L -> ""
-                bestSignedDt > 0L -> "EARLY"
-                else -> "LATE"
+            TapJudgementKind.OVERTAP -> {
+                lastJudgeText = "MISS"
+                lastJudgeSub = "OVERTAP"
+                lastJudgeColor = ChColors.Red
+                lastJudgeTime = now
+                lastMissFlashMs = now
             }
-            when {
-                bestAbsDt <= PERFECT_MS -> {
-                    perfectCount += 1
-                    registerJudge("PERFECT", timingSub, Color(0xFF38F2FF), 300, now, isSp)
+            TapJudgementKind.PERFECT, TapJudgementKind.GREAT, TapJudgementKind.GOOD -> {
+                val burstCol = if (ev.isStarPower || feverActive) ChColors.Cyan else TAP_FRET_COLORS[lane]
+                val intense = ev.kind == TapJudgementKind.PERFECT
+                bursts.add(HitBurst(lane, now, burstCol, intense = intense))
+                emitHitSparks(lane, now, burstCol, if (intense) 9 else 5)
+                view.performHapticFeedback(
+                    if (intense) HapticFeedbackConstants.CLOCK_TICK
+                    else HapticFeedbackConstants.KEYBOARD_TAP
+                )
+                lastJudgeText = ev.kind.name
+                lastJudgeSub = ev.timingSub
+                lastJudgeColor = when (ev.kind) {
+                    TapJudgementKind.PERFECT -> Color(0xFF38F2FF)
+                    TapJudgementKind.GREAT -> ChColors.Green
+                    else -> Color(0xFFFACC15)
                 }
-                bestAbsDt <= GREAT_MS -> {
-                    greatCount += 1
-                    registerJudge("GREAT", timingSub, ChColors.Green, 200, now, isSp)
-                }
-                else -> {
-                    goodCount += 1
-                    registerJudge("GOOD", timingSub, Color(0xFFFACC15), 100, now, isSp)
-                }
+                lastJudgeTime = now
+                lastHitPulseMs = now
             }
-        } else {
-            // Subtle tactile tap feedback even on empty tap
-            laneFlashMs[lane] = now
+            TapJudgementKind.MISS -> {
+                lastJudgeText = "MISS"
+                lastJudgeSub = ""
+                lastJudgeColor = ChColors.Red
+                lastJudgeTime = now
+                lastMissFlashMs = now
+            }
         }
     }
 
     fun activateFever() {
-        if (!feverActive && starEnergy >= 0.5f && started && !paused && !finished) {
-            val dur = (starEnergy * 11000f).toLong().coerceAtLeast(5000L)
-            feverActive = true
-            feverDurationMs = dur
-            feverEndMs = playheadMs.longValue + dur
-            starEnergy = 0f
+        if (started && !paused && !finished && session.activateFever(playheadMs.longValue)) {
+            syncSnapshotFromSession()
             view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             for (l in 0..4) {
                 emitHitSparks(l, playheadMs.longValue, ChColors.Cyan, 5)
@@ -443,12 +402,12 @@ fun TapPlayDialog(
         }
     }
 
-    // Persist personal best on song finish
-    val result = remember(finished, score, maxCombo, perfectCount, greatCount, goodCount, missCount, notes.size) {
-        TapGameResult(score, maxCombo, perfectCount, greatCount, goodCount, missCount, notes.size)
+    // Persist personal best keyed by chart version hash on song finish
+    val result = remember(finished, score, maxCombo, perfectCount, greatCount, goodCount, missCount, overtapCount, notes.size, starEnergy, feverActive) {
+        session.snapshot()
     }
-    LaunchedEffect(finished) {
-        if (finished && result.score > bestScore && speed >= 0.99f) {
+    LaunchedEffect(finished, bestScoreKey) {
+        if (shouldRecordPersonalBest(finished, result.score, bestScore, speed)) {
             isNewBest = true
             bestScore = result.score
             bestGrade = result.grade
@@ -460,17 +419,12 @@ fun TapPlayDialog(
     }
 
     // Smooth 60/120fps clock + binary-search miss detector + sustain hold scoring + section banner
-    LaunchedEffect(started, paused, finished, countdown, offsetMs) {
-        var lastSustainTick = 0L
+    LaunchedEffect(started, paused, finished, countdown, offsetMs, session) {
         var lastSectionIdx = -1
         while (started && !paused && !finished && countdown == 0) {
             withFrameNanos {
                 val now = (player.currentPosition + offsetMs).coerceAtLeast(0L)
                 playheadMs.longValue = now
-
-                if (feverActive && now >= feverEndMs) {
-                    feverActive = false
-                }
 
                 // Section banner trigger
                 if (sections.isNotEmpty()) {
@@ -485,41 +439,19 @@ fun TapPlayDialog(
                     }
                 }
 
-                // Miss detector (binary-search window)
-                val missStart = tapNoteLowerBound(notes, now - MISS_AFTER_MS - 300L)
-                for (i in missStart until notes.size) {
-                    val n = notes[i]
-                    if (n.ms > now) break
-                    if (hitNoteIndices[i] == true || missedNoteIndices[i] == true) continue
-                    if (now - n.ms > MISS_AFTER_MS) {
-                        missedNoteIndices[i] = true
-                        missCount += 1
-                        registerJudge("MISS", "", ChColors.Red, 0, now)
-                    }
+                var pressedMask = 0
+                for (l in 0..4) {
+                    if (pressedLanes[l]) pressedMask = pressedMask or (1 shl l)
                 }
-
-                // Active sustain hold detection & scoring
-                for (l in 0..4) activeSustainLanes[l] = false
-                val susStart = tapNoteLowerBound(notes, now - 40L)
-                var holdingSustain = false
-                for (i in susStart until notes.size) {
-                    val n = notes[i]
-                    if (n.ms > now) break
-                    if (hitNoteIndices[i] != true) continue
-                    if (n.durMs > 180L && now >= n.ms && now <= n.ms + n.durMs) {
-                        for (l in 0..4) {
-                            if (pressedLanes[l] && (n.mask and (1 shl l)) != 0) {
-                                activeSustainLanes[l] = true
-                                holdingSustain = true
-                            }
-                        }
-                    }
+                val missEvents = session.tick(now, pressedMask)
+                if (missEvents.isNotEmpty()) {
+                    lastJudgeText = "MISS"
+                    lastJudgeSub = ""
+                    lastJudgeColor = ChColors.Red
+                    lastJudgeTime = now
+                    lastMissFlashMs = now
                 }
-                if (holdingSustain && now - lastSustainTick >= 85L) {
-                    lastSustainTick = now
-                    score += (18 * multiplier).toLong()
-                    if (!feverActive) starEnergy = (starEnergy + 0.008f).coerceAtMost(1f)
-                }
+                syncSnapshotFromSession()
 
                 bursts.removeAll { now - it.createdMs > 340L }
                 sparks.removeAll { now - it.createdMs > 380L }
@@ -1007,19 +939,19 @@ fun TapPlayDialog(
                             }
 
                             // Binary-searched Notes, Chord Bridges & 3D Sustain Ribbons
-                            val startIdx = tapNoteLowerBound(notes, now - MISS_AFTER_MS)
+                            val startIdx = previewLowerBound(notes, now - TAP_MISS_AFTER_MS)
                             for (i in startIdx until notes.size) {
                                 val n = notes[i]
                                 val dt = n.ms - now
                                 if (dt > lookaheadMs) break
-                                val alreadyHit = hitNoteIndices[i] == true
-                                if (alreadyHit && n.durMs <= 180L) continue
-                                if (dt + n.durMs < -MISS_AFTER_MS) continue
+                                val alreadyHit = session.isNoteHit(i)
+                                if (alreadyHit && n.durMs <= TAP_SUSTAIN_MIN_DUR_MS) continue
+                                if (dt + n.durMs < -TAP_MISS_AFTER_MS) continue
 
                                 val yNormRaw = normForMs(n.ms)
                                 val yNormHead = yNormRaw.coerceIn(0f, 1.26f)
                                 val yHead = yForNorm(yNormHead)
-                                val isSp = (n.flags and FLAG_STAR_POWER) != 0
+                                val isSp = (n.flags and TAP_FLAG_STAR_POWER) != 0
                                 val isHopo = (n.flags and FLAG_HOPO) != 0
                                 val isTap = (n.flags and FLAG_TAP) != 0
                                 val alpha = if (!alreadyHit && dt < -115L) 0.42f else 1f

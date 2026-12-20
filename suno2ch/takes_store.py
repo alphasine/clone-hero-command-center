@@ -7,6 +7,8 @@ import json
 import os
 import re
 import shutil
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -17,6 +19,19 @@ TAKES_DIRNAME = ".takes"
 INDEX_FILENAME = "index.json"
 MAX_TAKES = 20
 _SAFE_TAKE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+_SONG_LOCKS_GUARD = threading.Lock()
+_SONG_LOCKS: dict[str, threading.RLock] = {}
+
+
+def song_lock(song_dir: Path) -> threading.RLock:
+    """Return a re-entrant per-song lock shared across takes, apply, reroll, inpaint, and delete."""
+    key = str(song_dir.resolve())
+    with _SONG_LOCKS_GUARD:
+        lock = _SONG_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _SONG_LOCKS[key] = lock
+        return lock
 
 
 def _takes_dir(song_dir: Path) -> Path:
@@ -44,16 +59,32 @@ def _read_index(song_dir: Path) -> dict[str, Any]:
 def _write_index(song_dir: Path, data: dict[str, Any]) -> None:
     tdir = _takes_dir(song_dir)
     tdir.mkdir(parents=True, exist_ok=True)
-    tmp = tdir / ".index.tmp.json"
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, _index_path(song_dir))
+    fd, tmp_name = tempfile.mkstemp(prefix=".index_", suffix=".tmp.json", dir=str(tdir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2))
+        os.replace(tmp_name, _index_path(song_dir))
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def _atomic_copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.parent / f".tmp_{dst.name}"
-    shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".tmp_{dst.stem}_", suffix=dst.suffix or ".tmp", dir=str(dst.parent))
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp_name)
+        os.replace(tmp_name, dst)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def _stats_for_notes(notes: list[list[int]], span_sec: float) -> dict[str, Any]:
@@ -116,46 +147,77 @@ def compute_take_summary(
 
 
 def ensure_original_take(song_dir: Path) -> dict[str, Any]:
-    idx_p = _index_path(song_dir)
-    live_chart = song_dir / "notes.chart"
-    if idx_p.is_file():
-        data = _read_index(song_dir)
-        if data.get("takes"):
-            return data
-    if not live_chart.is_file():
-        return {"active_take_id": None, "next_seq": 1, "takes": []}
+    with song_lock(song_dir):
+        idx_p = _index_path(song_dir)
+        live_chart = song_dir / "notes.chart"
+        if idx_p.is_file():
+            data = _read_index(song_dir)
+            if data.get("takes"):
+                return data
+        if not live_chart.is_file():
+            return {"active_take_id": None, "next_seq": 1, "takes": []}
 
-    tdir = _takes_dir(song_dir)
-    tdir.mkdir(parents=True, exist_ok=True)
-    orig_id = "take_001"
-    orig_path = tdir / f"{orig_id}.chart"
-    _atomic_copy(live_chart, orig_path)
-    summary = compute_take_summary(orig_path, part="guitar", difficulty="expert")
-    data = {
-        "active_take_id": orig_id,
-        "next_seq": 2,
-        "takes": [
-            {
-                "id": orig_id,
-                "label": "Original",
-                "kind": "original",
-                "part": "guitar",
-                "difficulty": "expert",
-                "recipe": "",
-                "seed": None,
-                "region_bars": None,
-                "region_ms": None,
-                "created_at": time.time(),
-                "summary": summary,
-                "diff_vs_active": None,
-            }
-        ],
-    }
-    _write_index(song_dir, data)
-    return data
+        tdir = _takes_dir(song_dir)
+        tdir.mkdir(parents=True, exist_ok=True)
+        orig_id = "take_001"
+        orig_path = tdir / f"{orig_id}.chart"
+        _atomic_copy(live_chart, orig_path)
+        summary = compute_take_summary(orig_path, part="guitar", difficulty="expert")
+        data = {
+            "active_take_id": orig_id,
+            "next_seq": 2,
+            "takes": [
+                {
+                    "id": orig_id,
+                    "label": "Original",
+                    "kind": "original",
+                    "part": "guitar",
+                    "difficulty": "expert",
+                    "recipe": "",
+                    "seed": None,
+                    "region_bars": None,
+                    "region_ms": None,
+                    "created_at": time.time(),
+                    "summary": summary,
+                    "diff_vs_active": None,
+                }
+            ],
+        }
+        _write_index(song_dir, data)
+        return data
 
 
 def save_draft_take(
+    song_dir: Path,
+    chart_path: Path,
+    *,
+    label: str,
+    kind: str,
+    part: str = "guitar",
+    difficulty: str = "expert",
+    region_bars: Optional[list[int]] = None,
+    region_ms: Optional[list[int]] = None,
+    seed: Optional[int] = None,
+    recipe: str = "",
+    controls: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    with song_lock(song_dir):
+        return _save_draft_take_locked(
+            song_dir,
+            chart_path,
+            label=label,
+            kind=kind,
+            part=part,
+            difficulty=difficulty,
+            region_bars=region_bars,
+            region_ms=region_ms,
+            seed=seed,
+            recipe=recipe,
+            controls=controls,
+        )
+
+
+def _save_draft_take_locked(
     song_dir: Path,
     chart_path: Path,
     *,
@@ -241,57 +303,61 @@ def save_draft_take(
 
 
 def list_takes(song_dir: Path) -> dict[str, Any]:
-    data = ensure_original_take(song_dir)
-    tdir = _takes_dir(song_dir)
-    active_id = data.get("active_take_id")
-    valid_takes = []
-    for t in data.get("takes", []):
-        if (tdir / f"{t['id']}.chart").is_file():
-            valid_takes.append({**t, "is_active": t["id"] == active_id})
-    valid_takes.sort(key=lambda t: t.get("created_at", 0.0), reverse=True)
-    return {
-        "ok": True,
-        "active_take_id": active_id,
-        "takes": valid_takes,
-    }
+    with song_lock(song_dir):
+        data = ensure_original_take(song_dir)
+        tdir = _takes_dir(song_dir)
+        active_id = data.get("active_take_id")
+        valid_takes = []
+        for t in data.get("takes", []):
+            if (tdir / f"{t['id']}.chart").is_file():
+                valid_takes.append({**t, "is_active": t["id"] == active_id})
+        valid_takes.sort(key=lambda t: t.get("created_at", 0.0), reverse=True)
+        return {
+            "ok": True,
+            "active_take_id": active_id,
+            "takes": valid_takes,
+        }
 
 
 def resolve_take_chart_path(song_dir: Path, take_id: Optional[str]) -> Path:
-    if not take_id or str(take_id).strip().lower() == "live":
-        live = song_dir / "notes.chart"
-        if not live.is_file():
-            raise FileNotFoundError("notes.chart not found")
-        return live
-    safe_id = _safe_take_id(take_id)
-    target = _takes_dir(song_dir) / f"{safe_id}.chart"
-    if not target.is_file():
-        raise FileNotFoundError(f"Take not found: {safe_id}")
-    return target
+    with song_lock(song_dir):
+        if not take_id or str(take_id).strip().lower() == "live":
+            live = song_dir / "notes.chart"
+            if not live.is_file():
+                raise FileNotFoundError("notes.chart not found")
+            return live
+        safe_id = _safe_take_id(take_id)
+        target = _takes_dir(song_dir) / f"{safe_id}.chart"
+        if not target.is_file():
+            raise FileNotFoundError(f"Take not found: {safe_id}")
+        return target
 
 
 def apply_take(song_dir: Path, take_id: str) -> dict[str, Any]:
-    data = ensure_original_take(song_dir)
-    safe_id = _safe_take_id(take_id)
-    src = _takes_dir(song_dir) / f"{safe_id}.chart"
-    if not src.is_file():
-        raise FileNotFoundError(f"Take not found: {safe_id}")
-    _atomic_copy(src, song_dir / "notes.chart")
-    data["active_take_id"] = safe_id
-    _write_index(song_dir, data)
-    entry = next((t for t in data.get("takes", []) if t["id"] == safe_id), {"id": safe_id})
-    return {**entry, "is_active": True}
+    with song_lock(song_dir):
+        data = ensure_original_take(song_dir)
+        safe_id = _safe_take_id(take_id)
+        src = _takes_dir(song_dir) / f"{safe_id}.chart"
+        if not src.is_file():
+            raise FileNotFoundError(f"Take not found: {safe_id}")
+        _atomic_copy(src, song_dir / "notes.chart")
+        data["active_take_id"] = safe_id
+        _write_index(song_dir, data)
+        entry = next((t for t in data.get("takes", []) if t["id"] == safe_id), {"id": safe_id})
+        return {**entry, "is_active": True}
 
 
 def delete_take(song_dir: Path, take_id: str) -> dict[str, Any]:
-    data = ensure_original_take(song_dir)
-    safe_id = _safe_take_id(take_id)
-    if safe_id == data.get("active_take_id"):
-        raise ValueError("Cannot delete the currently active live take.")
-    takes = data.get("takes", [])
-    before = len(takes)
-    data["takes"] = [t for t in takes if t["id"] != safe_id]
-    if len(data["takes"]) == before:
-        raise FileNotFoundError(f"Take not found: {safe_id}")
-    (_takes_dir(song_dir) / f"{safe_id}.chart").unlink(missing_ok=True)
-    _write_index(song_dir, data)
-    return {"ok": True, "deleted": safe_id}
+    with song_lock(song_dir):
+        data = ensure_original_take(song_dir)
+        safe_id = _safe_take_id(take_id)
+        if safe_id == data.get("active_take_id"):
+            raise ValueError("Cannot delete the currently active live take.")
+        takes = data.get("takes", [])
+        before = len(takes)
+        data["takes"] = [t for t in takes if t["id"] != safe_id]
+        if len(data["takes"]) == before:
+            raise FileNotFoundError(f"Take not found: {safe_id}")
+        (_takes_dir(song_dir) / f"{safe_id}.chart").unlink(missing_ok=True)
+        _write_index(song_dir, data)
+        return {"ok": True, "deleted": safe_id}
