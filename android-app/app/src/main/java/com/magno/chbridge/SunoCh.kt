@@ -200,6 +200,7 @@ fun SunoChSection(desktopBridgeUrl: String, msiBridgeUrl: String) {
     var serverInfo by remember { mutableStateOf("Checking $pcLabel...") }
     var serverOk by remember { mutableStateOf(false) }
     var songs by remember { mutableStateOf<List<SunoSongRow>>(emptyList()) }
+    var pendingDelete by remember { mutableStateOf<SunoSongRow?>(null) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -242,7 +243,7 @@ fun SunoChSection(desktopBridgeUrl: String, msiBridgeUrl: String) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("SUNO → CLONE HERO", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
-                    (if (serverOk) "● " else "● ") + serverInfo,
+                    "● $serverInfo",
                     fontSize = 12.sp,
                     color = if (serverOk) Color(0xFF22C55E) else Color(0xFFEF4444),
                     maxLines = 1,
@@ -312,9 +313,17 @@ fun SunoChSection(desktopBridgeUrl: String, msiBridgeUrl: String) {
                     scope.launch {
                         try {
                             val id = api.submit(base, context, fileUri, fileName, sunoUrl, title, artist, density)
+                            var consecutivePollErrors = 0
                             while (true) {
                                 delay(1500)
-                                val js = api.job(base, id)
+                                val js = try {
+                                    api.job(base, id).also { consecutivePollErrors = 0 }
+                                } catch (pollErr: Exception) {
+                                    consecutivePollErrors += 1
+                                    if (consecutivePollErrors >= 5) throw pollErr
+                                    status = "Reconnecting ($consecutivePollErrors/5)..."
+                                    continue
+                                }
                                 val st = js.status
                                 pct = js.pct
                                 status = js.message
@@ -381,14 +390,33 @@ fun SunoChSection(desktopBridgeUrl: String, msiBridgeUrl: String) {
                             status = "Sync ${s.name}: $res"
                         }
                     }) { Text("Sync All", fontSize = 12.sp) }
-                    OutlinedButton(onClick = {
-                        scope.launch {
-                            api.deleteSong(base, s.folder)
-                            refresh()
-                        }
-                    }) { Text("Delete", color = Color(0xFFFCA5A5)) }
+                    OutlinedButton(onClick = { pendingDelete = s }) { Text("Delete", color = Color(0xFFFCA5A5)) }
                 }
             }
         }
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete song?") },
+            text = { Text("Remove \"${target.name}\" from $pcLabel Clone Hero library?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    scope.launch {
+                        val ok = api.deleteSong(base, target.folder)
+                        if (!ok) {
+                            isError = true
+                            status = "Could not delete ${target.name}"
+                        }
+                        refresh()
+                    }
+                }) { Text("Delete", color = Color(0xFFEF4444)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 }

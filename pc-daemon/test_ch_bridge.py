@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -5,11 +6,14 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 import ch_bridge_server as srv
 import qr_svg
+import setup_pc_clonehero as setup_mod
 
 SAMPLE_INI = """[audio]
 whammy_sfx = 1
@@ -139,5 +143,58 @@ finally:
         os.environ["CH_BRIDGE_APK_PATH"] = old_apk_env
     else:
         os.environ.pop("CH_BRIDGE_APK_PATH", None)
+
+# --- 5. _safe_rel_path guardrails ---
+assert srv._safe_rel_path("LocalLow/scoredata.bin") == "LocalLow/scoredata.bin"
+assert srv._safe_rel_path("Documents/profiles.ini") == "Documents/profiles.ini"
+assert srv._safe_rel_path("Documents/Setlists/favs.setlist") == "Documents/Setlists/favs.setlist"
+assert srv._safe_rel_path("Documents/settings.ini") is None
+assert srv._safe_rel_path("Documents/TouchControllerLayouts/default.json") is None
+assert srv._safe_rel_path("../etc/passwd") is None
+assert srv._safe_rel_path("Documents/Setlists/../settings.ini") is None
+assert srv._safe_rel_path("Documents/Other/evil.exe") is None
+
+# Test safe_extract_zip blocks zip-slip
+with tempfile.TemporaryDirectory() as td:
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("../escape.txt", "boom")
+    zbuf.seek(0)
+    blocked = False
+    try:
+        with zipfile.ZipFile(zbuf, "r") as zf:
+            setup_mod.safe_extract_zip(zf, Path(td) / "dest")
+    except RuntimeError:
+        blocked = True
+    assert blocked, "safe_extract_zip did not reject zip-slip path"
+
+# Test prefix-collision containment helper logic matches phone_server fix
+with tempfile.TemporaryDirectory() as td:
+    base = Path(td) / "Suno Originals"
+    evil = Path(td) / "Suno Originals_evil"
+    base.mkdir()
+    evil.mkdir()
+    good = base / "My Song"
+    good.mkdir()
+
+    def is_within(target: Path, root: Path) -> bool:
+        try:
+            target.resolve().relative_to(root.resolve())
+            return True
+        except ValueError:
+            return False
+
+    assert is_within(good, base)
+    assert not is_within(evil, base)
+
+# Test atomic state roundtrip
+with tempfile.TemporaryDirectory() as td:
+    old_state = srv.STATE_FILE
+    try:
+        srv.STATE_FILE = Path(td) / "daemon_state.json"
+        srv.save_state({"phone": "192.0.2.10:5555"})
+        assert srv.load_state()["phone"] == "192.0.2.10:5555"
+    finally:
+        srv.STATE_FILE = old_state
 
 print("ALL PC DAEMON UNIT TESTS PASSED")

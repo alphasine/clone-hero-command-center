@@ -13,10 +13,60 @@ const { randomUUID } = require("crypto");
 const { pathToFileURL } = require("url");
 
 const RUNTIME_ROOT = path.resolve(__dirname, "autochart_runtime");
-const assetInstaller = require(path.join(RUNTIME_ROOT, "electron", "assetInstaller.cjs"));
-const engineManager = require(path.join(RUNTIME_ROOT, "electron", "engineManager.cjs"));
-const hardwareProbe = require(path.join(RUNTIME_ROOT, "electron", "hardwareProbe.cjs"));
-const modelManager = require(path.join(RUNTIME_ROOT, "electron", "modelManager.cjs"));
+let assetInstaller = null;
+let engineManager = null;
+let hardwareProbe = null;
+let modelManager = null;
+
+function loadRuntime() {
+  if (!assetInstaller) {
+    assetInstaller = require(path.join(RUNTIME_ROOT, "electron", "assetInstaller.cjs"));
+    engineManager = require(path.join(RUNTIME_ROOT, "electron", "engineManager.cjs"));
+    hardwareProbe = require(path.join(RUNTIME_ROOT, "electron", "hardwareProbe.cjs"));
+    modelManager = require(path.join(RUNTIME_ROOT, "electron", "modelManager.cjs"));
+  }
+}
+
+const ALLOWED_2_CHORDS = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 2], [1, 3], [2, 4],
+  [0, 3], [1, 4],
+];
+const ALLOWED_3_CHORDS = [
+  [0, 2, 4],
+  [0, 1, 2], [1, 2, 3], [2, 3, 4],
+  [0, 2, 3], [1, 3, 4],
+];
+const ALLOWED_CHORD_KEYS = new Set([
+  ...ALLOWED_2_CHORDS.map((c) => c.join(",")),
+  ...ALLOWED_3_CHORDS.map((c) => c.join(",")),
+]);
+const DIFF_MAX_FRET = {
+  EasySingle: 2,
+  MediumSingle: 3,
+  HardSingle: 4,
+  ExpertSingle: 4,
+};
+
+function clampChordToAllowed(frets, maxFret) {
+  const clamped = [...new Set(frets.map((f) => Math.max(0, Math.min(maxFret, f))))].sort((a, b) => a - b);
+  if (clamped.length <= 1) return clamped;
+  if (ALLOWED_CHORD_KEYS.has(clamped.join(","))) return clamped;
+  const targetSize = clamped.length >= 3 && maxFret >= 2 ? 3 : 2;
+  const pool = (targetSize === 3 ? ALLOWED_3_CHORDS : ALLOWED_2_CHORDS).filter((c) => c[c.length - 1] <= maxFret);
+  const fallbackPool = pool.length ? pool : ALLOWED_2_CHORDS.filter((c) => c[c.length - 1] <= maxFret);
+  if (!fallbackPool.length) return [clamped[0]];
+  let best = fallbackPool[0];
+  let bestScore = Infinity;
+  for (const cand of fallbackPool) {
+    const score = Math.abs(cand[0] - clamped[0]) + Math.abs(cand[cand.length - 1] - clamped[clamped.length - 1]);
+    if (score < bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+  return [...best];
+}
 
 function parseArgs(argv) {
   const args = {
@@ -137,7 +187,8 @@ function extractSection(chartText, sectionName) {
  * per-tick fret entries so Clone Hero / validate_chart.py sees 0 open notes
  * and 0 duplicate frets.
  */
-function sanitizeTrackBody(body) {
+function sanitizeTrackBody(body, sectionName = "ExpertSingle") {
+  const maxFret = DIFF_MAX_FRET[sectionName] ?? 4;
   const lines = body.split(/\r?\n/);
   const notesByTick = new Map(); // tick -> Map(fret -> maxLen)
   const otherEvents = []; // { tick, line }
@@ -180,17 +231,16 @@ function sanitizeTrackBody(body) {
     const fmap = notesByTick.get(tk);
     if (fmap) {
       const frets = [...fmap.keys()].sort((a, b) => a - b);
-      // Drop any invalid 4- or 5-note chords or 0+4 unplayable stretch if ever emitted
+      // Clamp frets to difficulty limit and map any invalid chords to the nearest allowed GH shape
       const playFrets = frets.filter((f) => f >= 0 && f <= 4);
       const modFrets = frets.filter((f) => f === 5 || f === 6);
-      let kept = playFrets;
-      if (kept.length > 3) kept = kept.slice(0, 3);
-      if (kept.length === 2 && kept[0] === 0 && kept[1] === 4) kept = [0, 2];
+      const maxOrigSustain = playFrets.reduce((mx, f) => Math.max(mx, fmap.get(f) || 0), 0);
+      const kept = clampChordToAllowed(playFrets, maxFret);
       if (kept.length > 0) eventCount += 1;
       // Trim sustain so it never overlaps the next note tick
       const nextNoteTick = noteTicks[noteTickIdx + 1];
       for (const f of kept) {
-        let slen = fmap.get(f);
+        let slen = fmap.has(f) ? fmap.get(f) : maxOrigSustain;
         if (slen > 0 && nextNoteTick !== undefined && tk + slen >= nextNoteTick) {
           slen = Math.max(0, nextNoteTick - tk - 24);
           if (slen < 48) slen = 0;
@@ -265,6 +315,7 @@ async function runOneDifficulty(userData, settings, generator, args, difficulty,
 }
 
 async function main() {
+  loadRuntime();
   const t0 = Date.now();
   const args = parseArgs(process.argv.slice(2));
   await fs.mkdir(args.models, { recursive: true });
@@ -321,7 +372,7 @@ async function main() {
     if (diff === "expert") expertChart = r.chartText;
     const rawBody = extractSection(r.chartText, secName);
     if (!rawBody) throw new Error("Missing [" + secName + "] in Fretformer 3 output for " + diff);
-    const cleaned = sanitizeTrackBody(rawBody);
+    const cleaned = sanitizeTrackBody(rawBody, secName);
     tracks[secName] = cleaned.text;
     counts[secName] = cleaned.eventCount;
   }
@@ -383,7 +434,11 @@ async function main() {
   process.stdout.write("RESULT_JSON:" + JSON.stringify(out) + "\n");
 }
 
-main().catch((err) => {
-  console.error("[autochart_runner] ERROR:", err?.stack || err);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("[autochart_runner] ERROR:", err?.stack || err);
+    process.exit(1);
+  });
+} else {
+  module.exports = { sanitizeTrackBody, clampChordToAllowed, ALLOWED_CHORD_KEYS, DIFF_MAX_FRET };
+}

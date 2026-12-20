@@ -171,5 +171,5 @@ placeholders or read from environment variables / a local \`config.json\` (git-i
   \`suno2ch/autochart_runtime/engine/licenses/\`. Some companion models carry CC BY-NC terms.
 - **Clone Hero** is a separate third-party game and is not included or redistributed here.
 - Only chart music you have the right to use.
-- No license has been chosen yet for the original Command Center / PC daemon / Suno2CH wrapper code; until one
-  is added, default copyright applies.
+- Original Command Center, PC daemon, and Suno2CH wrapper code is licensed under the **MIT License** —
+  see [`LICENSE`](LICENSE). Third-party components in `suno2ch/autochart_runtime/` remain under their own licenses.

@@ -95,6 +95,9 @@
   </div>
 <script>
 let selectedDensity = "balanced";
+const API_BASE = window.location.pathname.replace(/\/+$/, "").endsWith("/suno")
+  ? window.location.pathname.replace(/\/+$/, "")
+  : (window.location.pathname.startsWith("/suno/") ? "/suno" : "");
 const fileInput = document.getElementById("fileInput");
 const dropzone = document.getElementById("dropzone");
 const fileLabel = document.getElementById("fileLabel");
@@ -111,7 +114,9 @@ document.querySelectorAll("#densityPills .pill").forEach(el => {
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
 async function loadHealth() {
   try {
-    const d = await (await fetch("/api/health")).json();
+    const r = await fetch(API_BASE + "/api/health");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
     const b = document.getElementById("statusBadge");
     b.className = "badge ok";
     b.textContent = d.hostname + " · " + (d.device === "cuda" ? "GPU" : "CPU");
@@ -120,14 +125,16 @@ async function loadHealth() {
 async function loadSongs() {
   const list = document.getElementById("songList");
   try {
-    const d = await (await fetch("/api/songs")).json();
+    const r = await fetch(API_BASE + "/api/songs");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
     document.getElementById("songCount").textContent = d.songs.length + " song" + (d.songs.length === 1 ? "" : "s");
     if (!d.songs.length) { list.innerHTML = "<div class=\"sub\">No Suno songs charted yet. Drop one above!</div>"; return; }
     list.innerHTML = d.songs.map(s => {
       const mins = Math.floor((s.song_length_ms || 0) / 60000);
       const secs = String(Math.floor(((s.song_length_ms || 0) % 60000) / 1000)).padStart(2, "0");
       const dur = s.song_length_ms ? (" · " + mins + ":" + secs) : "";
-      const img = s.has_cover ? ("<img class=\"cover\" src=\"/api/songs/" + encodeURIComponent(s.folder) + "/cover\" alt=\"\" />") : "<div class=\"cover\">🎸</div>";
+      const img = s.has_cover ? ("<img class=\"cover\" src=\"" + API_BASE + "/api/songs/" + encodeURIComponent(s.folder) + "/cover\" alt=\"\" />") : "<div class=\"cover\">🎸</div>";
       return "<div class=\"song-item\">" + img + "<div class=\"song-meta\"><div class=\"song-title\">" + escapeHtml(s.name) + "</div><div class=\"song-sub\">" + escapeHtml(s.artist) + " · " + escapeHtml(s.album) + dur + "</div></div><button class=\"del-btn\" data-folder=\"" + escapeHtml(s.folder) + "\">Delete</button></div>";
     }).join("");
     list.querySelectorAll(".del-btn").forEach(btn => btn.addEventListener("click", () => deleteSong(btn.dataset.folder)));
@@ -135,7 +142,8 @@ async function loadSongs() {
 }
 async function deleteSong(folder) {
   if (!confirm("Delete " + folder + " from Clone Hero?")) return;
-  await fetch("/api/songs/" + encodeURIComponent(folder), { method: "DELETE" });
+  const r = await fetch(API_BASE + "/api/songs/" + encodeURIComponent(folder), { method: "DELETE" });
+  if (!r.ok) alert("Could not delete " + folder + " (HTTP " + r.status + ")");
   loadSongs();
 }
 document.getElementById("chartForm").addEventListener("submit", async (e) => {
@@ -153,12 +161,16 @@ document.getElementById("chartForm").addEventListener("submit", async (e) => {
   fd.append("density", selectedDensity);
   btn.disabled = true; progWrap.style.display = "block"; progBar.style.width = "5%"; progMsg.className = "prog-msg"; progMsg.textContent = "Uploading...";
   try {
-    const res = await fetch("/api/chart", { method: "POST", body: fd });
+    const res = await fetch(API_BASE + "/api/chart", { method: "POST", body: fd });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Upload failed");
+    let pollErrors = 0;
     const poll = setInterval(async () => {
       try {
-        const job = await (await fetch("/api/jobs/" + data.job_id)).json();
+        const jr = await fetch(API_BASE + "/api/jobs/" + data.job_id);
+        if (!jr.ok) throw new Error("HTTP " + jr.status);
+        const job = await jr.json();
+        pollErrors = 0;
         progBar.style.width = (job.pct || 5) + "%";
         progMsg.textContent = job.message || job.stage;
         if (job.status === "done") {
@@ -168,7 +180,14 @@ document.getElementById("chartForm").addEventListener("submit", async (e) => {
         } else if (job.status === "error") {
           clearInterval(poll); progMsg.className = "prog-msg err"; btn.disabled = false;
         }
-      } catch {}
+      } catch (pollErr) {
+        pollErrors += 1;
+        if (pollErrors >= 6) {
+          clearInterval(poll); progMsg.className = "prog-msg err";
+          progMsg.textContent = "Lost connection while polling job status: " + pollErr.message;
+          btn.disabled = false;
+        }
+      }
     }, 1200);
   } catch (err) { progMsg.className = "prog-msg err"; progMsg.textContent = err.message; btn.disabled = false; }
 });
