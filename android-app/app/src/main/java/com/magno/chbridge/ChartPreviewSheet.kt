@@ -453,6 +453,8 @@ fun ChartPreviewDialog(
                     hopos = customControls.hopos,
                     taps = customControls.taps,
                     movement = customControls.movement,
+                    guidanceScale = customControls.guidanceScale,
+                    tries = if (customControls.recipeId in listOf("hopo_solo", "tap_shred", "shred")) 3 else 2,
                     draft = true,
                     label = niceLabel,
                     recipe = customControls.recipeId,

@@ -8,6 +8,7 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -22,7 +23,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -71,6 +76,7 @@ data class ChartStyleControls(
     val hopos: Int? = null,
     val taps: Int? = null,
     val movement: Int? = null,
+    val guidanceScale: Float? = null, // null = auto, else 1.0..8.0 (step 0.5)
     val forceSolo: Boolean = false,
     val randomSeed: Boolean = true,
     val fixedSeed: String = "",
@@ -93,6 +99,7 @@ data class ChartStyleControls(
         put("hopos", hopos?.toString() ?: "auto")
         put("taps", taps?.toString() ?: "auto")
         put("movement", movement?.toString() ?: "auto")
+        put("guidance_scale", if (guidanceScale == null) "auto" else formatOneDec(guidanceScale))
         put("force_solo", forceSolo)
         put("solos", true)
         put("seed_mode", if (randomSeed || fixedSeed.isBlank()) "random" else "fixed")
@@ -120,12 +127,48 @@ val CHART_RECIPES = listOf(
         },
     ),
     ChartRecipe(
+        id = "hopo_solo",
+        label = "HOPO Solo",
+        shortLabel = "HOPO Solo",
+        tagline = "Progressive white-core hammer-on runs & climbing leads — almost no chords.",
+        applyTo = { c ->
+            c.copy(
+                recipeId = "hopo_solo",
+                preset = "wild",
+                chords = 0,
+                hopos = 6,
+                taps = 2,
+                movement = 5,
+                guidanceScale = 5.0f,
+                forceSolo = true,
+            )
+        },
+    ),
+    ChartRecipe(
+        id = "tap_shred",
+        label = "Tap Shred",
+        shortLabel = "Tap Shred",
+        tagline = "Glowing two-hand tap arpeggios & wide high-energy solos.",
+        applyTo = { c ->
+            c.copy(
+                recipeId = "tap_shred",
+                preset = "wild",
+                chords = 0,
+                hopos = 4,
+                taps = 6,
+                movement = 5,
+                guidanceScale = 5.5f,
+                forceSolo = true,
+            )
+        },
+    ),
+    ChartRecipe(
         id = "shred",
         label = "Shred",
         shortLabel = "Shred",
         tagline = "Fast hammer-ons, taps & wide solos.",
         applyTo = { c ->
-            c.copy(recipeId = "shred", preset = "wild", chords = null, hopos = 5, taps = 4, movement = 4, forceSolo = true)
+            c.copy(recipeId = "shred", preset = "wild", chords = null, hopos = 5, taps = 4, movement = 4, guidanceScale = 4.5f, forceSolo = true)
         },
     ),
     ChartRecipe(
@@ -559,6 +602,7 @@ class SunoApi {
         mb.addFormDataPart("hopos", controls.hopos?.toString() ?: "auto")
         mb.addFormDataPart("taps", controls.taps?.toString() ?: "auto")
         mb.addFormDataPart("movement", controls.movement?.toString() ?: "auto")
+        mb.addFormDataPart("guidance_scale", if (controls.guidanceScale == null) "auto" else formatOneDec(controls.guidanceScale))
         mb.addFormDataPart("force_solo", if (controls.forceSolo) "true" else "false")
         mb.addFormDataPart("solos", "true")
         mb.addFormDataPart("seed_mode", if (controls.randomSeed || controls.fixedSeed.isBlank()) "random" else "fixed")
@@ -611,6 +655,8 @@ class SunoApi {
         hopos: Int?,
         taps: Int?,
         movement: Int?,
+        guidanceScale: Float? = null,
+        tries: Int = 2,
         draft: Boolean = true,
         label: String = "",
         recipe: String = "",
@@ -627,6 +673,8 @@ class SunoApi {
             put("hopos", hopos?.toString() ?: "auto")
             put("taps", taps?.toString() ?: "auto")
             put("movement", movement?.toString() ?: "auto")
+            put("guidance_scale", if (guidanceScale == null) "auto" else formatOneDec(guidanceScale))
+            put("tries", tries.coerceIn(1, 4))
             put("seed_mode", "random")
             put("sync", true)
             put("draft", draft)
@@ -862,6 +910,8 @@ private fun parseSongReport(j: JSONObject): SongReport {
         }
         val npsStr = ctrlObj.optString("nps", "auto").trim()
         val npsVal = if (npsStr.isBlank() || npsStr == "auto") null else npsStr.toFloatOrNull()?.coerceIn(1f, 12f)
+        val gsStr = ctrlObj.optString("guidanceScale", ctrlObj.optString("guidance_scale", "auto")).trim()
+        val gsVal = if (gsStr.isBlank() || gsStr == "auto") null else gsStr.toFloatOrNull()?.coerceIn(1f, 8f)
         ChartStyleControls(
             preset = ctrlObj.optString("presetId", ctrlObj.optString("preset", "standard")).ifBlank { "standard" },
             recipeId = ctrlObj.optString("recipe", "classic").ifBlank { "classic" },
@@ -870,6 +920,7 @@ private fun parseSongReport(j: JSONObject): SongReport {
             hopos = optKnob("knobHopos", "hopos"),
             taps = optKnob("knobTaps", "taps"),
             movement = optKnob("knobMovement", "movement"),
+            guidanceScale = gsVal,
             forceSolo = ctrlObj.optBoolean("forceSolo", false),
             randomSeed = true,
             parts = metaParts.filter { it in PART_ORDER }.toSet().ifEmpty { setOf("guitar") },
@@ -1630,10 +1681,40 @@ fun ChartStyleControlsEditor(
     showVibeHeader: Boolean = true,
 ) {
     var fineTuneExpanded by remember { mutableStateOf(startFineTuneExpanded) }
+    var showLingoGuide by remember { mutableStateOf(false) }
 
     // 1. One-tap Musical Recipes (Material vector icons — zero emoji mismatch)
     if (showVibeHeader) {
-        Text("Pick a Vibe", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Pick a Vibe", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Surface(
+                color = if (showLingoGuide) ChColors.Cyan.copy(alpha = 0.22f) else ChColors.SurfaceHigh,
+                border = BorderStroke(1.dp, if (showLingoGuide) ChColors.Cyan else ChColors.Border),
+                shape = RoundedCornerShape(999.dp),
+                onClick = { showLingoGuide = !showLingoGuide },
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Rounded.HelpOutline, contentDescription = "Note Guide", tint = ChColors.Cyan, modifier = Modifier.size(13.dp))
+                    Text(if (showLingoGuide) "Hide Guide" else "Note Guide", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ChColors.Cyan)
+                }
+            }
+        }
+    }
+    if (showLingoGuide) {
+        ChartLingoGuideCard(
+            onApplyHopoSolo = {
+                CHART_RECIPES.firstOrNull { it.id == "hopo_solo" }?.let { onChange(it.applyTo(controls)) }
+                showLingoGuide = false
+            }
+        )
     }
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1643,6 +1724,8 @@ fun ChartStyleControlsEditor(
             val sel = controls.recipeId == recipe.id
             val rIcon = when (recipe.id) {
                 "classic" -> Icons.Rounded.MusicNote
+                "hopo_solo" -> Icons.Rounded.TrendingUp
+                "tap_shred" -> Icons.Rounded.AutoAwesome
                 "shred" -> Icons.Rounded.LocalFireDepartment
                 "rhythm" -> Icons.Rounded.Bolt
                 "chill" -> Icons.Rounded.Spa
@@ -1773,9 +1856,52 @@ fun ChartStyleControlsEditor(
                         label = "Fret Travel",
                         leftEnd = "Stay in Position",
                         rightEnd = "Wide Neck Jumps",
-                        hint = "How far your hand moves between Green and Orange.",
+                        hint = "How far your hand climbs or drops between Green and Orange.",
                         value = controls.movement,
                     ) { onChange(controls.copy(movement = it, recipeId = "custom")) }
+
+                    // Follow Strength (Fretformer 3 Guidance Scale / CFG)
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            val gsText = if (controls.guidanceScale == null) "Auto" else "${formatOneDec(controls.guidanceScale)} / 8"
+                            Text("Follow Strength: $gsText", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Surface(
+                                color = if (controls.guidanceScale == null) Color(0xFF38BDF8).copy(alpha = 0.2f) else Color.Transparent,
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, if (controls.guidanceScale == null) Color(0xFF38BDF8) else Color(0xFF334155)),
+                                onClick = { onChange(controls.copy(guidanceScale = if (controls.guidanceScale == null) 4.5f else null, recipeId = "custom")) },
+                            ) {
+                                Text(
+                                    if (controls.guidanceScale == null) "AUTO" else "CUSTOM",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (controls.guidanceScale == null) Color(0xFF38BDF8) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            "How strictly Fretformer 3 obeys your sliders. Crank to 4.5–6.0 for progressive HOPO or tap solos!",
+                            fontSize = 10.sp,
+                            color = Color(0xFF94A3B8),
+                        )
+                        if (controls.guidanceScale != null) {
+                            Slider(
+                                value = controls.guidanceScale,
+                                onValueChange = { raw ->
+                                    val snapped = ((raw * 2f).roundToInt() / 2f).coerceIn(1f, 8f)
+                                    onChange(controls.copy(guidanceScale = snapped, recipeId = "custom"))
+                                },
+                                valueRange = 1f..8f,
+                                steps = 13,
+                                modifier = Modifier.fillMaxWidth().height(26.dp),
+                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Subtle / Natural", fontSize = 10.sp, color = Color(0xFF64748B))
+                                Text("Strict Style Match", fontSize = 10.sp, color = Color(0xFF64748B))
+                            }
+                        }
+                    }
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         FilterChip(
@@ -1886,6 +2012,126 @@ fun DescriptiveKnobSlider(
                 Text(leftEnd, fontSize = 10.sp, color = Color(0xFF64748B))
                 Text(rightEnd, fontSize = 10.sp, color = Color(0xFF64748B))
             }
+        }
+    }
+}
+
+@Composable
+fun ChartLingoGuideCard(onApplyHopoSolo: () -> Unit) {
+    Surface(
+        color = Color(0xFF111827),
+        border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Rounded.AutoStories, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(15.dp))
+                    Text("VISUAL NOTE GUIDE", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.8.sp, color = ChColors.Cyan)
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MiniNoteIllustration("Strum", "Hold & strum", "strum", Modifier.weight(1f))
+                MiniNoteIllustration("HOPO", "Smooth run", "hopo", Modifier.weight(1f))
+                MiniNoteIllustration("Tap", "2-hand glow", "tap", Modifier.weight(1f))
+                MiniNoteIllustration("Chord", "2-3 linked", "chord", Modifier.weight(1f))
+            }
+            Surface(
+                color = ChColors.Purple.copy(alpha = 0.20f),
+                border = BorderStroke(1.dp, ChColors.PurpleBright.copy(alpha = 0.55f)),
+                shape = RoundedCornerShape(9.dp),
+                onClick = onApplyHopoSolo,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Icon(Icons.Rounded.TrendingUp, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(18.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Tip: Progressive HOPO Solos", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
+                        Text("Tap to apply: HOPOs 6 · Travel 5 · Chords 0 · Follow 5.0", fontSize = 9.5.sp, color = Color(0xFFCBD5E1))
+                    }
+                    Text("USE", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.Green)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniNoteIllustration(
+    title: String,
+    subtitle: String,
+    kind: String,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = Color(0xFF0B0F1A),
+        border = BorderStroke(1.dp, Color(0xFF232B3D)),
+        shape = RoundedCornerShape(9.dp),
+        modifier = modifier,
+    ) {
+        Column(
+            Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Canvas(Modifier.fillMaxWidth().height(38.dp)) {
+                val w = size.width
+                val h = size.height
+                val cy = h * 0.54f
+                val cx = w * 0.5f
+
+                // Mini lane lines
+                for (i in 1..2) {
+                    val lx = w * (i / 3f)
+                    drawLine(Color.White.copy(alpha = 0.08f), Offset(lx, 2f), Offset(lx, h - 2f), strokeWidth = 1f)
+                }
+
+                when (kind) {
+                    "strum" -> {
+                        val rx = 12f; val ry = 7f
+                        drawOval(Color(0xFF22C55E), Offset(cx - rx, cy - ry), Size(rx * 2f, ry * 2f))
+                        drawOval(Color.White.copy(alpha = 0.5f), Offset(cx - rx * 0.5f, cy - ry * 0.6f), Size(rx, ry * 0.5f))
+                    }
+                    "hopo" -> {
+                        // Progressive ascending white-core HOPO run!
+                        val pts = listOf(
+                            Triple(w * 0.25f, h * 0.72f, Color(0xFF22C55E)),
+                            Triple(w * 0.50f, h * 0.50f, Color(0xFFEAB308)),
+                            Triple(w * 0.75f, h * 0.28f, Color(0xFF3B82F6)),
+                        )
+                        drawLine(Color.White.copy(alpha = 0.28f), Offset(pts[0].first, pts[0].second), Offset(pts[2].first, pts[2].second), strokeWidth = 2f, cap = StrokeCap.Round)
+                        for ((px, py, col) in pts) {
+                            val rx = 9f; val ry = 5.5f
+                            drawOval(col, Offset(px - rx, py - ry), Size(rx * 2f, ry * 2f))
+                            drawOval(Color.White, Offset(px - rx * 0.55f, py - ry * 0.55f), Size(rx * 1.1f, ry * 1.1f))
+                        }
+                    }
+                    "tap" -> {
+                        val rx = 12.5f; val ry = 7.5f
+                        drawOval(Color(0xFF38BDF8).copy(alpha = 0.3f), Offset(cx - rx * 1.3f, cy - ry * 1.3f), Size(rx * 2.6f, ry * 2.6f))
+                        drawOval(Color(0xFFF97316), Offset(cx - rx, cy - ry), Size(rx * 2f, ry * 2f))
+                        drawOval(Color(0xFF0B0E14), Offset(cx - rx * 0.58f, cy - ry * 0.58f), Size(rx * 1.16f, ry * 1.16f))
+                        drawOval(Color(0xFF38BDF8), Offset(cx - rx * 0.72f, cy - ry * 0.72f), Size(rx * 1.44f, ry * 1.44f), style = Stroke(width = 2.2f))
+                    }
+                    else -> {
+                        // Linked 2-note chord
+                        val x1 = w * 0.32f; val x2 = w * 0.68f
+                        drawLine(Color.White.copy(alpha = 0.65f), Offset(x1, cy), Offset(x2, cy), strokeWidth = 4f, cap = StrokeCap.Round)
+                        for ((px, col) in listOf(x1 to Color(0xFFEF4444), x2 to Color(0xFF3B82F6))) {
+                            val rx = 10f; val ry = 6f
+                            drawOval(col, Offset(px - rx, cy - ry), Size(rx * 2f, ry * 2f))
+                            drawOval(Color.White.copy(alpha = 0.55f), Offset(px - rx * 0.45f, cy - ry * 0.55f), Size(rx * 0.9f, ry * 0.5f))
+                        }
+                    }
+                }
+            }
+            Text(title, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1)
+            Text(subtitle, fontSize = 8.sp, color = ChColors.Muted, maxLines = 1)
         }
     }
 }

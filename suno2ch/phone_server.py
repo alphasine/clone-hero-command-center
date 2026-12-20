@@ -160,6 +160,16 @@ def _parse_gen_options(raw: dict[str, Any]) -> dict[str, Any]:
     else:
         seed_val = seed_raw
 
+    def _guidance(v: Any) -> str:
+        s = str(v if v is not None else "auto").strip().lower()
+        if not s or s == "auto":
+            return "auto"
+        try:
+            f = max(1.0, min(8.0, float(s)))
+            return f"{round(f * 2.0) / 2.0:.1f}"
+        except Exception:
+            return "auto"
+
     return {
         "presetId": preset,
         "nps": _nps(raw.get("nps")),
@@ -167,6 +177,7 @@ def _parse_gen_options(raw: dict[str, Any]) -> dict[str, Any]:
         "knobHopos": _knob(raw.get("hopos") if "hopos" in raw else raw.get("knobHopos")),
         "knobTaps": _knob(raw.get("taps") if "taps" in raw else raw.get("knobTaps")),
         "knobMovement": _knob(raw.get("movement") if "movement" in raw else raw.get("knobMovement")),
+        "guidanceScale": _guidance(raw.get("guidance_scale") if "guidance_scale" in raw else raw.get("guidanceScale")),
         "forceSolo": _bool(raw.get("force_solo") if "force_solo" in raw else raw.get("forceSolo"), False),
         "solos": _bool(raw.get("solos"), True),
         "seedMode": seed_mode,
@@ -620,10 +631,16 @@ async def api_song_inpaint(folder: str, request: Request) -> JSONResponse:
         region_ms = [tl.tick_to_ms(start_tick), tl.tick_to_ms(end_tick)]
 
     gen_options = _parse_gen_options(body)
+    tries_raw = body.get("tries", 2)
+    try:
+        tries_val = max(1, min(4, int(tries_raw)))
+    except Exception:
+        tries_val = 2
     inpaint_spec = {
         "part": part,
         "difficulty": diff,
         "regions": [{"startTick": start_tick, "endTick": end_tick}],
+        "tries": tries_val,
     }
     job_id = _create_job(f"Queued section regen for {folder}...")
 
@@ -729,6 +746,7 @@ async def api_chart(
     hopos: str = Form(default="auto"),
     taps: str = Form(default="auto"),
     movement: str = Form(default="auto"),
+    guidance_scale: str = Form(default="auto"),
     force_solo: str = Form(default="false"),
     solos: str = Form(default="true"),
     seed_mode: str = Form(default="random"),
@@ -743,6 +761,7 @@ async def api_chart(
         "hopos": hopos,
         "taps": taps,
         "movement": movement,
+        "guidance_scale": guidance_scale,
         "force_solo": force_solo,
         "solos": solos,
         "seed_mode": seed_mode,
