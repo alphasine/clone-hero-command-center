@@ -1247,8 +1247,13 @@ def write_song_ini(
     expert_nps: float,
     charter_label: str = "Suno2CH v3 (Fretformer 3)",
     loading_phrase: str = "Charted by Suno2CH v3 · Fretformer 3 (5-fret Guitar Hero · Auto Density)",
+    parts: Optional[list[str]] = None,
 ) -> None:
+    part_set = {p.lower() for p in (parts or ["guitar"])}
     diff_guitar = max(1, min(6, int(round(expert_nps * 1.15))))
+    diff_bass = 3 if "bass" in part_set else -1
+    diff_drums = 3 if "drums" in part_set else -1
+    diff_vocals = 3 if "vocals" in part_set else -1
     ini = [
         "[song]",
         f"name = {meta.title}",
@@ -1258,16 +1263,169 @@ def write_song_ini(
         f"year = {meta.year}",
         f"charter = {charter_label}",
         f"diff_guitar = {diff_guitar}",
-        "diff_bass = -1",
-        "diff_drums = -1",
+        f"diff_bass = {diff_bass}",
+        f"diff_drums = {diff_drums}",
         "diff_keys = -1",
-        "diff_vocals = -1",
+        f"diff_vocals = {diff_vocals}",
+    ]
+    if "drums" in part_set:
+        ini.append("pro_drums = True")
+    ini.extend([
         f"song_length = {int(round(duration_sec * 1000))}",
         f"preview_start_time = {preview_start_ms}",
         "icon = suno2ch",
         f"loading_phrase = {loading_phrase}",
-    ]
+    ])
     dest.write_text("\n".join(ini) + "\n", encoding="utf-8")
+
+
+AUTOCHART_PART_FOLDERS = {
+    "guitar": ("fretformer-3-guitar", "f3-guitar-1", 675),
+    "bass": ("fretformer-3-bass", "f3-bass-1", 568),
+    "drums": ("fretformer-3-drums", "f3-drums-1", 644),
+    "vocals": ("vocals-small", "vocals-0.6b-1", 1270),
+}
+SHARED_F3_MODEL_FOLDERS = ("melsplit-1", "mel-80-1", "md-beat-1")
+
+
+def _autochart_paths() -> tuple[Path, Path, Path]:
+    base = Path(__file__).resolve().parent
+    models_dir = Path(os.environ.get("SUNO2CH_AUTOCHART_MODELS", str(base / "autochart_models")))
+    cache_dir = Path(os.environ.get("SUNO2CH_AUTOCHART_CACHE", str(base / "autochart_cache")))
+    return base, models_dir, cache_dir
+
+
+def list_autochart_models() -> dict:
+    """Fast local check for installed Fretformer 3 instrument packs."""
+    _, models_dir, _ = _autochart_paths()
+    shared_ready = all((models_dir / f / "manifest.json").is_file() for f in SHARED_F3_MODEL_FOLDERS)
+    parts: dict[str, dict] = {}
+    for part_name, (pack_id, folder, approx_mb) in AUTOCHART_PART_FOLDERS.items():
+        installed = (models_dir / folder / "manifest.json").is_file() or (
+            part_name == "guitar" and (models_dir / "manifest.json").is_file()
+        )
+        parts[part_name] = {
+            "pack_id": pack_id,
+            "folder": folder,
+            "installed": installed,
+            "ready": bool(installed and shared_ready),
+            "size_mb": approx_mb,
+        }
+    return {
+        "ok": True,
+        "autochart_ready": autochart_available(),
+        "shared_ready": shared_ready,
+        "models_dir": str(models_dir),
+        "parts": parts,
+    }
+
+
+def install_autochart_pack(
+    pack_id: str,
+    progress_cb: Optional[Callable[[str, int, str], None]] = None,
+) -> dict:
+    base, models_dir, cache_dir = _autochart_paths()
+    node_bin = _find_node_bin()
+    if not node_bin:
+        raise RuntimeError("Node.js not found for Autochart v3")
+    runner = base / "autochart_runner.cjs"
+    hw = os.environ.get("SUNO2CH_AUTOCHART_HW", "auto")
+    cmd = [
+        node_bin,
+        str(runner),
+        "--install-only",
+        "--pack", pack_id,
+        "--models", str(models_dir),
+        "--cache", str(cache_dir),
+        "--hardware", hw,
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    result_obj = None
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("PROGRESS_JSON:") and progress_cb:
+            try:
+                ev = json.loads(line[len("PROGRESS_JSON:"):])
+                progress_cb(ev.get("stage", "installing"), int(ev.get("pct", 10)), ev.get("message", f"Installing {pack_id}..."))
+            except Exception:
+                pass
+        elif line.startswith("RESULT_JSON:"):
+            result_obj = json.loads(line[len("RESULT_JSON:"):])
+    stderr_txt = proc.stderr.read() if proc.stderr else ""
+    rc = proc.wait()
+    if rc != 0 or not result_obj or not result_obj.get("ok"):
+        raise RuntimeError(f"Model pack install failed (rc={rc}): {stderr_txt[-400:]}")
+    return result_obj
+
+
+def resolve_mix_audio_for_song(song_dir: Path) -> Path:
+    """Return a single full-mix audio file for preview/reroll/inpaint, mixing legacy v2 stems if needed."""
+    song_ogg = song_dir / "song.ogg"
+    guitar_ogg = song_dir / "guitar.ogg"
+    if song_ogg.is_file() and guitar_ogg.is_file():
+        mix_ogg = song_dir / ".preview_mix.ogg"
+        if (
+            not mix_ogg.is_file()
+            or mix_ogg.stat().st_mtime < max(song_ogg.stat().st_mtime, guitar_ogg.stat().st_mtime)
+        ):
+            tmp_mix = song_dir / ".preview_mix.tmp.ogg"
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(song_ogg),
+                "-i", str(guitar_ogg),
+                "-filter_complex", "amix=inputs=2:duration=longest:dropout_transition=0:normalize=0",
+                "-c:a", "libvorbis", "-q:a", "5",
+                str(tmp_mix),
+            ]
+            subprocess.run(cmd, check=True)
+            os.replace(tmp_mix, mix_ogg)
+        return mix_ogg
+    if song_ogg.is_file():
+        return song_ogg
+    if guitar_ogg.is_file():
+        return guitar_ogg
+    raise FileNotFoundError(f"No audio file found in {song_dir}")
+
+
+def _read_song_meta_from_ini(song_dir: Path) -> tuple[SongMeta, float]:
+    import configparser
+    ini_p = song_dir / "song.ini"
+    cfg = configparser.ConfigParser(interpolation=None)
+    s: dict = {}
+    if ini_p.is_file():
+        try:
+            cfg.read(ini_p, encoding="utf-8")
+            if "song" in cfg:
+                s = dict(cfg["song"])
+        except Exception:
+            pass
+    meta = SongMeta(
+        title=s.get("name", song_dir.name),
+        artist=s.get("artist", "Suno2CH"),
+        album=s.get("album", "Suno Originals"),
+        genre=s.get("genre", "Suno Original"),
+        year=s.get("year", "2026"),
+    )
+    dur_sec = float(s.get("song_length", "0") or 0) / 1000.0
+    return meta, dur_sec
+
+
+def _save_chart_meta(song_dir: Path, payload: dict) -> None:
+    try:
+        meta_path = song_dir / ".chart_meta.json"
+        tmp_path = song_dir / ".chart_meta.tmp.json"
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, meta_path)
+    except Exception:
+        pass
 
 
 def _find_node_bin() -> Optional[str]:
@@ -1320,24 +1478,24 @@ def _rewrite_chart_song_header(chart_path: Path, meta: SongMeta, has_guitar_ogg:
 
 
 def _run_autochart_v3(
-    mix_wav: Path,
+    mix_audio: Path,
     out_chart: Path,
     meta: SongMeta,
     report: Callable[[str, int, str], None],
+    gen_options: Optional[dict] = None,
 ) -> dict:
-    base = Path(__file__).resolve().parent
+    base, models_dir, cache_dir = _autochart_paths()
     node_bin = _find_node_bin()
     if not node_bin:
         raise RuntimeError("Node.js not found for Autochart v3")
     runner = base / "autochart_runner.cjs"
-    models_dir = Path(os.environ.get("SUNO2CH_AUTOCHART_MODELS", str(base / "autochart_models")))
-    cache_dir = Path(os.environ.get("SUNO2CH_AUTOCHART_CACHE", str(base / "autochart_cache")))
     hw = os.environ.get("SUNO2CH_AUTOCHART_HW", "auto")
 
+    opts_file: Optional[Path] = None
     cmd = [
         node_bin,
         str(runner),
-        "--audio", str(mix_wav),
+        "--audio", str(mix_audio),
         "--out", str(out_chart),
         "--models", str(models_dir),
         "--cache", str(cache_dir),
@@ -1345,31 +1503,220 @@ def _run_autochart_v3(
         "--title", meta.title,
         "--artist", meta.artist,
     ]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    result_obj = None
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        line = line.strip()
-        if line.startswith("PROGRESS_JSON:"):
+    if gen_options:
+        fd, opts_path_str = tempfile.mkstemp(prefix="suno2ch_opts_", suffix=".json")
+        opts_file = Path(opts_path_str)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(gen_options, f)
+        cmd.extend(["--options-json", str(opts_file)])
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        result_obj = None
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith("PROGRESS_JSON:"):
+                try:
+                    ev = json.loads(line[len("PROGRESS_JSON:"):])
+                    report(ev.get("stage", "transcribing"), int(ev.get("pct", 50)), ev.get("message", "Fretformer 3..."))
+                except Exception:
+                    pass
+            elif line.startswith("RESULT_JSON:"):
+                result_obj = json.loads(line[len("RESULT_JSON:"):])
+        stderr_txt = proc.stderr.read() if proc.stderr else ""
+        rc = proc.wait()
+        if rc != 0 or not result_obj or not result_obj.get("ok"):
+            raise RuntimeError(f"Autochart v3 failed (rc={rc}): {stderr_txt[-400:]}")
+        return result_obj
+    finally:
+        if opts_file and opts_file.exists():
             try:
-                ev = json.loads(line[len("PROGRESS_JSON:"):])
-                report(ev.get("stage", "transcribing"), int(ev.get("pct", 50)), ev.get("message", "Fretformer 3..."))
+                opts_file.unlink()
             except Exception:
                 pass
-        elif line.startswith("RESULT_JSON:"):
-            result_obj = json.loads(line[len("RESULT_JSON:"):])
-    stderr_txt = proc.stderr.read() if proc.stderr else ""
-    rc = proc.wait()
-    if rc != 0 or not result_obj or not result_obj.get("ok"):
-        raise RuntimeError(f"Autochart v3 failed (rc={rc}): {stderr_txt[-400:]}")
-    return result_obj
+
+
+def update_song_ini_for_chart(song_dir: Path, chart_path: Path) -> None:
+    """Keep song.ini diff_*/pro_drums keys aligned with the active notes.chart."""
+    meta, dur_sec = _read_song_meta_from_ini(song_dir)
+    if dur_sec <= 0.0:
+        try:
+            audio_path = resolve_mix_audio_for_song(song_dir)
+            info = sf.info(str(audio_path))
+            dur_sec = float(info.frames) / float(info.samplerate)
+        except Exception:
+            dur_sec = 180.0
+    txt = chart_path.read_text(encoding="utf-8-sig", errors="ignore")
+    parts = ["guitar"]
+    if "[ExpertDoubleBass]" in txt or "[HardDoubleBass]" in txt:
+        parts.append("bass")
+    if "[ExpertDrums]" in txt or "[HardDrums]" in txt:
+        parts.append("drums")
+    if 'E "lyric ' in txt or "E lyric " in txt:
+        parts.append("vocals")
+    m_exp = re.search(r"\[ExpertSingle\]\s*\{([\s\S]*?)\}", txt)
+    exp_ticks = set(re.findall(r"^\s*(\d+)\s*=\s*N\s+[0-4]\s+", m_exp.group(1), re.M)) if m_exp else set()
+    expert_nps = len(exp_ticks) / max(1.0, dur_sec)
+    preview_ms = int(round(min(max(15.0, dur_sec * 0.28), max(15.0, dur_sec - 25.0)) * 1000))
+    write_song_ini(song_dir / "song.ini", meta, dur_sec, preview_ms, expert_nps, parts=parts)
+
+
+def reroll_existing_song(
+    song_dir: Path,
+    gen_options: Optional[dict] = None,
+    progress_cb: Optional[Callable[[str, int, str], None]] = None,
+    out_chart_path: Optional[Path] = None,
+) -> dict:
+    """Re-chart an existing song folder using cached stems/beats and new Fretformer 3 options.
+    When out_chart_path is provided (draft mode), live notes.chart/song.ini are left untouched."""
+    if not autochart_available():
+        raise RuntimeError("Fretformer 3 runtime is not available on this PC.")
+    t_start = time.time()
+
+    def report(stage: str, pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(stage, pct, msg)
+
+    meta, dur_sec = _read_song_meta_from_ini(song_dir)
+    audio_path = resolve_mix_audio_for_song(song_dir)
+    if dur_sec <= 0.0:
+        try:
+            info = sf.info(str(audio_path))
+            dur_sec = float(info.frames) / float(info.samplerate)
+        except Exception:
+            dur_sec = 180.0
+
+    opts = dict(gen_options or {})
+    if opts.get("seedMode") != "fixed" and not opts.get("seed"):
+        opts["seedMode"] = "random"
+
+    dest_chart = out_chart_path if out_chart_path is not None else (song_dir / "notes.chart")
+    tmp_chart = dest_chart.parent / f".reroll_{os.getpid()}.notes.chart"
+    tmp_chart.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        report("transcribing", 12, f"Re-rolling '{meta.title}' with Fretformer 3...")
+        ac_res = _run_autochart_v3(audio_path, tmp_chart, meta, report, gen_options=opts)
+        has_gtr = (song_dir / "guitar.ogg").is_file()
+        _rewrite_chart_song_header(tmp_chart, meta, has_guitar_ogg=has_gtr)
+        os.replace(tmp_chart, dest_chart)
+    finally:
+        if tmp_chart.exists():
+            try:
+                tmp_chart.unlink()
+            except Exception:
+                pass
+
+    parts = ac_res.get("parts") or ["guitar"]
+    if out_chart_path is None:
+        expert_events = int(ac_res.get("counts", {}).get("ExpertSingle", 0))
+        expert_nps = expert_events / max(1.0, dur_sec)
+        preview_ms = int(round(min(max(15.0, dur_sec * 0.28), max(15.0, dur_sec - 25.0)) * 1000))
+        write_song_ini(
+            song_dir / "song.ini",
+            meta,
+            dur_sec,
+            preview_ms,
+            expert_nps,
+            parts=parts,
+        )
+        _save_chart_meta(song_dir, {
+            "controls": {k: v for k, v in opts.items() if k != "inpaint"},
+            "used_seed": ac_res.get("usedSeed"),
+            "preset_id": ac_res.get("presetId", opts.get("presetId", "standard")),
+            "parts": parts,
+            "updated_at": time.time(),
+        })
+    elapsed = round(time.time() - t_start, 2)
+    report("done", 100, f"Draft ready for '{meta.title}' in {elapsed}s!" if out_chart_path else f"Re-rolled '{meta.title}' in {elapsed}s!")
+    return {
+        "ok": True,
+        "mode": "reroll",
+        "draft": out_chart_path is not None,
+        "engine": "suno2ch_v3_fretformer3",
+        "song_dir": str(song_dir),
+        "folder_name": song_dir.name,
+        "title": meta.title,
+        "artist": meta.artist,
+        "bpm": ac_res.get("bpm", 120.0),
+        "duration_sec": round(dur_sec, 2),
+        "counts": ac_res.get("counts", {}),
+        "parts": parts,
+        "used_seed": ac_res.get("usedSeed"),
+        "chart_path": str(dest_chart),
+        "elapsed_sec": elapsed,
+    }
+
+
+def inpaint_existing_song(
+    song_dir: Path,
+    inpaint_spec: dict,
+    gen_options: Optional[dict] = None,
+    progress_cb: Optional[Callable[[str, int, str], None]] = None,
+    out_chart_path: Optional[Path] = None,
+) -> dict:
+    """Regenerate selected bar/tick regions of an existing song's notes.chart.
+    When out_chart_path is provided (draft mode), live notes.chart is left untouched."""
+    if not autochart_available():
+        raise RuntimeError("Fretformer 3 runtime is not available on this PC.")
+    t_start = time.time()
+
+    def report(stage: str, pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(stage, pct, msg)
+
+    src_chart = song_dir / "notes.chart"
+    if not src_chart.is_file():
+        raise FileNotFoundError(f"notes.chart not found in {song_dir}")
+    meta, dur_sec = _read_song_meta_from_ini(song_dir)
+    audio_path = resolve_mix_audio_for_song(song_dir)
+
+    opts = dict(gen_options or {})
+    opts["inpaint"] = {
+        **inpaint_spec,
+        "chartPath": str(src_chart),
+    }
+
+    dest_chart = out_chart_path if out_chart_path is not None else src_chart
+    tmp_chart = dest_chart.parent / f".inpaint_{os.getpid()}.notes.chart"
+    tmp_chart.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        report("inpainting", 12, f"Regenerating bars in '{meta.title}'...")
+        ac_res = _run_autochart_v3(audio_path, tmp_chart, meta, report, gen_options=opts)
+        has_gtr = (song_dir / "guitar.ogg").is_file()
+        _rewrite_chart_song_header(tmp_chart, meta, has_guitar_ogg=has_gtr)
+        os.replace(tmp_chart, dest_chart)
+    finally:
+        if tmp_chart.exists():
+            try:
+                tmp_chart.unlink()
+            except Exception:
+                pass
+
+    elapsed = round(time.time() - t_start, 2)
+    report("done", 100, f"Draft ready ({', '.join(ac_res.get('updatedSections', []))}) in {elapsed}s!")
+    return {
+        "ok": True,
+        "mode": "inpaint",
+        "draft": out_chart_path is not None,
+        "engine": "suno2ch_v3_fretformer3",
+        "song_dir": str(song_dir),
+        "folder_name": song_dir.name,
+        "title": meta.title,
+        "artist": meta.artist,
+        "duration_sec": round(dur_sec, 2),
+        "updated_sections": ac_res.get("updatedSections", []),
+        "used_seed": ac_res.get("usedSeed"),
+        "chart_path": str(dest_chart),
+        "elapsed_sec": elapsed,
+    }
 
 
 def chart_song(
@@ -1383,6 +1730,7 @@ def chart_song(
     progress_cb: Optional[Callable[[str, int, str], None]] = None,
     cached_stems_dir: Optional[Path] = None,
     engine: str = "auto",
+    gen_options: Optional[dict] = None,
 ) -> dict:
     t_start = time.time()
 
@@ -1431,9 +1779,15 @@ def chart_song(
 
         use_autochart = (engine in ("auto", "autochart", "v3")) and autochart_available() and cached_stems_dir is None
         if use_autochart:
+            report("packaging", 17, "Encoding persistent studio song.ogg for cache reuse...")
+            song_ogg = song_dir / "song.ogg"
+            tmp_ogg = work / "song.ogg"
+            encode_ogg(mix_wav, tmp_ogg, quality=6)
+            shutil.copy2(tmp_ogg, song_ogg)
+
             report("separating", 18, "Running Fretformer 3 (Melsplit + Diffusion Beats + 4 Difficulties)...")
             try:
-                ac_res = _run_autochart_v3(mix_wav, song_dir / "notes.chart", meta, report)
+                ac_res = _run_autochart_v3(song_ogg, song_dir / "notes.chart", meta, report, gen_options=gen_options)
             except Exception:
                 if not song_dir_existed and song_dir.exists():
                     shutil.rmtree(song_dir, ignore_errors=True)
@@ -1441,16 +1795,22 @@ def chart_song(
             _rewrite_chart_song_header(song_dir / "notes.chart", meta, has_guitar_ogg=False)
             info = sf.info(str(mix_wav))
             duration_sec = float(info.frames) / float(info.samplerate)
+            parts = ac_res.get("parts") or ["guitar"]
             expert_events = int(ac_res.get("counts", {}).get("ExpertSingle", 0))
             expert_nps = expert_events / max(1.0, duration_sec)
             preview_ms = int(round(min(max(15.0, duration_sec * 0.28), max(15.0, duration_sec - 25.0)) * 1000))
-            write_song_ini(song_dir / "song.ini", meta, duration_sec, preview_ms, expert_nps)
-            report("packaging", 97, "Encoding studio song.ogg & finalizing package...")
-            encode_ogg(mix_wav, song_dir / "song.ogg", quality=6)
+            write_song_ini(song_dir / "song.ini", meta, duration_sec, preview_ms, expert_nps, parts=parts)
             stale_gtr = song_dir / "guitar.ogg"
             if stale_gtr.exists():
                 stale_gtr.unlink()
             has_cover = save_square_album_art(cover_src, song_dir / "album.png") or (song_dir / "album.png").exists()
+            _save_chart_meta(song_dir, {
+                "controls": {k: v for k, v in (gen_options or {}).items() if k != "inpaint"},
+                "used_seed": ac_res.get("usedSeed"),
+                "preset_id": ac_res.get("presetId", (gen_options or {}).get("presetId", "standard")),
+                "parts": parts,
+                "updated_at": time.time(),
+            })
             elapsed = round(time.time() - t_start, 2)
             report("done", 100, f"Charted '{meta.title}' with Fretformer 3 in {elapsed}s!")
             return {
@@ -1461,12 +1821,14 @@ def chart_song(
                 "title": meta.title,
                 "artist": meta.artist,
                 "album": meta.album,
-                "density": "auto",
+                "density": (gen_options or {}).get("presetId", "auto"),
                 "bpm": ac_res.get("bpm", 120.0),
                 "duration_sec": round(duration_sec, 2),
                 "device": ac_res.get("device", "auto"),
                 "has_cover": has_cover,
                 "counts": ac_res.get("counts", {}),
+                "parts": parts,
+                "used_seed": ac_res.get("usedSeed"),
                 "elapsed_sec": elapsed,
             }
 

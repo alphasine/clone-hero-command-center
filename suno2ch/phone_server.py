@@ -23,7 +23,9 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+import chart_inspector
 import suno2ch
+import takes_store
 import validate_chart
 
 # Under pythonw.exe on Windows sys.stdout/sys.stderr are None; uvicorn logging calls
@@ -90,6 +92,105 @@ def _update_job(job_id: str, **kwargs: Any) -> None:
             _jobs[job_id]["updated_at"] = time.time()
 
 
+def _detect_available_parts(chart_p: Path) -> list[str]:
+    parts = ["guitar"]
+    try:
+        txt = chart_p.read_text(encoding="utf-8-sig", errors="ignore")
+        if "[ExpertDoubleBass]" in txt or "[HardDoubleBass]" in txt:
+            parts.append("bass")
+        if "[ExpertDrums]" in txt or "[HardDrums]" in txt:
+            parts.append("drums")
+        if 'E "lyric ' in txt or "E lyric " in txt:
+            parts.append("vocals")
+    except Exception:
+        pass
+    return parts
+
+
+def _parse_gen_options(raw: dict[str, Any]) -> dict[str, Any]:
+    preset = str(raw.get("preset") or raw.get("presetId") or "standard").strip().lower()
+    if preset not in ("tight", "standard", "wild"):
+        preset = "standard"
+
+    def _knob(v: Any) -> str:
+        s = str(v if v is not None else "auto").strip().lower()
+        if not s or s == "auto":
+            return "auto"
+        try:
+            return str(max(0, min(6, int(float(s)))))
+        except ValueError:
+            return "auto"
+
+    def _nps(v: Any) -> str:
+        s = str(v if v is not None else "auto").strip().lower()
+        if not s or s == "auto":
+            return "auto"
+        try:
+            val = max(1.0, min(12.0, float(s)))
+            return str(round(val * 2.0) / 2.0)
+        except ValueError:
+            return "auto"
+
+    def _bool(v: Any, default: bool) -> bool:
+        if isinstance(v, bool):
+            return v
+        s = str(v if v is not None else "").strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+        return default
+
+    raw_parts = raw.get("parts") or "guitar"
+    if isinstance(raw_parts, list):
+        p_list = [str(p).strip().lower() for p in raw_parts]
+    else:
+        p_list = [p.strip().lower() for p in str(raw_parts).split(",")]
+    valid_parts = [p for p in ("guitar", "bass", "drums", "vocals") if p in p_list] or ["guitar"]
+    if "guitar" not in valid_parts:
+        valid_parts.insert(0, "guitar")
+
+    seed_raw = str(raw.get("seed") or "").strip()
+    seed_mode = str(raw.get("seed_mode") or raw.get("seedMode") or ("fixed" if seed_raw else "random")).strip().lower()
+    if seed_mode != "fixed" or not seed_raw.isdigit():
+        seed_mode = "random"
+        seed_val = ""
+    else:
+        seed_val = seed_raw
+
+    return {
+        "presetId": preset,
+        "nps": _nps(raw.get("nps")),
+        "knobChords": _knob(raw.get("chords") if "chords" in raw else raw.get("knobChords")),
+        "knobHopos": _knob(raw.get("hopos") if "hopos" in raw else raw.get("knobHopos")),
+        "knobTaps": _knob(raw.get("taps") if "taps" in raw else raw.get("knobTaps")),
+        "knobMovement": _knob(raw.get("movement") if "movement" in raw else raw.get("knobMovement")),
+        "forceSolo": _bool(raw.get("force_solo") if "force_solo" in raw else raw.get("forceSolo"), False),
+        "solos": _bool(raw.get("solos"), True),
+        "seedMode": seed_mode,
+        "seed": seed_val,
+        "parts": valid_parts,
+    }
+
+
+def _create_job(initial_msg: str = "Queued...") -> str:
+    job_id = uuid.uuid4().hex[:10]
+    with _jobs_lock:
+        if len(_jobs) >= MAX_JOBS_RETAINED:
+            finished = sorted(
+                ((jid, j.get("updated_at", 0.0)) for jid, j in _jobs.items() if j.get("status") in ("done", "error")),
+                key=lambda item: item[1],
+            )
+            for jid, _ in finished[: max(1, len(_jobs) - MAX_JOBS_RETAINED + 1)]:
+                _jobs.pop(jid, None)
+        _jobs[job_id] = {
+            "job_id": job_id, "status": "queued", "stage": "queued", "pct": 0,
+            "message": initial_msg, "created_at": time.time(), "updated_at": time.time(),
+            "result": None, "error": None,
+        }
+    return job_id
+
+
 def _run_chart_job(
     job_id: str,
     source: str,
@@ -99,6 +200,7 @@ def _run_chart_job(
     album: Optional[str],
     density: str,
     cleanup_file: Optional[Path] = None,
+    gen_options: Optional[dict[str, Any]] = None,
 ) -> None:
     def progress_cb(stage: str, pct: int, msg: str) -> None:
         _update_job(job_id, stage=stage, pct=pct, message=msg)
@@ -118,7 +220,7 @@ def _run_chart_job(
                         _update_job(job_id, stage=st, pct=overall, message=f"[{i}/{n}] {m}")
                     res = suno2ch.chart_song(
                         u, SONGS_DIR, artist_override=artist, album_override=album,
-                        density=density, progress_cb=sub_cb,
+                        density=density, progress_cb=sub_cb, gen_options=gen_options,
                     )
                     res["validation"] = validate_chart.validate_package(Path(res["song_dir"]))
                     try:
@@ -141,6 +243,7 @@ def _run_chart_job(
                     density=density,
                     suno_url_for_meta=suno_url_for_meta,
                     progress_cb=progress_cb,
+                    gen_options=gen_options,
                 )
                 val = validate_chart.validate_package(Path(res["song_dir"]))
                 res["validation"] = val
@@ -193,6 +296,7 @@ def _list_charted_songs() -> list[dict[str, Any]]:
             "diff_guitar": s.get("diff_guitar", "3"),
             "song_length_ms": int(s.get("song_length", "0") or 0),
             "has_cover": (d / "album.png").exists(),
+            "available_parts": _detect_available_parts(chart_p),
             "mtime": d.stat().st_mtime,
         })
     return songs
@@ -229,6 +333,375 @@ def api_song_cover(folder: str):
     return FileResponse(target, media_type="image/png")
 
 
+@app.get("/api/songs/{folder}/audio")
+async def api_song_audio(folder: str):
+    from starlette.concurrency import run_in_threadpool
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    try:
+        target = await run_in_threadpool(suno2ch.resolve_mix_audio_for_song, song_dir)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Audio not found")
+    if not _is_within_dir(target, SONGS_DIR):
+        raise HTTPException(status_code=400, detail="Invalid audio path")
+    return FileResponse(target, media_type="audio/ogg")
+
+
+@app.get("/api/songs/{folder}/chart")
+async def api_song_chart(folder: str, take: Optional[str] = None) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+    song_dir = _safe_song_dir(folder)
+    try:
+        chart_p = takes_store.resolve_take_chart_path(song_dir, take)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Chart/take not found")
+    _, dur_sec = suno2ch._read_song_meta_from_ini(song_dir)
+    dur_ms = int(round(dur_sec * 1000))
+    return await run_in_threadpool(chart_inspector.parse_chart_for_preview, chart_p, dur_ms)
+
+
+@app.get("/api/songs/{folder}/report")
+async def api_song_report(folder: str, take: Optional[str] = None) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    try:
+        chart_p = takes_store.resolve_take_chart_path(song_dir, take)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Take not found")
+    rep = await run_in_threadpool(validate_chart.validate_package, song_dir, chart_p)
+    meta_p = song_dir / ".chart_meta.json"
+    if meta_p.is_file():
+        try:
+            rep["chart_meta"] = json.loads(meta_p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return rep
+
+
+@app.get("/api/songs/{folder}/takes")
+async def api_song_takes(folder: str) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    return await run_in_threadpool(takes_store.list_takes, song_dir)
+
+
+@app.post("/api/songs/{folder}/takes/{take_id}/apply")
+async def api_apply_take(folder: str, take_id: str, request: Request) -> JSONResponse:
+    from starlette.concurrency import run_in_threadpool
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    do_sync = bool(body.get("sync", True)) if isinstance(body, dict) else True
+    try:
+        take = await run_in_threadpool(takes_store.apply_take, song_dir, take_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Take not found")
+    await run_in_threadpool(suno2ch.update_song_ini_for_chart, song_dir, song_dir / "notes.chart")
+    val = await run_in_threadpool(validate_chart.validate_package, song_dir)
+    sync_job_id: Optional[str] = None
+    if do_sync:
+        sync_job_id = _create_job(f"Syncing {folder} to all devices...")
+        def _bg_sync() -> None:
+            try:
+                _update_job(sync_job_id, status="running", stage="syncing", pct=30, message="Syncing to Desktop, MSI & Phone...")
+                sres = sync_song(folder)
+                _update_job(sync_job_id, status="done", stage="done", pct=100, message="Synced to all devices!", sync=sres)
+            except Exception as exc:
+                _update_job(sync_job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
+        threading.Thread(target=_bg_sync, daemon=True).start()
+    return JSONResponse({
+        "ok": True,
+        "active_take_id": take["id"],
+        "take": take,
+        "validation": val,
+        "sync_job_id": sync_job_id,
+    })
+
+
+@app.delete("/api/songs/{folder}/takes/{take_id}")
+async def api_delete_take(folder: str, take_id: str) -> dict[str, Any]:
+    from starlette.concurrency import run_in_threadpool
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    try:
+        return await run_in_threadpool(takes_store.delete_take, song_dir, take_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Take not found")
+
+
+@app.get("/api/models")
+def api_models() -> dict[str, Any]:
+    return suno2ch.list_autochart_models()
+
+
+ALLOWED_MODEL_PACKS = {"fretformer-3-guitar", "fretformer-3-bass", "fretformer-3-drums", "vocals-small"}
+
+
+@app.post("/api/models/install")
+async def api_models_install(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    raw_pack = str(body.get("pack_id") or "").strip()
+    pack_ids = [p.strip() for p in raw_pack.split(",") if p.strip()]
+    if not pack_ids or any(p not in ALLOWED_MODEL_PACKS for p in pack_ids):
+        raise HTTPException(status_code=400, detail=f"Invalid pack_id. Allowed: {sorted(ALLOWED_MODEL_PACKS)}")
+    job_id = _create_job(f"Queued download for {', '.join(pack_ids)}...")
+
+    def worker() -> None:
+        try:
+            with _worker_lock:
+                _update_job(job_id, status="running", stage="installing", pct=5, message=f"Downloading {', '.join(pack_ids)}...")
+                res = suno2ch.install_autochart_pack(
+                    ",".join(pack_ids),
+                    progress_cb=lambda st, p, m: _update_job(job_id, stage=st, pct=p, message=m),
+                )
+                _update_job(job_id, status="done", stage="done", pct=100, message=f"Installed {', '.join(pack_ids)}!", result=res)
+        except Exception as exc:
+            _update_job(job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
+
+    threading.Thread(target=worker, daemon=True).start()
+    return JSONResponse({"ok": True, "job_id": job_id})
+
+
+@app.post("/api/songs/{folder}/reroll")
+async def api_song_reroll(folder: str, request: Request) -> JSONResponse:
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    do_sync = bool(body.get("sync", True))
+    is_draft = bool(body.get("draft", True))
+    label = str(body.get("label") or "").strip()
+    recipe = str(body.get("recipe") or "").strip()
+    gen_options = _parse_gen_options(body)
+    if "seed" not in body and "seed_mode" not in body and "seedMode" not in body:
+        gen_options["seedMode"] = "random"
+        gen_options["seed"] = ""
+    job_id = _create_job(f"Queued re-roll for {folder}...")
+
+    def worker() -> None:
+        tmp_draft: Optional[Path] = None
+        try:
+            with _worker_lock:
+                _update_job(job_id, status="running", stage="starting", pct=5, message=f"Generating draft re-roll for {folder}...")
+                takes_store.ensure_original_take(song_dir)
+                if is_draft:
+                    tdir = song_dir / takes_store.TAKES_DIRNAME
+                    tdir.mkdir(parents=True, exist_ok=True)
+                    tmp_draft = tdir / f".draft_{job_id}.chart"
+                res = suno2ch.reroll_existing_song(
+                    song_dir,
+                    gen_options=gen_options,
+                    progress_cb=lambda st, p, m: _update_job(job_id, stage=st, pct=p, message=m),
+                    out_chart_path=tmp_draft,
+                )
+                if is_draft and tmp_draft is not None:
+                    use_label = label or f"Full Re-roll ({recipe or gen_options.get('presetId', 'standard')})"
+                    take_entry = takes_store.save_draft_take(
+                        song_dir,
+                        tmp_draft,
+                        label=use_label,
+                        kind="reroll",
+                        part="guitar",
+                        difficulty="expert",
+                        seed=res.get("used_seed"),
+                        recipe=recipe or gen_options.get("presetId", ""),
+                        controls=gen_options,
+                    )
+                    res["take_id"] = take_entry["id"]
+                    res["take"] = take_entry
+                    res["draft"] = True
+                    res["validation"] = validate_chart.validate_package(
+                        song_dir, chart_path_override=takes_store.resolve_take_chart_path(song_dir, take_entry["id"])
+                    )
+                    _update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        pct=100,
+                        message=f"Draft ready to compare! ({take_entry['label']})",
+                        result=res,
+                    )
+                else:
+                    res["validation"] = validate_chart.validate_package(song_dir)
+                    if do_sync:
+                        _update_job(job_id, stage="syncing", pct=97, message="Syncing re-rolled chart...")
+                        try:
+                            res["sync"] = sync_song(folder)
+                        except Exception as sync_exc:
+                            res["sync"] = {"error": str(sync_exc)}
+                    _update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        pct=100,
+                        message=f"Re-rolled! ({res['title']} · seed {res.get('used_seed')})",
+                        result=res,
+                        sync=res.get("sync"),
+                    )
+        except Exception as exc:
+            _update_job(job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
+        finally:
+            if tmp_draft is not None and tmp_draft.exists():
+                tmp_draft.unlink(missing_ok=True)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return JSONResponse({"ok": True, "job_id": job_id})
+
+
+@app.post("/api/songs/{folder}/inpaint")
+async def api_song_inpaint(folder: str, request: Request) -> JSONResponse:
+    song_dir = _safe_song_dir(folder)
+    chart_p = song_dir / "notes.chart"
+    if not chart_p.is_file():
+        raise HTTPException(status_code=404, detail="notes.chart not found")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    part = str(body.get("part") or "guitar").strip().lower()
+    if part not in ("guitar", "bass", "drums"):
+        raise HTTPException(status_code=400, detail="part must be guitar, bass, or drums")
+    diff = str(body.get("difficulty") or "expert").strip().lower()
+    if diff not in ("easy", "medium", "hard", "expert", "all"):
+        raise HTTPException(status_code=400, detail="Invalid difficulty")
+    do_sync = bool(body.get("sync", True))
+    is_draft = bool(body.get("draft", True))
+    label = str(body.get("label") or "").strip()
+    recipe = str(body.get("recipe") or "").strip()
+    region_bars = body.get("region_bars") if isinstance(body.get("region_bars"), list) else None
+    region_ms = body.get("region_ms") if isinstance(body.get("region_ms"), list) else None
+
+    if body.get("start_tick") is not None and body.get("end_tick") is not None:
+        start_tick = max(0, int(body["start_tick"]))
+        end_tick = max(start_tick + 192, int(body["end_tick"]))
+    elif body.get("start_ms") is not None and body.get("end_ms") is not None:
+        sections_raw = validate_chart.parse_chart(chart_p)
+        tl = chart_inspector.ChartTimeline.from_sections(sections_raw)
+        _, dur_sec = suno2ch._read_song_meta_from_ini(song_dir)
+        bars = tl.build_bars(max(tl.ms_to_tick(dur_sec * 1000), tl.ms_to_tick(int(body["end_ms"]))))
+        start_tick, end_tick = tl.snap_ms_range_to_bars(int(body["start_ms"]), int(body["end_ms"]), bars)
+    else:
+        raise HTTPException(status_code=400, detail="Provide start_tick/end_tick or start_ms/end_ms")
+
+    if region_ms is None:
+        sections_raw = validate_chart.parse_chart(chart_p)
+        tl = chart_inspector.ChartTimeline.from_sections(sections_raw)
+        region_ms = [tl.tick_to_ms(start_tick), tl.tick_to_ms(end_tick)]
+
+    gen_options = _parse_gen_options(body)
+    inpaint_spec = {
+        "part": part,
+        "difficulty": diff,
+        "regions": [{"startTick": start_tick, "endTick": end_tick}],
+    }
+    job_id = _create_job(f"Queued section regen for {folder}...")
+
+    def worker() -> None:
+        tmp_draft: Optional[Path] = None
+        try:
+            with _worker_lock:
+                _update_job(job_id, status="running", stage="inpainting", pct=5, message=f"Generating draft for {part} section...")
+                takes_store.ensure_original_take(song_dir)
+                if is_draft:
+                    tdir = song_dir / takes_store.TAKES_DIRNAME
+                    tdir.mkdir(parents=True, exist_ok=True)
+                    tmp_draft = tdir / f".draft_{job_id}.chart"
+                res = suno2ch.inpaint_existing_song(
+                    song_dir,
+                    inpaint_spec=inpaint_spec,
+                    gen_options=gen_options,
+                    progress_cb=lambda st, p, m: _update_job(job_id, stage=st, pct=p, message=m),
+                    out_chart_path=tmp_draft,
+                )
+                if is_draft and tmp_draft is not None:
+                    use_label = label or (
+                        f"Bars {region_bars[0]}–{region_bars[1]}" if region_bars and len(region_bars) == 2 else "Section Redo"
+                    )
+                    if recipe:
+                        use_label = f"{use_label} · {recipe.capitalize()}"
+                    take_entry = takes_store.save_draft_take(
+                        song_dir,
+                        tmp_draft,
+                        label=use_label,
+                        kind="inpaint",
+                        part=part,
+                        difficulty="expert" if diff == "all" else diff,
+                        region_bars=region_bars,
+                        region_ms=region_ms,
+                        seed=res.get("used_seed"),
+                        recipe=recipe,
+                        controls=gen_options,
+                    )
+                    res["take_id"] = take_entry["id"]
+                    res["take"] = take_entry
+                    res["draft"] = True
+                    res["validation"] = validate_chart.validate_package(
+                        song_dir, chart_path_override=takes_store.resolve_take_chart_path(song_dir, take_entry["id"])
+                    )
+                    _update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        pct=100,
+                        message=f"Draft ready to compare A/B! ({take_entry['label']})",
+                        result=res,
+                    )
+                else:
+                    res["validation"] = validate_chart.validate_package(song_dir)
+                    if do_sync:
+                        _update_job(job_id, stage="syncing", pct=97, message="Syncing updated chart...")
+                        try:
+                            res["sync"] = sync_song(folder)
+                        except Exception as sync_exc:
+                            res["sync"] = {"error": str(sync_exc)}
+                    _update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        pct=100,
+                        message=f"Updated {', '.join(res.get('updated_sections', []))}!",
+                        result=res,
+                        sync=res.get("sync"),
+                    )
+        except Exception as exc:
+            _update_job(job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
+        finally:
+            if tmp_draft is not None and tmp_draft.exists():
+                tmp_draft.unlink(missing_ok=True)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return JSONResponse({"ok": True, "job_id": job_id})
+
+
 @app.delete("/api/songs/{folder}")
 def api_delete_song(folder: str) -> dict[str, Any]:
     target = _safe_song_dir(folder)
@@ -246,8 +719,32 @@ async def api_chart(
     artist: str = Form(default=""),
     album: str = Form(default=""),
     density: str = Form(default="auto"),
+    preset: str = Form(default="standard"),
+    nps: str = Form(default="auto"),
+    chords: str = Form(default="auto"),
+    hopos: str = Form(default="auto"),
+    taps: str = Form(default="auto"),
+    movement: str = Form(default="auto"),
+    force_solo: str = Form(default="false"),
+    solos: str = Form(default="true"),
+    seed_mode: str = Form(default="random"),
+    seed: str = Form(default=""),
+    parts: str = Form(default="guitar"),
 ) -> JSONResponse:
     density = density if density in ("auto", "chill", "balanced", "shred") else "auto"
+    gen_options = _parse_gen_options({
+        "preset": preset,
+        "nps": nps,
+        "chords": chords,
+        "hopos": hopos,
+        "taps": taps,
+        "movement": movement,
+        "force_solo": force_solo,
+        "solos": solos,
+        "seed_mode": seed_mode,
+        "seed": seed,
+        "parts": parts,
+    })
     suno_url = suno_url.strip()
     title_o = title.strip() or None
     artist_o = artist.strip() or None
@@ -286,24 +783,11 @@ async def api_chart(
     else:
         raise HTTPException(status_code=400, detail="Please upload an audio file or paste a Suno link.")
 
-    job_id = uuid.uuid4().hex[:10]
-    with _jobs_lock:
-        if len(_jobs) >= MAX_JOBS_RETAINED:
-            finished = sorted(
-                ((jid, j.get("updated_at", 0.0)) for jid, j in _jobs.items() if j.get("status") in ("done", "error")),
-                key=lambda item: item[1],
-            )
-            for jid, _ in finished[: max(1, len(_jobs) - MAX_JOBS_RETAINED + 1)]:
-                _jobs.pop(jid, None)
-        _jobs[job_id] = {
-            "job_id": job_id, "status": "queued", "stage": "queued", "pct": 0,
-            "message": "Queued...", "created_at": time.time(), "updated_at": time.time(),
-            "result": None, "error": None,
-        }
+    job_id = _create_job("Queued...")
 
     t = threading.Thread(
         target=_run_chart_job,
-        args=(job_id, source, meta_url, title_o, artist_o, album_o, density, cleanup_path),
+        args=(job_id, source, meta_url, title_o, artist_o, album_o, density, cleanup_path, gen_options),
         daemon=True,
     )
     t.start()
@@ -388,7 +872,7 @@ def _zip_song(folder: str) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(src.rglob("*")):
-            if f.is_file():
+            if f.is_file() and not any(part.startswith(".") for part in f.relative_to(src).parts):
                 z.write(f, str(Path(folder) / f.relative_to(src)))
     return buf.getvalue()
 
@@ -496,7 +980,7 @@ def _push_phone(folder: str) -> str:
             return "offline: " + ((r.stderr or r.stdout).strip()[:160] or "mkdir failed")
         pushed = 0
         for f in sorted(src.iterdir()):
-            if f.is_file():
+            if f.is_file() and not f.name.startswith("."):
                 r = _adb_run(adb, ["-s", serial, "push", str(f), f"{remote}/{f.name}"], timeout=180)
                 if r.returncode != 0:
                     return "error: push " + f.name + " failed: " + ((r.stderr or r.stdout).strip()[:160])

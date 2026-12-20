@@ -1,5 +1,14 @@
 const assert = require("assert");
-const { sanitizeTrackBody, ALLOWED_CHORD_KEYS, DIFF_MAX_FRET } = require("./autochart_runner.cjs");
+const {
+  sanitizeTrackBody,
+  ALLOWED_CHORD_KEYS,
+  DIFF_MAX_FRET,
+  normalizeRunOptions,
+  scaleNpsForDifficulty,
+  ensureStarPowerPhrases,
+  replaceChartSection,
+  extractSection,
+} = require("./autochart_runner.cjs");
 
 // 1. Open notes (N 7) must be remapped to Green (N 0)
 {
@@ -54,6 +63,71 @@ const { sanitizeTrackBody, ALLOWED_CHORD_KEYS, DIFF_MAX_FRET } = require("./auto
       }
     }
   }
+}
+
+// 4. normalizeRunOptions & NPS difficulty scaling
+{
+  const o1 = normalizeRunOptions({ preset: "tight", nps: "6.3", chords: "4", hopos: "9", taps: "auto", movement: "-2", force_solo: "true", seed_mode: "random", parts: "guitar,drums,bass,invalid" });
+  assert.strictEqual(o1.presetId, "tight");
+  assert.strictEqual(o1.nps, "6.5");
+  assert.strictEqual(o1.knobChords, "4");
+  assert.strictEqual(o1.knobHopos, "6");
+  assert.strictEqual(o1.knobTaps, "auto");
+  assert.strictEqual(o1.knobMovement, "0");
+  assert.strictEqual(o1.forceSolo, true);
+  assert.strictEqual(o1.seedMode, "random");
+  assert(o1.resolvedSeed >= 1 && o1.resolvedSeed <= 2147483646);
+  assert.deepStrictEqual(o1.parts, ["guitar", "bass", "drums"]);
+
+  const o2 = normalizeRunOptions({ seed: "12345" });
+  assert.strictEqual(o2.seedMode, "fixed");
+  assert.strictEqual(o2.resolvedSeed, 12345);
+
+  assert.strictEqual(scaleNpsForDifficulty("8", "expert"), "8");
+  assert.strictEqual(scaleNpsForDifficulty("8", "hard"), "6");
+  assert.strictEqual(scaleNpsForDifficulty("8", "medium"), "4");
+  assert.strictEqual(scaleNpsForDifficulty("8", "easy"), "3");
+  assert.strictEqual(scaleNpsForDifficulty("auto", "easy"), "auto");
+}
+
+// 5. ensureStarPowerPhrases synthesizes or copies S 2 when missing
+{
+  const noSp = "  192 = N 0 0\n  384 = N 1 0\n  576 = N 2 0\n  768 = N 3 0\n  960 = N 4 0";
+  const withCopied = ensureStarPowerPhrases(noSp, "  576 = S 2 384");
+  assert(/576 = S 2 384/.test(withCopied), "Failed to copy fallback S 2 phrase");
+
+  const withSynth = ensureStarPowerPhrases(noSp, "");
+  assert(/= S 2 \d+/.test(withSynth), "Failed to synthesize S 2 phrase");
+}
+
+// 6. replaceChartSection preserves extra instrument sections & Events lyrics when inpainting ExpertSingle
+{
+  const orig = [
+    "[Events]",
+    "{",
+    '  192 = E "lyric Hello"',
+    "}",
+    "[ExpertSingle]",
+    "{",
+    "  192 = N 0 0",
+    "}",
+    "[ExpertDoubleBass]",
+    "{",
+    "  192 = N 1 0",
+    "}",
+    "[ExpertDrums]",
+    "{",
+    "  192 = N 32 0",
+    "  192 = N 66 0",
+    "}",
+    "",
+  ].join("\n");
+  const patched = replaceChartSection(orig, "ExpertSingle", "  192 = N 4 0\n  384 = S 2 192");
+  assert(/192 = N 4 0/.test(extractSection(patched, "ExpertSingle")));
+  assert(/192 = E "lyric Hello"/.test(extractSection(patched, "Events")));
+  assert(/192 = N 1 0/.test(extractSection(patched, "ExpertDoubleBass")));
+  const drumsSec = extractSection(patched, "ExpertDrums");
+  assert(/192 = N 32 0/.test(drumsSec) && /192 = N 66 0/.test(drumsSec), "Pro Drums markers were altered!");
 }
 
 console.log("ALL AUTOCHART SANITIZE TESTS PASSED");

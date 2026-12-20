@@ -197,4 +197,82 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         srv.STATE_FILE = old_state
 
+# --- 6. Seekable Range audio proxy & mid-stream abort tests ---
+from http.server import BaseHTTPRequestHandler
+
+_AUDIO_BYTES = b"OggS" + (b"0123456789ABCDEF" * 64)
+
+class _RangeUpstreamHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def do_GET(self):
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            s_part, e_part = rng[6:].split("-", 1)
+            start = int(s_part or 0)
+            end = int(e_part) if e_part else len(_AUDIO_BYTES) - 1
+            end = min(end, len(_AUDIO_BYTES) - 1)
+            chunk = _AUDIO_BYTES[start:end + 1]
+            self.send_response(206)
+            self.send_header("Content-Type", "audio/ogg")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(_AUDIO_BYTES)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/ogg")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(len(_AUDIO_BYTES)))
+            self.end_headers()
+            self.wfile.write(_AUDIO_BYTES)
+
+up_srv = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), _RangeUpstreamHandler)
+px_srv = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.BridgeHandler)
+old_upstream = srv.SUNO2CH_UPSTREAM
+srv.SUNO2CH_UPSTREAM = ("127.0.0.1", up_srv.server_address[1])
+threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+threading.Thread(target=px_srv.serve_forever, daemon=True).start()
+try:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{px_srv.server_address[1]}/suno/api/songs/test/audio",
+        headers={"Range": "bytes=0-15"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        assert resp.status == 206, f"Expected 206, got {resp.status}"
+        assert resp.headers.get("Accept-Ranges") == "bytes"
+        assert resp.headers.get("Content-Range") == f"bytes 0-15/{len(_AUDIO_BYTES)}"
+        assert resp.read() == _AUDIO_BYTES[:16]
+
+    # Simulate client disconnect mid-stream after headers are sent -> must NOT emit 502 JSON
+    sent_json = []
+    class _BrokenWrite:
+        def write(self, data):
+            raise BrokenPipeError("client seeked away")
+    class _FakeHandler:
+        def __init__(self):
+            self.path = "/suno/api/songs/test/audio"
+            self.headers = {}
+            self.rfile = io.BytesIO()
+            self.wfile = _BrokenWrite()
+        def send_response(self, code):
+            pass
+        def send_header(self, k, v):
+            pass
+        def end_headers(self):
+            pass
+        def _send_json(self, code, payload):
+            sent_json.append((code, payload))
+
+    srv.proxy_suno(_FakeHandler(), "GET")
+    assert sent_json == [], f"Unexpected 502 JSON after headers sent: {sent_json}"
+finally:
+    srv.SUNO2CH_UPSTREAM = old_upstream
+    px_srv.shutdown()
+    px_srv.server_close()
+    up_srv.shutdown()
+    up_srv.server_close()
+
 print("ALL PC DAEMON UNIT TESTS PASSED")

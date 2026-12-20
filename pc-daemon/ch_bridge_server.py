@@ -1105,6 +1105,7 @@ def proxy_suno(handler, method: str) -> None:
         headers["Content-Length"] = str(len(body))
     upstream_timeout = 900 if method in ("POST", "PUT") else 30
     conn = http.client.HTTPConnection(*SUNO2CH_UPSTREAM, timeout=upstream_timeout)
+    headers_sent = False
     try:
         conn.request(method, upstream_path, body=body, headers=headers)
         resp = conn.getresponse()
@@ -1123,11 +1124,13 @@ def proxy_suno(handler, method: str) -> None:
             data = resp.read()
             handler.send_header("Content-Length", str(len(data)))
             handler.end_headers()
+            headers_sent = True
             if method != "HEAD":
                 handler.wfile.write(data)
             return
         handler.send_header("Content-Length", data_len)
         handler.end_headers()
+        headers_sent = True
         if method != "HEAD":
             while True:
                 chunk = resp.read(256 * 1024)
@@ -1135,10 +1138,13 @@ def proxy_suno(handler, method: str) -> None:
                     break
                 handler.wfile.write(chunk)
     except Exception as exc:
-        try:
-            handler._send_json(502, {"ok": False, "error": "Suno2CH server unavailable on port 18771: " + str(exc)})
-        except Exception:
-            pass
+        if headers_sent and isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError)):
+            return
+        if not headers_sent:
+            try:
+                handler._send_json(502, {"ok": False, "error": "Suno2CH server unavailable on port 18771: " + str(exc)})
+            except Exception:
+                pass
     finally:
         conn.close()
 

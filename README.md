@@ -53,7 +53,7 @@ The fastest way to get playing is the single Windows installer on the **[GitHub 
 
 ## What's inside
 
-- **Android Command Center app** (`android-app/`): native Kotlin + Jetpack Compose companion. Switch target screens (Phone / Desktop HDMI / Gaming laptop HDMI), 1-tap *Connect & Play*, control WiitarThing / scrcpy / adb bridging, manage per-TV audio/video offsets, smart-sync scores & setlists (without overwriting local `settings.ini`), and queue songs in **Suno2CH Studio** — including *Share → audio / Suno link*.
+- **Android Command Center app** (`android-app/`): native Kotlin + Jetpack Compose companion. Switch target screens (Phone / Desktop HDMI / Gaming laptop HDMI), 1-tap *Connect & Play*, control WiitarThing / scrcpy / adb bridging, manage per-TV audio/video offsets, smart-sync scores & setlists (without overwriting local `settings.ini`), queue songs in **Suno2CH Studio** with one-tap **musical recipes** (Classic GH, Shred / Solo, Heavy Rhythm, Chill, Fresh Take) plus a collapsed *Fine-Tune* drawer (Tight/Standard/Wild presets, target NPS, Chords/HOPOs/Taps/Movement knobs, Force Solo, random/fixed seed, and optional Bass/Pro Drums/Vocals), and inspect every track inside the **Compose Studio Preview Sheet** (Media3 ExoPlayer-synced 2D Note Highway, 80-bin **Note-Density Sparkline** scrubber, Loop Section, **A/B Compare** live vs. draft takes, **Keep & Sync**, and full **Take History / Undo**). Also accepts *Share → audio / Suno link*.
 - **PC Bridge Daemon** (`pc-daemon/`): lightweight Python-stdlib HTTP server on port **`18770`** that launches Clone Hero, manages controller bridging, syncs calibration & progress bundles safely (zip-slip checks + atomic writes), serves the offline `/pair` QR page, and reverse-proxies `/suno/*` to Suno2CH.
 - **Suno2CH v3** (`suno2ch/`): phone web UI + FastAPI server on port **`18771`**. Decodes audio via ffmpeg, runs headless Autochart 0.3.1 / Fretformer 3 on Node.js + `onnxruntime-node` (CUDA GPU with CPU fallback), writes `notes.chart`, `song.ini`, `song.ogg` (+ `guitar.ogg`, cover art), validates every chart, and syncs across your devices. Falls back to the built-in Python pipeline if the Node/Fretformer runtime isn't installed.
 - **Windows Installer** (`installer/`): NSIS setup script (`CloneHeroCommandCenter.nsi`) + post-install PowerShell helpers and offline QR launch flow.
@@ -72,7 +72,7 @@ The fastest way to get playing is the single Windows installer on the **[GitHub 
 ```text
 .
 ├── android-app/          Android Command Center app (Kotlin + Jetpack Compose, Gradle wrapper)
-│   └── app/src/main/java/com/magno/chbridge/   MainActivity.kt, BridgeApi.kt, SunoCh.kt
+│   └── app/src/main/java/com/magno/chbridge/   MainActivity.kt, BridgeApi.kt, SunoCh.kt, ChartPreviewSheet.kt
 ├── pc-daemon/            Windows PC Bridge daemon (port 18770) + offline QR + setup + tests
 │   ├── ch_bridge_server.py
 │   ├── qr_svg.py
@@ -80,14 +80,18 @@ The fastest way to get playing is the single Windows installer on the **[GitHub 
 │   ├── Start_CH_Bridge_Daemon.vbs
 │   └── test_ch_bridge.py
 ├── suno2ch/              Suno2CH v3 converter + phone server (port 18771)
-│   ├── suno2ch.py                conversion pipeline (CLI)
-│   ├── phone_server.py           FastAPI server + web UI + 3-device sync
+│   ├── suno2ch.py                conversion pipeline (CLI, reroll, inpaint, model manager)
+│   ├── phone_server.py           FastAPI server + preview/takes/A-B/inpaint API + 3-device sync
+│   ├── chart_inspector.py        notes.chart -> ms-indexed JSON + 80-bin density sparkline parser
+│   ├── takes_store.py            non-destructive .takes/ draft store for A/B Compare & undo
 │   ├── mobile_ui.html            phone web UI
-│   ├── validate_chart.py         chart rule checker
-│   ├── autochart_runner.cjs      headless Autochart 0.3.1 / Fretformer 3 runner
+│   ├── validate_chart.py         chart rule checker (incl. NPS, invalid chords, extra parts)
+│   ├── autochart_runner.cjs      headless Autochart 0.3.1 / Fretformer 3 runner (controls, inpaint, multi-part)
 │   ├── autochart_runtime/        Autochart 0.3.1 engine source (no node_modules, no model weights)
 │   ├── install_on_pc.ps1         Windows installer for Suno2CH
 │   ├── test_autochart_sanitize.cjs
+│   ├── test_chart_inspector.py
+│   ├── test_takes_store.py
 │   └── requirements.txt
 ├── installer/            Windows NSIS installer scripts + starter-songs hook
 ├── advert/               ad.html, clone_hero_command_center_ad.mp4, frames_preview/

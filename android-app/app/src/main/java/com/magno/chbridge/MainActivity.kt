@@ -309,7 +309,7 @@ fun CloneHeroBridgeScreen() {
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "3-Device Guitar, HDMI & Sync Hub",
+                    text = "3-Device Guitar, HDMI & Sync Hub · v2.6.0",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -430,25 +430,38 @@ fun CloneHeroBridgeScreen() {
             SunoChSection(desktopBridgeUrl = desktopUrl, msiBridgeUrl = msiUrl)
         } else {
 
-        // Feedback Banner
+        // Feedback Banner (slim dismissible pill for routine refreshes)
         bannerText?.let { msg ->
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = if (bannerIsError) Color(0xFF3B1518) else Color(0xFF132A1E)
-                ),
+            val isRoutine = !bannerIsError && msg.endsWith("status refreshed")
+            Surface(
+                color = if (bannerIsError) Color(0xFF3B1518) else Color(0xFF132A1E),
                 border = BorderStroke(
                     1.dp,
-                    if (bannerIsError) Color(0xFFEF4444) else Color(0xFF22C55E)
+                    if (bannerIsError) Color(0xFFEF4444) else Color(0xFF22C55E).copy(alpha = if (isRoutine) 0.55f else 1f)
                 ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
+                shape = RoundedCornerShape(if (isRoutine) 20.dp else 12.dp),
+                onClick = { bannerText = null },
+                modifier = if (isRoutine) Modifier.wrapContentWidth() else Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = msg,
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = if (isRoutine) 6.dp else 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = msg,
+                        color = Color.White,
+                        fontSize = if (isRoutine) 12.sp else 13.sp,
+                        maxLines = if (isRoutine) 1 else 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "×",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 

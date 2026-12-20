@@ -46,6 +46,7 @@ Read this before editing. It applies to any coding agent (Gemini, Antigravity, C
 | Android UI / flows | \`android-app/app/src/main/java/com/magno/chbridge/MainActivity.kt\` |
 | Android HTTP client + sync | \`android-app/app/src/main/java/com/magno/chbridge/BridgeApi.kt\` |
 | Android Suno2CH Studio section | \`android-app/app/src/main/java/com/magno/chbridge/SunoCh.kt\` |
+| Android 2D Highway Preview, A/B Compare & Sparkline | \`android-app/app/src/main/java/com/magno/chbridge/ChartPreviewSheet.kt\` |
 | Android build config | \`android-app/app/build.gradle.kts\`, \`android-app/settings.gradle.kts\` |
 | PC daemon endpoints, sync, proxy | \`pc-daemon/ch_bridge_server.py\` |
 | PC setup / auto-start | \`pc-daemon/setup_pc_clonehero.py\`, \`pc-daemon/Start_CH_Bridge_Daemon.vbs\` |
@@ -53,7 +54,9 @@ Read this before editing. It applies to any coding agent (Gemini, Antigravity, C
 | Phone server, jobs, 3-device sync | \`suno2ch/phone_server.py\` |
 | Phone web UI | \`suno2ch/mobile_ui.html\` |
 | Chart validation rules | \`suno2ch/validate_chart.py\` |
-| Headless Fretformer 3 runner + open-note remap | \`suno2ch/autochart_runner.cjs\` |
+| Chart preview JSON parser (ms, bars, lyrics, drums, 80-bin density) | \`suno2ch/chart_inspector.py\` |
+| Non-destructive \`.takes/\` draft store (A/B Compare, undo) | \`suno2ch/takes_store.py\` |
+| Headless Fretformer 3 runner + open-note remap + inpaint | \`suno2ch/autochart_runner.cjs\` |
 | Upstream Autochart engine (avoid edits unless necessary) | \`suno2ch/autochart_runtime/\` |
 | Advert | \`advert/ad.html\` (defines \`window.render(t)\`), \`advert/clone_hero_command_center_ad.mp4\` |
 
@@ -81,7 +84,7 @@ cd android-app && ./gradlew assembleDebug
 python pc-daemon/test_ch_bridge.py
 
 # Python syntax check
-python -m py_compile pc-daemon/ch_bridge_server.py suno2ch/suno2ch.py suno2ch/phone_server.py suno2ch/validate_chart.py
+python -m py_compile pc-daemon/ch_bridge_server.py suno2ch/suno2ch.py suno2ch/phone_server.py suno2ch/validate_chart.py suno2ch/chart_inspector.py suno2ch/takes_store.py
 node --check suno2ch/autochart_runner.cjs
 
 # Chart validation
