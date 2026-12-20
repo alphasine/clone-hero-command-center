@@ -648,7 +648,7 @@ async def api_song_inpaint(folder: str, request: Request) -> JSONResponse:
                     use_label = label or (
                         f"Bars {region_bars[0]}–{region_bars[1]}" if region_bars and len(region_bars) == 2 else "Section Redo"
                     )
-                    if recipe:
+                    if recipe and recipe.lower() not in use_label.lower():
                         use_label = f"{use_label} · {recipe.capitalize()}"
                     take_entry = takes_store.save_draft_take(
                         song_dir,

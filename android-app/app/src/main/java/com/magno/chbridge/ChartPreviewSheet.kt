@@ -241,25 +241,35 @@ fun ChartPreviewDialog(
     }
 
     suspend fun loadDraftTake(targetBase: String, info: TakeInfo) {
-        val (dc, dr) = supervisorScope {
-            val cDef = async { api.getChart(targetBase, song.folder, takeId = info.id) }
-            val rDef = async { runCatching { api.getReport(targetBase, song.folder, takeId = info.id) }.getOrNull() }
-            cDef.await() to rDef.await()
-        }
-        draftTake = info
-        draftChart = dc
-        draftReport = dr
-        viewingDraft = true
-        info.regionMs?.let { (rs, re) ->
-            if (re > rs) {
-                loopStartMs = max(0L, rs - 900L)
-                loopEndMs = re
-                loopEnabled = true
-                playheadMs.longValue = loopStartMs
-                player.seekTo(loopStartMs)
+        try {
+            jobError = false
+            jobMsg = "Loading ${info.label} for A/B compare..."
+            val (dc, dr) = supervisorScope {
+                val cDef = async { api.getChart(targetBase, song.folder, takeId = info.id) }
+                val rDef = async { runCatching { api.getReport(targetBase, song.folder, takeId = info.id) }.getOrNull() }
+                cDef.await() to rDef.await()
             }
+            draftTake = info
+            draftChart = dc
+            draftReport = dr
+            viewingDraft = true
+            jobMsg = null
+            info.regionMs?.let { (rs, re) ->
+                if (re > rs) {
+                    loopStartMs = max(0L, rs - 900L)
+                    loopEndMs = re
+                    loopEnabled = true
+                    playheadMs.longValue = loopStartMs
+                    player.seekTo(loopStartMs)
+                }
+            }
+            scrollState.animateScrollTo(0)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            jobError = true
+            jobMsg = "Could not load take: ${e.message ?: "error"}"
         }
-        scrollState.animateScrollTo(0)
     }
 
     LaunchedEffect(song.folder, reloadNonce) {
@@ -448,11 +458,27 @@ fun ChartPreviewDialog(
                     regionBars = regionBarsSnap,
                     regionMs = regionMsSnap,
                 )
+                var pollErrors = 0
                 while (true) {
                     delay(1500)
-                    val js = api.job(activeBase, jid)
-                    jobPct = js.pct
-                    jobMsg = js.message
+                    val js = try {
+                        api.job(activeBase, jid).also { pollErrors = 0 }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (pollErr: Exception) {
+                        pollErrors += 1
+                        if (pollErrors >= 4) throw pollErr
+                        jobMsg = "Finishing draft... (reconnecting $pollErrors/4)"
+                        continue
+                    }
+                    val rawMsg = js.message
+                    if (js.status == "running" && rawMsg.contains("done (", ignoreCase = true)) {
+                        jobPct = max(js.pct, 92)
+                        jobMsg = "Saving draft & verifying chart..."
+                    } else {
+                        jobPct = js.pct
+                        jobMsg = rawMsg
+                    }
                     if (js.status == "done") {
                         jobPct = 100
                         jobError = false
@@ -538,11 +564,27 @@ fun ChartPreviewDialog(
                     label = "Full · $recLabel",
                     recipe = customControls.recipeId,
                 )
+                var pollErrors = 0
                 while (true) {
                     delay(1500)
-                    val js = api.job(activeBase, jid)
-                    jobPct = js.pct
-                    jobMsg = js.message
+                    val js = try {
+                        api.job(activeBase, jid).also { pollErrors = 0 }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (pollErr: Exception) {
+                        pollErrors += 1
+                        if (pollErrors >= 4) throw pollErr
+                        jobMsg = "Finishing draft... (reconnecting $pollErrors/4)"
+                        continue
+                    }
+                    val rawMsg = js.message
+                    if (js.status == "running" && rawMsg.contains("done (", ignoreCase = true)) {
+                        jobPct = max(js.pct, 92)
+                        jobMsg = "Saving draft & verifying chart..."
+                    } else {
+                        jobPct = js.pct
+                        jobMsg = rawMsg
+                    }
                     if (js.status == "done") {
                         jobPct = 100
                         jobError = false
@@ -1372,27 +1414,60 @@ fun ChartPreviewDialog(
                                     if (takes.isEmpty()) {
                                         Text("Original chart is automatically saved before any edit.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     } else {
-                                        takes.take(8).forEach { tk ->
+                                        takes.take(10).forEach { tk ->
+                                            val isLoadedDraft = draftTake?.id == tk.id
                                             Surface(
-                                                color = if (tk.isActive) Color(0xFF14241C) else Color(0xFF10141D),
-                                                shape = RoundedCornerShape(8.dp),
-                                                border = BorderStroke(1.dp, if (tk.isActive) Color(0xFF22C55E).copy(alpha = 0.6f) else Color(0xFF2B3245)),
+                                                color = when {
+                                                    tk.isActive -> Color(0xFF14241C)
+                                                    isLoadedDraft -> Color(0xFF23183D)
+                                                    else -> Color(0xFF10141D)
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    when {
+                                                        tk.isActive -> ChColors.Green.copy(alpha = 0.65f)
+                                                        isLoadedDraft -> ChColors.PurpleBright
+                                                        else -> Color(0xFF2B3245)
+                                                    }
+                                                ),
+                                                onClick = {
+                                                    if (!jobRunning) {
+                                                        if (tk.isActive) {
+                                                            viewingDraft = false
+                                                            scope.launch { scrollState.animateScrollTo(0) }
+                                                        } else {
+                                                            scope.launch { loadDraftTake(activeBase, tk) }
+                                                        }
+                                                    }
+                                                },
                                                 modifier = Modifier.fillMaxWidth(),
                                             ) {
                                                 Row(
-                                                    Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 ) {
                                                     Column(Modifier.weight(1f)) {
-                                                        Text(
-                                                            (if (tk.isActive) "✓ LIVE · " else "") + tk.label,
-                                                            fontSize = 12.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = if (tk.isActive) Color(0xFF86EFAC) else Color.White,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
+                                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                            if (tk.isActive) {
+                                                                Surface(color = ChColors.Green.copy(alpha = 0.22f), shape = RoundedCornerShape(4.dp)) {
+                                                                    Text("A · LIVE", fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.Green, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
+                                                                }
+                                                            } else if (isLoadedDraft) {
+                                                                Surface(color = ChColors.Purple.copy(alpha = 0.35f), shape = RoundedCornerShape(4.dp)) {
+                                                                    Text("B · COMPARE", fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
+                                                                }
+                                                            }
+                                                            Text(
+                                                                tk.label,
+                                                                fontSize = 12.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = if (tk.isActive) Color(0xFF86EFAC) else Color.White,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
                                                         Text(
                                                             "${tk.noteCount} notes · ${"%.1f".format(tk.avgNps)} NPS" + (tk.seed?.let { " · #$it" } ?: ""),
                                                             fontSize = 10.sp,
@@ -1400,15 +1475,24 @@ fun ChartPreviewDialog(
                                                         )
                                                     }
                                                     if (!tk.isActive) {
-                                                        IconButton(
-                                                            enabled = !jobRunning,
-                                                            onClick = { scope.launch { loadDraftTake(activeBase, tk) } },
-                                                            modifier = Modifier.size(32.dp),
-                                                        ) { Icon(Icons.Rounded.SwapHoriz, contentDescription = "A/B", tint = ChColors.PurpleBright, modifier = Modifier.size(18.dp)) }
+                                                        Surface(
+                                                            color = if (isLoadedDraft) ChColors.Purple else ChColors.Purple.copy(alpha = 0.22f),
+                                                            shape = RoundedCornerShape(7.dp),
+                                                            onClick = { if (!jobRunning) scope.launch { loadDraftTake(activeBase, tk) } },
+                                                        ) {
+                                                            Row(
+                                                                Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                            ) {
+                                                                Icon(Icons.Rounded.SwapHoriz, contentDescription = "Compare", tint = Color.White, modifier = Modifier.size(14.dp))
+                                                                Text("A/B", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                                            }
+                                                        }
                                                         IconButton(
                                                             enabled = !jobRunning,
                                                             onClick = { applyTakeAndBgSync(tk.id) },
-                                                            modifier = Modifier.size(32.dp),
+                                                            modifier = Modifier.size(30.dp),
                                                         ) { Icon(Icons.Rounded.CheckCircle, contentDescription = "Use", tint = ChColors.Green, modifier = Modifier.size(18.dp)) }
                                                         IconButton(
                                                             enabled = !jobRunning,
@@ -1421,7 +1505,7 @@ fun ChartPreviewDialog(
                                                                     refreshTakes(activeBase)
                                                                 }
                                                             },
-                                                            modifier = Modifier.size(32.dp),
+                                                            modifier = Modifier.size(30.dp),
                                                         ) { Icon(Icons.Rounded.Close, contentDescription = "Delete", tint = Color(0xFFFCA5A5), modifier = Modifier.size(18.dp)) }
                                                     }
                                                 }
