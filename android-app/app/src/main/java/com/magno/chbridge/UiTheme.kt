@@ -179,12 +179,13 @@ fun TelemetryTile(
     value: String,
     accent: Color,
     modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
 ) {
     Surface(
         color = ChColors.SurfaceHigh.copy(alpha = 0.72f),
         border = BorderStroke(1.dp, ChColors.BorderSoft),
         shape = RoundedCornerShape(14.dp),
-        modifier = modifier,
+        modifier = if (onClick != null) modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick) else modifier,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 11.dp, vertical = 10.dp),

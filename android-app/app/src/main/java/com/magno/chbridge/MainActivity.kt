@@ -656,9 +656,30 @@ fun CloneHeroBridgeScreen() {
                             TelemetryTile(
                                 icon = Icons.Rounded.Wifi,
                                 label = if (isPhone) "Bridge" else "Daemon",
-                                value = if (isCurrentOnline) "Online" else "Offline",
+                                value = if (isCurrentOnline) "Online" else "Fix",
                                 accent = if (isCurrentOnline) ChColors.Green else ChColors.Red,
                                 modifier = Modifier.weight(1f),
+                                onClick = {
+                                    val url = activePcUrl(selectedDevice)
+                                    if (!isConfiguredBridgeUrl(url)) {
+                                        settingsOpen = true
+                                    } else {
+                                        scope.launch {
+                                            refreshAllStatuses()
+                                            val okNow = when (selectedDevice) {
+                                                TargetDevice.PHONE -> phoneStatus.online
+                                                TargetDevice.DESKTOP -> desktopStatus.online
+                                                TargetDevice.MSI -> msiStatus.online
+                                            }
+                                            if (okNow) {
+                                                showBanner("${selectedDevice.shortLabel} connected")
+                                            } else {
+                                                showBanner("${selectedDevice.shortLabel} unreachable — check IP/power", isError = true)
+                                                settingsOpen = true
+                                            }
+                                        }
+                                    }
+                                },
                             )
                             val guitars = if (isPhone) phoneStatus.xinputCount else pc.xinputCount
                             val wtOpen = if (isPhone) phoneStatus.wiitarthingRunning else pc.wiitarthingRunning
@@ -668,8 +689,8 @@ fun CloneHeroBridgeScreen() {
                                 value = when {
                                     !isCurrentOnline -> "--"
                                     guitars > 0 -> "$guitars Ready"
-                                    wtOpen -> "0 (Open)"
-                                    else -> "0 Paired"
+                                    wtOpen -> "0 (Tap Pair)"
+                                    else -> "Tap to Pair"
                                 },
                                 accent = when {
                                     !isCurrentOnline -> ChColors.Dim
@@ -677,6 +698,16 @@ fun CloneHeroBridgeScreen() {
                                     else -> ChColors.Amber
                                 },
                                 modifier = Modifier.weight(1f),
+                                onClick = if (isCurrentOnline && guitars == 0 && !busy) {
+                                    {
+                                        scope.launch {
+                                            busy = true
+                                            val res = api.syncWii(activePcUrl(selectedDevice))
+                                            showBanner(res.message, !res.ok)
+                                            busy = false
+                                        }
+                                    }
+                                } else null,
                             )
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -688,7 +719,7 @@ fun CloneHeroBridgeScreen() {
                                         !phoneStatus.online -> "--"
                                         phoneStatus.scrcpyRunning && phoneStatus.adbConnected -> "Active"
                                         phoneStatus.adbConnected -> "ADB Ready"
-                                        else -> "Standby"
+                                        else -> "Fix ADB"
                                     },
                                     accent = when {
                                         !phoneStatus.online -> ChColors.Dim
@@ -697,6 +728,24 @@ fun CloneHeroBridgeScreen() {
                                         else -> ChColors.Amber
                                     },
                                     modifier = Modifier.weight(1f),
+                                    onClick = if (phoneStatus.online && !phoneStatus.adbConnected) {
+                                        {
+                                            if (phoneAddr.isBlank()) {
+                                                showBanner("Enter Wireless Debug IP:Port to connect ADB")
+                                                settingsOpen = true
+                                            } else {
+                                                scope.launch {
+                                                    refreshAllStatuses()
+                                                    if (!phoneStatus.adbConnected) {
+                                                        showBanner("ADB offline — update Wireless Debug IP:Port", isError = true)
+                                                        settingsOpen = true
+                                                    } else {
+                                                        showBanner("Phone ADB connected!")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else null,
                                 )
                                 TelemetryTile(
                                     icon = Icons.Rounded.Timer,
@@ -743,9 +792,85 @@ fun CloneHeroBridgeScreen() {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 SectionHeaderRow(icon = Icons.Rounded.Sync, title = "Device Sync", accent = ChColors.PurpleBright)
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    SyncDeviceTile(Icons.Rounded.DesktopWindows, "Desktop", if (desktopStatus.online) "${desktopStatus.songCount}" else "Off", desktopStatus.online, Modifier.weight(1f))
-                                    SyncDeviceTile(Icons.Rounded.Laptop, "MSI", if (msiStatus.online) "${msiStatus.songCount}" else "Off", msiStatus.online, Modifier.weight(1f))
-                                    SyncDeviceTile(Icons.Rounded.Smartphone, "Phone", if (phoneStatus.adbConnected) "ADB" else "Off", phoneStatus.adbConnected, Modifier.weight(1f))
+                                    SyncDeviceTile(
+                                        icon = Icons.Rounded.DesktopWindows,
+                                        label = "Desktop",
+                                        value = if (desktopStatus.online) "${desktopStatus.songCount}" else "Fix",
+                                        online = desktopStatus.online,
+                                        needsAttention = !desktopStatus.online,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            if (desktopStatus.online) {
+                                                selectedDevice = TargetDevice.DESKTOP
+                                            } else if (!isConfiguredBridgeUrl(desktopUrl)) {
+                                                settingsOpen = true
+                                            } else {
+                                                scope.launch {
+                                                    showBanner("Checking Desktop...")
+                                                    refreshAllStatuses()
+                                                    if (desktopStatus.online) {
+                                                        showBanner("Desktop online!")
+                                                    } else {
+                                                        showBanner("Desktop offline — check IP or power", isError = true)
+                                                        settingsOpen = true
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                    SyncDeviceTile(
+                                        icon = Icons.Rounded.Laptop,
+                                        label = "MSI",
+                                        value = if (msiStatus.online) "${msiStatus.songCount}" else "Fix",
+                                        online = msiStatus.online,
+                                        needsAttention = !msiStatus.online,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            if (msiStatus.online) {
+                                                selectedDevice = TargetDevice.MSI
+                                            } else if (!isConfiguredBridgeUrl(msiUrl)) {
+                                                settingsOpen = true
+                                            } else {
+                                                scope.launch {
+                                                    showBanner("Checking MSI...")
+                                                    refreshAllStatuses()
+                                                    if (msiStatus.online) {
+                                                        showBanner("MSI online!")
+                                                    } else {
+                                                        showBanner("MSI offline — check IP or power", isError = true)
+                                                        settingsOpen = true
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                    SyncDeviceTile(
+                                        icon = Icons.Rounded.Smartphone,
+                                        label = "Phone",
+                                        value = if (phoneStatus.adbConnected) "ADB" else "Fix ADB",
+                                        online = phoneStatus.adbConnected,
+                                        needsAttention = !phoneStatus.adbConnected,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            if (phoneStatus.adbConnected) {
+                                                selectedDevice = TargetDevice.PHONE
+                                            } else if (phoneAddr.isBlank()) {
+                                                showBanner("Set Wireless Debug IP:Port to sync phone")
+                                                settingsOpen = true
+                                            } else {
+                                                scope.launch {
+                                                    showBanner("Reconnecting phone ADB...")
+                                                    refreshAllStatuses()
+                                                    if (phoneStatus.adbConnected) {
+                                                        showBanner("Phone ADB connected!")
+                                                    } else {
+                                                        showBanner("Phone ADB offline — check Wireless Debug", isError = true)
+                                                        settingsOpen = true
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
                                 }
                                 IconChipButton(
                                     icon = Icons.Rounded.CloudSync,
@@ -1018,12 +1143,19 @@ private fun SyncDeviceTile(
     value: String,
     online: Boolean,
     modifier: Modifier = Modifier,
+    needsAttention: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
+    val accent = when {
+        online -> ChColors.Green
+        needsAttention -> ChColors.Amber
+        else -> ChColors.Dim
+    }
     Surface(
-        color = ChColors.SurfaceHigh.copy(alpha = 0.72f),
-        border = BorderStroke(1.dp, if (online) ChColors.Green.copy(alpha = 0.35f) else ChColors.BorderSoft),
+        color = if (needsAttention && !online) ChColors.Amber.copy(alpha = 0.08f) else ChColors.SurfaceHigh.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, if (online) ChColors.Green.copy(alpha = 0.35f) else if (needsAttention) ChColors.Amber.copy(alpha = 0.45f) else ChColors.BorderSoft),
         shape = RoundedCornerShape(12.dp),
-        modifier = modifier,
+        modifier = if (onClick != null) modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick) else modifier,
     ) {
         Column(
             modifier = Modifier.padding(vertical = 9.dp, horizontal = 6.dp),
@@ -1033,7 +1165,7 @@ private fun SyncDeviceTile(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (online) ChColors.Green else ChColors.Dim,
+                tint = accent,
                 modifier = Modifier.size(18.dp),
             )
             Text(label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = ChColors.Text, maxLines = 1)
@@ -1041,7 +1173,7 @@ private fun SyncDeviceTile(
                 text = value,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (online) ChColors.Green else ChColors.Dim,
+                color = accent,
                 maxLines = 1,
             )
         }
