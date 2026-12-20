@@ -283,6 +283,58 @@ class BridgeApi {
         }
     }
 
+    suspend fun autoConnectAdb(baseUrl: String, phoneAddr: String): Pair<ActionResult, String?> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().put("phone", phoneAddr.trim()).toString()
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}/adb/auto-connect")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(body) }.getOrNull()
+                val connected = obj?.optBoolean("adb_connected", false) ?: false
+                val target = obj?.optString("adb_target", "")?.ifBlank { null }
+                val msg = obj?.optString("message", "")?.ifBlank { null }
+                    ?: if (connected) "Phone ADB connected" else "No paired phone found"
+                Pair(ActionResult(connected, msg), target)
+            }
+        } catch (e: Exception) {
+            Pair(ActionResult(false, e.message ?: "Auto-connect failed"), null)
+        }
+    }
+
+    suspend fun pairWirelessAdb(
+        baseUrl: String,
+        ipPort: String,
+        code: String,
+        connectPort: String = "",
+    ): Pair<ActionResult, String?> = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject()
+                .put("ip", ipPort.trim())
+                .put("code", code.trim())
+                .put("connect_port", connectPort.trim())
+                .toString()
+            val req = Request.Builder()
+                .url("${cleanBase(baseUrl)}/adb/pair")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(body) }.getOrNull()
+                val ok = resp.isSuccessful && (obj?.optBoolean("ok", false) ?: false)
+                val connected = obj?.optBoolean("adb_connected", false) ?: false
+                val target = obj?.optString("adb_target", "")?.ifBlank { null }
+                val msg = obj?.optString("message", "")?.ifBlank { null }
+                    ?: if (ok) "Paired!" else "Pairing failed"
+                Pair(ActionResult(ok && connected || ok, msg), target)
+            }
+        } catch (e: Exception) {
+            Pair(ActionResult(false, e.message ?: "Pairing request failed"), null)
+        }
+    }
+
     suspend fun smartSyncAll(
         desktopUrl: String,
         msiUrl: String,

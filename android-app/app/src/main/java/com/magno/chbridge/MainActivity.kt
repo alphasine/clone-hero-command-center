@@ -204,6 +204,12 @@ fun CloneHeroBridgeScreen() {
     var audioInput by remember { mutableStateOf("-7") }
     var videoInput by remember { mutableStateOf("0") }
     var settingsOpen by remember { mutableStateOf(false) }
+    var adbPairOpen by remember { mutableStateOf(false) }
+    var pairIpPort by remember { mutableStateOf("") }
+    var pairCode by remember { mutableStateOf("") }
+    var pairBusy by remember { mutableStateOf(false) }
+    var pairStatus by remember { mutableStateOf<String?>(null) }
+    var pairIsError by remember { mutableStateOf(false) }
     var currentTab by remember { mutableStateOf(AppNavTab.PLAY) }
     var sunoSongCount by remember { mutableIntStateOf(0) }
     val mainScrollState = rememberScrollState()
@@ -730,18 +736,19 @@ fun CloneHeroBridgeScreen() {
                                     modifier = Modifier.weight(1f),
                                     onClick = if (phoneStatus.online && !phoneStatus.adbConnected) {
                                         {
-                                            if (phoneAddr.isBlank()) {
-                                                showBanner("Enter Wireless Debug IP:Port to connect ADB")
-                                                settingsOpen = true
-                                            } else {
-                                                scope.launch {
-                                                    refreshAllStatuses()
-                                                    if (!phoneStatus.adbConnected) {
-                                                        showBanner("ADB offline — update Wireless Debug IP:Port", isError = true)
-                                                        settingsOpen = true
-                                                    } else {
-                                                        showBanner("Phone ADB connected!")
-                                                    }
+                                            scope.launch {
+                                                showBanner("Auto-connecting phone ADB...")
+                                                val (res, target) = api.autoConnectAdb(desktopUrl, phoneAddr)
+                                                if (!target.isNullOrBlank() && res.ok) {
+                                                    phoneAddr = target
+                                                    prefs.edit().putString("phone_addr", target).apply()
+                                                }
+                                                refreshAllStatuses()
+                                                if (phoneStatus.adbConnected || res.ok) {
+                                                    showBanner(res.message)
+                                                } else {
+                                                    pairStatus = null
+                                                    adbPairOpen = true
                                                 }
                                             }
                                         }
@@ -854,18 +861,20 @@ fun CloneHeroBridgeScreen() {
                                         onClick = {
                                             if (phoneStatus.adbConnected) {
                                                 selectedDevice = TargetDevice.PHONE
-                                            } else if (phoneAddr.isBlank()) {
-                                                showBanner("Set Wireless Debug IP:Port to sync phone")
-                                                settingsOpen = true
                                             } else {
                                                 scope.launch {
-                                                    showBanner("Reconnecting phone ADB...")
+                                                    showBanner("Auto-connecting phone ADB...")
+                                                    val (res, target) = api.autoConnectAdb(desktopUrl, phoneAddr)
+                                                    if (!target.isNullOrBlank() && res.ok) {
+                                                        phoneAddr = target
+                                                        prefs.edit().putString("phone_addr", target).apply()
+                                                    }
                                                     refreshAllStatuses()
-                                                    if (phoneStatus.adbConnected) {
-                                                        showBanner("Phone ADB connected!")
+                                                    if (phoneStatus.adbConnected || res.ok) {
+                                                        showBanner(res.message)
                                                     } else {
-                                                        showBanner("Phone ADB offline — check Wireless Debug", isError = true)
-                                                        settingsOpen = true
+                                                        pairStatus = null
+                                                        adbPairOpen = true
                                                     }
                                                 }
                                             }
@@ -1030,6 +1039,147 @@ fun CloneHeroBridgeScreen() {
                 onSelect = { currentTab = it },
                 libraryCount = if (sunoSongCount > 0) sunoSongCount else null,
             )
+        }
+    }
+
+    // Smart 1-Tap Wireless ADB Pairing & Auto-Reconnect Dialog
+    if (adbPairOpen) {
+        Dialog(
+            onDismissRequest = { if (!pairBusy) adbPairOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                color = ChColors.Surface,
+                border = BorderStroke(1.dp, ChColors.Amber.copy(alpha = 0.55f)),
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+            ) {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlowingIconTile(Icons.Rounded.Adb, ChColors.Amber, size = 34.dp, iconSize = 18.dp)
+                            Text("Pair Phone ADB", fontSize = 17.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.Text)
+                        }
+                        IconButton(onClick = { if (!pairBusy) adbPairOpen = false }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = ChColors.Muted)
+                        }
+                    }
+
+                    Text(
+                        text = "One-time Wireless Debug pair — after this, your PC auto-reconnects automatically.",
+                        fontSize = 12.sp,
+                        color = ChColors.Muted,
+                    )
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        IconChipButton(
+                            icon = Icons.Rounded.DeveloperMode,
+                            text = "Wireless Debug",
+                            containerColor = ChColors.SurfaceHigh,
+                            borderColor = ChColors.Border,
+                            contentColor = ChColors.Text,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                runCatching { context.startActivity(devIntent) }.onFailure {
+                                    context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                            },
+                        )
+                        IconChipButton(
+                            icon = Icons.Rounded.Refresh,
+                            text = "Auto-Connect",
+                            containerColor = ChColors.Cyan.copy(alpha = 0.2f),
+                            borderColor = ChColors.Cyan.copy(alpha = 0.6f),
+                            contentColor = ChColors.Cyan,
+                            enabled = !pairBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                scope.launch {
+                                    pairBusy = true
+                                    pairStatus = "Searching LAN & USB..."
+                                    pairIsError = false
+                                    val (res, target) = api.autoConnectAdb(desktopUrl, phoneAddr)
+                                    if (!target.isNullOrBlank() && res.ok) {
+                                        phoneAddr = target
+                                        prefs.edit().putString("phone_addr", target).apply()
+                                    }
+                                    refreshAllStatuses()
+                                    pairStatus = res.message
+                                    pairIsError = !res.ok
+                                    if (res.ok) {
+                                        showBanner(res.message)
+                                        adbPairOpen = false
+                                    }
+                                    pairBusy = false
+                                }
+                            },
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = pairIpPort,
+                        onValueChange = { pairIpPort = it },
+                        label = { Text("Pair IP:Port (from popup)") },
+                        leadingIcon = { Icon(Icons.Rounded.Wifi, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = pairCode,
+                        onValueChange = { if (it.length <= 6 && it.all { ch -> ch.isDigit() }) pairCode = it },
+                        label = { Text("6-digit Pairing Code") },
+                        leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    pairStatus?.let { msg ->
+                        Text(msg, fontSize = 12.sp, color = if (pairIsError) ChColors.Red else ChColors.Green)
+                    }
+
+                    IconChipButton(
+                        icon = Icons.Rounded.Link,
+                        text = if (pairBusy) "Pairing..." else "Pair & Connect",
+                        containerColor = ChColors.Green,
+                        contentColor = ChColors.GreenDark,
+                        enabled = !pairBusy && pairIpPort.contains(":") && pairCode.length == 6,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            scope.launch {
+                                pairBusy = true
+                                pairIsError = false
+                                pairStatus = "Pairing with PC..."
+                                val (res, target) = api.pairWirelessAdb(desktopUrl, pairIpPort, pairCode)
+                                pairCode = "" // never leave code in memory
+                                if (!target.isNullOrBlank() && res.ok) {
+                                    phoneAddr = target
+                                    prefs.edit().putString("phone_addr", target).apply()
+                                }
+                                refreshAllStatuses()
+                                pairStatus = res.message
+                                pairIsError = !res.ok
+                                if (res.ok) {
+                                    showBanner(res.message)
+                                    adbPairOpen = false
+                                }
+                                pairBusy = false
+                            }
+                        },
+                    )
+                    Text(
+                        text = "Tip: plug in USB once and tap Auto-Connect — zero typing needed.",
+                        fontSize = 11.sp,
+                        color = ChColors.Muted,
+                    )
+                }
+            }
         }
     }
 

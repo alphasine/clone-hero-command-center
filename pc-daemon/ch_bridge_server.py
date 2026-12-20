@@ -332,30 +332,147 @@ def count_xinput_controllers() -> int:
     return connected
 
 
-def adb_is_connected(phone: str) -> bool:
-    if not ADB_EXE.exists():
-        return False
+def _find_adb_exe() -> Optional[Path]:
+    cands = [
+        ADB_EXE,
+        BRIDGE_DIR / "platform-tools" / "adb.exe",
+    ]
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        cands.append(Path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe")
+    for c in cands:
+        if c.is_file():
+            return c
+    found = shutil.which("adb")
+    return Path(found) if found else None
+
+
+def adb_list_devices() -> list[str]:
+    adb = _find_adb_exe()
+    if not adb:
+        return []
     try:
-        res = _run_hidden([str(ADB_EXE), "devices"], timeout=5.0)
-        for line in (res.stdout or "").splitlines():
+        res = _run_hidden([str(adb), "devices"], timeout=5.0)
+        serials: list[str] = []
+        for line in (res.stdout or "").splitlines()[1:]:
             parts = line.strip().split()
-            if len(parts) >= 2 and parts[0] == phone and parts[1] == "device":
-                return True
+            if len(parts) >= 2 and parts[1] == "device":
+                serials.append(parts[0])
+        return serials
     except Exception as exc:
         log.warning("adb devices failed: %s", exc)
+        return []
+
+
+def adb_is_connected(phone: str) -> bool:
+    adb = _find_adb_exe()
+    if not adb:
+        return False
+    serials = adb_list_devices()
+    if phone and phone in serials:
+        return True
     return False
 
 
 def adb_connect(phone: str) -> tuple[bool, str]:
-    if not ADB_EXE.exists():
-        return False, f"adb.exe not found at {ADB_EXE}"
+    adb = _find_adb_exe()
+    if not adb:
+        return False, "adb.exe not found on this PC"
     try:
-        res = _run_hidden([str(ADB_EXE), "connect", phone], timeout=8.0)
+        res = _run_hidden([str(adb), "connect", phone], timeout=8.0)
         out = ((res.stdout or "") + " " + (res.stderr or "")).strip()
         ok = adb_is_connected(phone)
         return ok, out
     except Exception as exc:
         return False, str(exc)
+
+
+def _adb_mdns_connect_targets() -> list[str]:
+    adb = _find_adb_exe()
+    if not adb:
+        return []
+    try:
+        res = _run_hidden([str(adb), "mdns", "services"], timeout=5.0)
+        targets: list[str] = []
+        for line in (res.stdout or "").splitlines():
+            if "_adb-tls-connect._tcp" not in line:
+                continue
+            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})", line)
+            if m and m.group(1) not in targets:
+                targets.append(m.group(1))
+        return targets
+    except Exception:
+        return []
+
+
+def adb_discover_and_connect(requested: str = "") -> dict[str, Any]:
+    """Auto-find an already-connected USB/wireless phone or reconnect via saved IP / mDNS."""
+    adb = _find_adb_exe()
+    if not adb:
+        return {"ok": False, "adb_connected": False, "adb_target": "", "message": "adb not found on this PC"}
+
+    # 1. Any already-connected phone (prefer non-emulator hardware).
+    existing = [s for s in adb_list_devices() if not s.startswith("emulator-")]
+    if requested and requested in existing:
+        save_state({"phone": requested})
+        return {"ok": True, "adb_connected": True, "adb_target": requested, "message": "Phone ADB connected"}
+    if existing:
+        chosen = existing[0]
+        save_state({"phone": chosen})
+        return {"ok": True, "adb_connected": True, "adb_target": chosen, "message": "Phone ADB connected"}
+
+    # 2. Try requested / saved Wireless Debug IP:port.
+    for cand in [requested.strip(), get_target_phone("")]:
+        if cand and ":" in cand and PHONE_RE.match(cand):
+            ok, _ = adb_connect(cand)
+            if ok:
+                save_state({"phone": cand})
+                return {"ok": True, "adb_connected": True, "adb_target": cand, "message": "Reconnected phone ADB"}
+
+    # 3. Try mDNS-discovered already-paired phones (handles rotating Android ports automatically!).
+    for target in _adb_mdns_connect_targets():
+        ok, _ = adb_connect(target)
+        if ok:
+            save_state({"phone": target})
+            return {"ok": True, "adb_connected": True, "adb_target": target, "message": "Auto-reconnected via Wireless Debug"}
+
+    return {
+        "ok": False,
+        "adb_connected": False,
+        "adb_target": requested.strip() or get_target_phone(""),
+        "message": "No paired phone found. Pair once with Wireless Debug code or plug in USB.",
+    }
+
+
+def adb_pair_wireless(ip: str, pair_port: int, code: str, connect_port: Optional[int] = None) -> dict[str, Any]:
+    """Run one-time Android Wireless Debugging pair (never logs the 6-digit code)."""
+    adb = _find_adb_exe()
+    if not adb:
+        return {"ok": False, "adb_connected": False, "message": "adb not found on this PC"}
+    clean_ip = (ip or "").strip()
+    clean_code = (code or "").strip()
+    if not re.match(r"^[0-9A-Za-z._-]{3,64}$", clean_ip):
+        return {"ok": False, "adb_connected": False, "message": "Invalid phone IP"}
+    if not (1 <= int(pair_port) <= 65535):
+        return {"ok": False, "adb_connected": False, "message": "Invalid pair port"}
+    if not re.match(r"^\d{6}$", clean_code):
+        return {"ok": False, "adb_connected": False, "message": "Pairing code must be 6 digits"}
+    pair_target = f"{clean_ip}:{int(pair_port)}"
+    try:
+        res = _run_hidden([str(adb), "pair", pair_target, clean_code], timeout=15.0)
+        out = ((res.stdout or "") + " " + (res.stderr or "")).strip()
+        if "successfully paired" not in out.lower():
+            return {"ok": False, "adb_connected": False, "message": "Pairing rejected — check IP:Port and 6-digit code"}
+    except Exception:
+        return {"ok": False, "adb_connected": False, "message": "ADB pair command failed"}
+
+    # Connect using explicit connect_port if provided, otherwise auto-discover via mDNS.
+    req = f"{clean_ip}:{int(connect_port)}" if (connect_port and 1 <= int(connect_port) <= 65535) else ""
+    conn = adb_discover_and_connect(req)
+    if conn.get("adb_connected"):
+        conn["message"] = "Paired & connected wirelessly!"
+        return conn
+    return {"ok": True, "adb_connected": False, "adb_target": req, "message": "Paired! Tap Auto-Connect once Wireless Debug settles."}
 
 
 # --- Phone Calibration ---
@@ -1716,6 +1833,36 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "hostname": socket.gethostname(), **cal})
             return
 
+        # --- ADB Auto-Reconnect & Wireless Debugging Pairing ---
+        if parsed.path == "/adb/auto-connect":
+            req_phone = str(body.get("phone") or "").strip()
+            res = adb_discover_and_connect(req_phone)
+            self._send_json(200 if res.get("adb_connected") else 200, res)
+            return
+
+        if parsed.path == "/adb/pair":
+            ip = str(body.get("ip") or "").strip()
+            raw_port = str(body.get("port") or "").strip()
+            if ":" in ip and not raw_port:
+                parts = ip.rsplit(":", 1)
+                ip, raw_port = parts[0].strip(), parts[1].strip()
+            code = str(body.get("code") or "").strip()
+            raw_cport = str(body.get("connect_port") or "").strip()
+            try:
+                pair_port = int(raw_port)
+            except ValueError:
+                self._send_json(400, {"ok": False, "adb_connected": False, "message": "Enter a valid Pair IP:Port"})
+                return
+            connect_port: Optional[int] = None
+            if raw_cport:
+                try:
+                    connect_port = int(raw_cport)
+                except ValueError:
+                    connect_port = None
+            res = adb_pair_wireless(ip=ip, pair_port=pair_port, code=code, connect_port=connect_port)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
         # --- Cross-Device Sync endpoints ---
         if parsed.path == "/sync/manifest":
             self._send_json(200, build_sync_manifest(req_phone))
@@ -1882,6 +2029,36 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "video_offset": cal.get("video_offset", video),
                 },
             )
+            return
+
+        # --- ADB Auto-Reconnect & Wireless Debugging Pairing ---
+        if parsed.path == "/adb/auto-connect":
+            req_phone = str(body.get("phone") or "").strip()
+            res = adb_discover_and_connect(req_phone)
+            self._send_json(200 if res.get("adb_connected") else 200, res)
+            return
+
+        if parsed.path == "/adb/pair":
+            ip = str(body.get("ip") or "").strip()
+            raw_port = str(body.get("port") or "").strip()
+            if ":" in ip and not raw_port:
+                parts = ip.rsplit(":", 1)
+                ip, raw_port = parts[0].strip(), parts[1].strip()
+            code = str(body.get("code") or "").strip()
+            raw_cport = str(body.get("connect_port") or "").strip()
+            try:
+                pair_port = int(raw_port)
+            except ValueError:
+                self._send_json(400, {"ok": False, "adb_connected": False, "message": "Enter a valid Pair IP:Port"})
+                return
+            connect_port: Optional[int] = None
+            if raw_cport:
+                try:
+                    connect_port = int(raw_cport)
+                except ValueError:
+                    connect_port = None
+            res = adb_pair_wireless(ip=ip, pair_port=pair_port, code=code, connect_port=connect_port)
+            self._send_json(200 if res.get("ok") else 400, res)
             return
 
         # --- Cross-Device Sync endpoints ---
