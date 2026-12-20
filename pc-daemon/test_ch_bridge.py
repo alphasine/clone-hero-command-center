@@ -275,4 +275,49 @@ finally:
     up_srv.shutdown()
     up_srv.server_close()
 
+def test_all_songs_smart_sync() -> None:
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        old_root = srv.SONGS_DIR
+        try:
+            srv.SONGS_DIR = root
+            s1 = root / "Suno Originals" / "Artist - Song A"
+            s1.mkdir(parents=True)
+            (s1 / "notes.chart").write_text("[Song]\n{\n}\n", encoding="utf-8")
+            (s1 / "song.ini").write_text("[song]\nname = A\n", encoding="utf-8")
+            takes = s1 / ".takes"
+            takes.mkdir()
+            (takes / "take_001.chart").write_text("hidden", encoding="utf-8")
+
+            s2 = root / "Guitar Hero III DLC" / "Track B"
+            s2.mkdir(parents=True)
+            (s2 / "notes.mid").write_bytes(b"MThd")
+
+            found = srv._list_all_songs(root)
+            assert set(found.keys()) == {
+                "Suno Originals/Artist - Song A",
+                "Guitar Hero III DLC/Track B",
+            }, f"Unexpected songs: {found}"
+
+            assert srv._safe_song_rel_path("../outside") is None
+            assert srv._safe_song_rel_path("Suno Originals/.takes") is None
+
+            zbytes = srv._zip_song_folder("Suno Originals/Artist - Song A")
+            assert zbytes is not None
+            import io, zipfile
+            with zipfile.ZipFile(io.BytesIO(zbytes)) as z:
+                names = z.namelist()
+                assert "notes.chart" in names and "song.ini" in names
+                assert not any(".takes" in n for n in names)
+
+            res = srv._extract_song_folder_zip("Restored/Song A", zbytes)
+            assert res["ok"] is True
+            assert (root / "Restored" / "Song A" / "notes.chart").is_file()
+        finally:
+            srv.SONGS_DIR = old_root
+
+
+test_all_songs_smart_sync()
 print("ALL PC DAEMON UNIT TESTS PASSED")

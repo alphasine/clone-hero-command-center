@@ -1697,6 +1697,281 @@ def render_pair_html(info: dict[str, Any]) -> str:
 """
 
 
+# --- All-Songs Smart Union Sync (missing-only, bidirectional, never deletes) ---
+MAX_SONG_ZIP_BYTES = 200 * 1024 * 1024
+_songs_sync_jobs: dict[str, dict[str, Any]] = {}
+_songs_sync_lock = threading.Lock()
+
+
+def _safe_song_rel_path(rel_path: str) -> Optional[Path]:
+    raw = (rel_path or "").replace("\\", "/").strip("/")
+    if not raw or ":" in raw or raw.startswith("/"):
+        return None
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in (".", "..") or p.startswith(".") for p in parts):
+        return None
+    root = SONGS_DIR.resolve()
+    target = (root / Path(*parts)).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    if target == root:
+        return None
+    return target
+
+
+def _list_all_songs(songs_root: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Return {rel_posix_path: {size, mtime}} for every song folder under songs_root."""
+    root = (songs_root or SONGS_DIR).resolve()
+    out: dict[str, dict[str, Any]] = {}
+    if not root.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        low_files = {f.lower() for f in filenames if not f.startswith(".")}
+        is_song = ("notes.chart" in low_files) or ("notes.mid" in low_files) or any(f.endswith(".sng") for f in low_files)
+        if is_song:
+            dp = Path(dirpath)
+            try:
+                rel = dp.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            total_size = 0
+            newest = 0.0
+            for f in filenames:
+                if f.startswith("."):
+                    continue
+                fp = dp / f
+                try:
+                    st = fp.stat()
+                    total_size += st.st_size
+                    if st.st_mtime > newest:
+                        newest = st.st_mtime
+                except OSError:
+                    pass
+            out[rel] = {"size": total_size, "mtime": round(newest, 2)}
+            dirnames[:] = []  # don't descend inside a song folder
+    return out
+
+
+def _zip_song_folder(rel_path: str) -> Optional[bytes]:
+    target = _safe_song_rel_path(rel_path)
+    if target is None or not target.is_dir():
+        return None
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(target.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(target)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            z.write(f, rel.as_posix())
+    return buf.getvalue()
+
+
+def _extract_song_folder_zip(rel_path: str, data: bytes) -> dict[str, Any]:
+    dest = _safe_song_rel_path(rel_path)
+    if dest is None:
+        return {"ok": False, "error": "Invalid song path"}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        return {"ok": False, "error": "Invalid zip"}
+    with zf as z:
+        names = [n for n in z.namelist() if not n.endswith("/")]
+        if not names:
+            return {"ok": False, "error": "Empty zip"}
+        tmp = dest.parent / f".incoming_{int(time.time() * 1000)}_{os.getpid()}"
+        tmp.mkdir(parents=True, exist_ok=True)
+        total = 0
+        try:
+            for n in names:
+                norm = n.replace("\\", "/").lstrip("/")
+                parts = Path(norm).parts
+                if not parts or ".." in parts or ":" in norm or any(p.startswith(".") for p in parts):
+                    return {"ok": False, "error": f"Unsafe path: {n}"}
+                out_path = (tmp / Path(*parts)).resolve()
+                try:
+                    out_path.relative_to(tmp.resolve())
+                except ValueError:
+                    return {"ok": False, "error": f"Unsafe path: {n}"}
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(n) as src, open(out_path, "wb") as dst:
+                    while True:
+                        chunk = src.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_SONG_ZIP_BYTES:
+                            return {"ok": False, "error": "Song exceeds size limit"}
+                        dst.write(chunk)
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp), str(dest))
+            return {"ok": True, "path": dest.relative_to(SONGS_DIR.resolve()).as_posix(), "bytes": total}
+        finally:
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _list_phone_songs(phone: str) -> Optional[set[str]]:
+    adb = _find_adb_exe()
+    if not adb or not adb_is_connected(phone):
+        return None
+    try:
+        cmd = (
+            f"find {shlex.quote(REMOTE_CH_DIR + '/Songs')} -type f "
+            "\\( -iname 'notes.chart' -o -iname 'notes.mid' -o -iname '*.sng' \\) 2>/dev/null"
+        )
+        res = _run_hidden([str(adb), "-s", phone, "shell", cmd], timeout=25.0)
+        if res.returncode != 0 and not (res.stdout or "").strip():
+            return set()
+        prefix = (REMOTE_CH_DIR + "/Songs/").lower()
+        found: set[str] = set()
+        for line in (res.stdout or "").splitlines():
+            p = line.strip().replace("\\", "/")
+            if not p or "/" not in p:
+                continue
+            parent = p.rsplit("/", 1)[0]
+            if parent.lower().startswith(prefix):
+                rel = parent[len(prefix):].strip("/")
+                if rel and not any(part.startswith(".") for part in rel.split("/")):
+                    found.add(rel)
+        return found
+    except Exception:
+        return None
+
+
+def _push_song_to_phone(phone: str, rel_path: str) -> bool:
+    adb = _find_adb_exe()
+    target = _safe_song_rel_path(rel_path)
+    if not adb or target is None or not target.is_dir():
+        return False
+    remote_dir = f"{REMOTE_CH_DIR}/Songs/{rel_path}"
+    try:
+        _run_hidden([str(adb), "-s", phone, "shell", f"mkdir -p {shlex.quote(remote_dir)}"], timeout=15.0)
+        for f in sorted(target.iterdir()):
+            if f.is_file() and not f.name.startswith("."):
+                r = _run_hidden([str(adb), "-s", phone, "push", str(f), f"{remote_dir}/{f.name}"], timeout=120.0)
+                if r.returncode != 0:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _run_songs_diff_job(job_id: str, peer_url: str, push_phone: bool, phone: str) -> None:
+    def update(status: str, pct: int, message: str, **extra: Any) -> None:
+        with _songs_sync_lock:
+            j = _songs_sync_jobs.setdefault(job_id, {})
+            j.update({"status": status, "pct": pct, "message": message, **extra})
+
+    try:
+        update("running", 5, "Scanning songs...")
+        local_songs = _list_all_songs()
+        local_set = set(local_songs.keys())
+        pushed = 0
+        pulled = 0
+        phone_pushed = 0
+        errors: list[str] = []
+
+        if peer_url:
+            p_base = peer_url.rstrip("/")
+            try:
+                with urllib.request.urlopen(f"{p_base}/sync/songs-manifest", timeout=20) as r:
+                    p_data = json.loads(r.read().decode("utf-8") or "{}")
+                peer_set = set((p_data.get("songs") or {}).keys())
+            except Exception as exc:
+                errors.append(f"Peer unreachable ({exc})")
+                peer_set = None
+
+            if peer_set is not None:
+                to_push = sorted(local_set - peer_set)
+                to_pull = sorted(peer_set - local_set)
+                total = max(1, len(to_push) + len(to_pull))
+                done = 0
+
+                for rel in to_push:
+                    done += 1
+                    update("running", min(80, int(10 + 70 * done / total)), f"Sending {rel.rsplit('/', 1)[-1]} ({done}/{total})")
+                    zbytes = _zip_song_folder(rel)
+                    if not zbytes:
+                        errors.append(f"zip:{rel}")
+                        continue
+                    try:
+                        req = urllib.request.Request(
+                            f"{p_base}/sync/song-import?path={quote(rel, safe='')}",
+                            data=zbytes,
+                            headers={"Content-Type": "application/zip"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=180) as r:
+                            resp = json.loads(r.read().decode("utf-8") or "{}")
+                        if resp.get("ok"):
+                            pushed += 1
+                        else:
+                            errors.append(f"push:{rel}")
+                    except Exception:
+                        errors.append(f"push:{rel}")
+
+                for rel in to_pull:
+                    done += 1
+                    update("running", min(80, int(10 + 70 * done / total)), f"Getting {rel.rsplit('/', 1)[-1]} ({done}/{total})")
+                    try:
+                        with urllib.request.urlopen(f"{p_base}/sync/song-zip?path={quote(rel, safe='')}", timeout=180) as r:
+                            zbytes = r.read()
+                        resp = _extract_song_folder_zip(rel, zbytes)
+                        if resp.get("ok"):
+                            pulled += 1
+                        else:
+                            errors.append(f"pull:{rel}")
+                    except Exception:
+                        errors.append(f"pull:{rel}")
+
+                if pushed or pulled:
+                    invalidate_song_cache() if "invalidate_song_cache" in globals() else None
+                    local_songs = _list_all_songs()
+                    local_set = set(local_songs.keys())
+
+        if push_phone and phone and adb_is_connected(phone):
+            update("running", 85, "Checking phone songs...")
+            phone_set = _list_phone_songs(phone)
+            if phone_set is not None:
+                missing_phone = sorted(local_set - phone_set)
+                for idx, rel in enumerate(missing_phone, 1):
+                    update("running", min(98, int(85 + 13 * idx / max(1, len(missing_phone)))), f"Phone {idx}/{len(missing_phone)}: {rel.rsplit('/', 1)[-1]}")
+                    if _push_song_to_phone(phone, rel):
+                        phone_pushed += 1
+                    else:
+                        errors.append(f"phone:{rel}")
+
+        parts = []
+        if pushed:
+            parts.append(f"+{pushed} to peer")
+        if pulled:
+            parts.append(f"+{pulled} from peer")
+        if phone_pushed:
+            parts.append(f"+{phone_pushed} to phone")
+        summary = ", ".join(parts) if parts else "All songs in sync"
+        if errors:
+            summary += f" ({len(errors)} err)"
+        update(
+            "done",
+            100,
+            summary,
+            ok=(len(errors) == 0),
+            pushed=pushed,
+            pulled=pulled,
+            phone_pushed=phone_pushed,
+            errors=errors[:10],
+        )
+    except Exception as exc:
+        update("error", 0, str(exc)[:200], ok=False)
+
+
 class BridgeHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         log.info("%s - %s", self.address_string(), format % args)
@@ -1873,6 +2148,38 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "application/zip", bundle)
             return
 
+        if parsed.path == "/sync/songs-manifest":
+            songs_map = _list_all_songs()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "hostname": socket.gethostname(),
+                    "song_count": len(songs_map),
+                    "songs": songs_map,
+                },
+            )
+            return
+
+        if parsed.path == "/sync/song-zip":
+            rel = qs.get("path", [""])[0]
+            zbytes = _zip_song_folder(rel)
+            if zbytes is None:
+                self._send_json(404, {"ok": False, "error": "Song not found or invalid path"})
+                return
+            self._send_bytes(200, "application/zip", zbytes)
+            return
+
+        if parsed.path.startswith("/sync/songs-job/"):
+            jid = parsed.path.rsplit("/", 1)[-1]
+            with _songs_sync_lock:
+                job = _songs_sync_jobs.get(jid)
+            if not job:
+                self._send_json(404, {"ok": False, "error": "Job not found"})
+                return
+            self._send_json(200, {"ok": True, "job_id": jid, **job})
+            return
+
         if parsed.path == "/sync/songs-status":
             local_count = count_local_songs(use_cache=False)
             phone_count = count_phone_songs(get_target_phone(req_phone)) if req_phone else None
@@ -1897,6 +2204,32 @@ class BridgeHandler(BaseHTTPRequestHandler):
             proxy_suno(self, "POST")
             return
         parsed = urlparse(self.path)
+
+        if parsed.path == "/sync/song-import":
+            qs = parse_qs(parsed.query)
+            rel = qs.get("path", [""])[0] or (self.headers.get("X-Song-Rel-Path") or "")
+            raw = self._read_raw_body(MAX_SONG_ZIP_BYTES)
+            if raw is None:
+                self._send_json(413, {"ok": False, "error": "Song zip too large"})
+                return
+            res = _extract_song_folder_zip(rel, raw)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if parsed.path == "/sync/songs-diff":
+            peer_url = str(body.get("peer_url") or "").strip()
+            push_phone = bool(body.get("push_phone", False))
+            phone = get_target_phone(body.get("phone"))
+            job_id = f"songs_{int(time.time() * 1000)}_{os.getpid()}"
+            with _songs_sync_lock:
+                _songs_sync_jobs[job_id] = {"status": "queued", "pct": 0, "message": "Queued..."}
+            threading.Thread(
+                target=_run_songs_diff_job,
+                args=(job_id, peer_url, push_phone, phone),
+                daemon=True,
+            ).start()
+            self._send_json(200, {"ok": True, "job_id": job_id})
+            return
 
         # --- Sync apply-bundle (accepts raw zip or JSON with bundle_b64) ---
         if parsed.path == "/sync/apply-bundle":

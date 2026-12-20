@@ -883,7 +883,7 @@ fun CloneHeroBridgeScreen() {
                                 }
                                 IconChipButton(
                                     icon = Icons.Rounded.CloudSync,
-                                    text = if (syncing) "Syncing..." else "Sync Scores & Setlists",
+                                    text = if (syncing) "Syncing All..." else "Sync All (Songs & Scores)",
                                     containerColor = Color(0xFF6366F1),
                                     contentColor = Color.White,
                                     enabled = !syncing && !busy,

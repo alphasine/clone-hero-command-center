@@ -389,6 +389,59 @@ class BridgeApi {
             notes.add("Phone: ${phoneRes.message}")
         }
 
+        // Smart union sync for ALL missing songs (Suno Originals + custom packs)
+        if (phoneHostUrl != null) {
+            val peerUrl = if (dMan.online && mMan.online) msiUrl else ""
+            val startRes = try {
+                val payload = JSONObject()
+                    .put("peer_url", peerUrl)
+                    .put("push_phone", phoneAddr.isNotBlank())
+                    .put("phone", phoneAddr.trim())
+                    .toString()
+                val req = Request.Builder()
+                    .url("${cleanBase(phoneHostUrl)}/sync/songs-diff")
+                    .post(payload.toRequestBody(jsonMediaType))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else JSONObject(resp.body?.string().orEmpty()).optString("job_id", "").ifBlank { null }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (startRes != null) {
+                var finalMsg: String? = null
+                for (attempt in 0 until 120) {
+                    kotlinx.coroutines.delay(1000L)
+                    val poll = try {
+                        val req = Request.Builder()
+                            .url("${cleanBase(phoneHostUrl)}/sync/songs-job/$startRes")
+                            .get()
+                            .build()
+                        client.newCall(req).execute().use { r ->
+                            if (!r.isSuccessful) null else JSONObject(r.body?.string().orEmpty())
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (poll != null) {
+                        val st = poll.optString("status")
+                        if (st == "done") {
+                            finalMsg = poll.optString("message", "All songs in sync")
+                            if (!poll.optBoolean("ok", true)) allOk = false
+                            break
+                        }
+                        if (st == "error") {
+                            finalMsg = "Songs err: ${poll.optString("message")}"
+                            allOk = false
+                            break
+                        }
+                    }
+                }
+                if (finalMsg != null) notes.add("Songs: $finalMsg")
+            }
+        }
+
         ActionResult(allOk, notes.joinToString(" • "))
     }
 
