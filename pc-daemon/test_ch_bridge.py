@@ -651,7 +651,60 @@ def test_routes_auth_and_sync_regressions() -> None:
             srv.invalidate_song_cache()
 
 
+def test_portable_profile_mirror_even_when_docs_identical():
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        bridge_dir = td_path / "Bridge"
+        docs = td_path / "Docs"
+        locallow = td_path / "LocalLow"
+        backups = td_path / "Backups"
+        player_data = bridge_dir / "CloneHero" / "PlayerData"
+        game_data = bridge_dir / "CloneHero" / "GameData"
+        player_data.mkdir(parents=True)
+        game_data.mkdir(parents=True)
+        docs.mkdir()
+        locallow.mkdir()
+        backups.mkdir()
+
+        prof_txt = "[profile0]\r\nplayer_name = AA\r\n[profile1]\r\nplayer_name = Sexy Fox\r\n[profile2]\r\n\r\n"
+        cleaned_txt = srv.merge_profiles_ini(prof_txt, "")
+        assert "[profile2]" not in cleaned_txt
+        (docs / "profiles.ini").write_text(cleaned_txt, encoding="utf-8")
+        (player_data / "profiles.ini").write_text("[profile0]\r\nplayer_name = Guest\r\n", encoding="utf-8")
+        (locallow / "scoredata.bin").write_bytes(b"SCORE_V1")
+
+        meta = {"files": {
+            "Documents/profiles.ini": {"mtime": 2000.0, "sha256": srv._sha256_bytes(cleaned_txt.encode("utf-8"))},
+            "LocalLow/scoredata.bin": {"mtime": 2000.0, "sha256": srv._sha256_bytes(b"SCORE_V1")},
+        }}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("manifest.json", json.dumps(meta))
+            z.writestr("Documents/profiles.ini", cleaned_txt.encode("utf-8"))
+            z.writestr("LocalLow/scoredata.bin", b"SCORE_V1")
+        buf.seek(0)
+        old_vals = (srv.BRIDGE_DIR, srv.SYNC_BACKUPS_DIR, srv.STATE_FILE)
+        srv.BRIDGE_DIR = bridge_dir
+        srv.SYNC_BACKUPS_DIR = backups
+        srv.STATE_FILE = bridge_dir / "daemon_state.json"
+        try:
+            with (
+                mock.patch.object(srv, "get_pc_ch_docs", return_value=docs),
+                mock.patch.object(srv, "get_pc_ch_local", return_value=locallow),
+            ):
+                srv.apply_sync_bundle_bytes(buf.getvalue())
+        finally:
+            srv.BRIDGE_DIR, srv.SYNC_BACKUPS_DIR, srv.STATE_FILE = old_vals
+
+        pd_prof = (player_data / "profiles.ini").read_text(encoding="utf-8")
+        assert "AA" in pd_prof and "Sexy Fox" in pd_prof and "Guest" in pd_prof
+        assert (game_data / "scoredata.bin").read_bytes() == b"SCORE_V1"
+        assert (player_data / "scoredata.bin").read_bytes() == b"SCORE_V1"
+
+
 test_merge_profiles_ini()
 test_all_songs_smart_sync()
 test_routes_auth_and_sync_regressions()
+test_portable_profile_mirror_even_when_docs_identical()
 print("ALL PC DAEMON UNIT TESTS PASSED")

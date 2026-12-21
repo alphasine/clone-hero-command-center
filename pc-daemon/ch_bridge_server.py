@@ -1212,7 +1212,7 @@ def _parse_profiles_ini_sections(text: str) -> list[tuple[str, dict[str, str]]]:
         if not line or line.startswith(("#", ";")):
             continue
         if line.startswith("[") and line.endswith("]"):
-            if cur_name is not None:
+            if cur_name is not None and cur_kv:
                 pkey = cur_kv.get("player_name", "").strip().lower() or cur_name.lower()
                 sections.append((pkey, cur_kv))
             cur_name = line[1:-1].strip()
@@ -1220,7 +1220,7 @@ def _parse_profiles_ini_sections(text: str) -> list[tuple[str, dict[str, str]]]:
         elif cur_name is not None and "=" in line:
             k, v = line.split("=", 1)
             cur_kv[k.strip()] = v.strip()
-    if cur_name is not None:
+    if cur_name is not None and cur_kv:
         pkey = cur_kv.get("player_name", "").strip().lower() or cur_name.lower()
         sections.append((pkey, cur_kv))
     return sections
@@ -1254,6 +1254,55 @@ def merge_profiles_ini(local_text: str, incoming_text: str, prefer_incoming: boo
             lines.append(f"{k} = {v}")
         blocks.append(newline.join(lines))
     return (newline + newline).join(blocks) + (newline if blocks else "")
+
+
+def _mirror_portable_profiles(prof_bytes: bytes) -> None:
+    """Keep portable CloneHero/PlayerData/profiles.ini union-merged even when Documents/profiles.ini was skipped."""
+    portable_dir = BRIDGE_DIR / "CloneHero" / "PlayerData"
+    if not portable_dir.is_dir():
+        return
+    portable_prof = portable_dir / "profiles.ini"
+    try:
+        inc_txt = prof_bytes.decode("utf-8", errors="replace")
+        if portable_prof.is_file():
+            p_local = portable_prof.read_text(encoding="utf-8", errors="replace")
+            p_merged = merge_profiles_ini(p_local, inc_txt, prefer_incoming=True)
+            out_b = p_merged.encode("utf-8")
+            if _sha256_bytes(out_b) == _sha256_bytes(portable_prof.read_bytes()):
+                return
+            shutil.copy2(portable_prof, portable_prof.with_suffix(".ini.bak"))
+            _atomic_write_bytes(portable_prof, out_b)
+        else:
+            _atomic_write_bytes(portable_prof, prof_bytes)
+    except Exception as p_exc:
+        log.warning("portable PlayerData profiles.ini mirror failed: %s", p_exc)
+
+
+def _mirror_portable_scores(src_path: Path) -> None:
+    """Keep portable CloneHero/GameData/scoredata.bin (and PlayerData if present) mirrored from newest local scoredata.bin."""
+    if not src_path.is_file():
+        return
+    try:
+        src_bytes = src_path.read_bytes()
+        src_sha = _sha256_bytes(src_bytes)
+        src_mtime = src_path.stat().st_mtime
+    except OSError:
+        return
+    for rel in (("CloneHero", "GameData"), ("CloneHero", "PlayerData")):
+        target_dir = BRIDGE_DIR.joinpath(*rel)
+        if not target_dir.is_dir():
+            continue
+        target_file = target_dir / "scoredata.bin"
+        try:
+            if target_file.is_file():
+                if _sha256_bytes(target_file.read_bytes()) == src_sha:
+                    continue
+                if target_file.stat().st_mtime > src_mtime + 1.0:
+                    continue
+                shutil.copy2(target_file, target_file.with_suffix(".bin.bak"))
+            _atomic_write_bytes(target_file, src_bytes, mtime=src_mtime)
+        except Exception as s_exc:
+            log.warning("portable %s scoredata.bin mirror failed: %s", "/".join(rel), s_exc)
 
 
 def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
@@ -1355,6 +1404,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                                 skipped_identical.append(safe)
                                 ledger[safe] = local_sha
                                 ledger_dirty = True
+                                _mirror_portable_profiles(local_bytes)
                                 continue
                             try:
                                 local_txt = local_bytes.decode("utf-8", errors="replace")
@@ -1376,6 +1426,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                             skipped_identical.append(safe)
                             ledger[safe] = local_sha
                             ledger_dirty = True
+                            _mirror_portable_profiles(local_bytes)
                             continue
                         if local_exists:
                             b_dst = backup_dir / safe
@@ -1386,17 +1437,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                         ledger[safe] = out_sha
                         ledger_dirty = True
                         applied.append(safe)
-
-                        portable_prof = BRIDGE_DIR / "CloneHero" / "PlayerData" / "profiles.ini"
-                        if portable_prof.is_file():
-                            try:
-                                p_local = portable_prof.read_text(encoding="utf-8", errors="replace")
-                                p_inc = out_bytes.decode("utf-8", errors="replace")
-                                p_merged = merge_profiles_ini(p_local, p_inc, prefer_incoming=True)
-                                shutil.copy2(portable_prof, portable_prof.with_suffix(".ini.bak"))
-                                _atomic_write_bytes(portable_prof, p_merged.encode("utf-8"))
-                            except Exception as p_exc:
-                                log.warning("portable PlayerData profiles.ini merge failed: %s", p_exc)
+                        _mirror_portable_profiles(out_bytes)
                         continue
 
                     if safe.lower() == "locallow/scoredata.bin":
@@ -1404,6 +1445,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                             skipped_identical.append(safe)
                             ledger[safe] = local_sha
                             ledger_dirty = True
+                            _mirror_portable_scores(dst)
                             continue
 
                         if local_exists:
@@ -1429,6 +1471,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                                     conflicts.append(f"{safe}: kept newer local; saved incoming copy as {conflict_copy.name}")
                                 else:
                                     skipped_identical.append(safe)
+                                _mirror_portable_scores(dst)
                                 continue
 
                             if diverged or inc_mtime <= 0.0 or abs(local_mtime - inc_mtime) <= 1.0:
@@ -1448,6 +1491,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                                 else:
                                     _atomic_write_bytes(conflict_copy, inc_bytes, mtime=inc_mtime or None)
                                     conflicts.append(f"{safe}: conflict preserved local; saved incoming copy as {conflict_copy.name}")
+                                    _mirror_portable_scores(dst)
                                     continue
                             else:
                                 _atomic_write_bytes(dst, inc_bytes, mtime=inc_mtime or None)
@@ -1460,14 +1504,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                             ledger_dirty = True
                             applied.append(safe)
 
-                        portable_scores = BRIDGE_DIR / "CloneHero" / "GameData" / "scoredata.bin"
-                        if portable_scores.parent.is_dir():
-                            try:
-                                if portable_scores.is_file():
-                                    shutil.copy2(portable_scores, portable_scores.with_suffix(".bin.bak"))
-                                _atomic_write_bytes(portable_scores, dst.read_bytes(), mtime=dst.stat().st_mtime)
-                            except Exception as s_exc:
-                                log.warning("portable GameData scoredata.bin mirror failed: %s", s_exc)
+                        _mirror_portable_scores(dst)
                         continue
 
                     # Setlists / Custom files
