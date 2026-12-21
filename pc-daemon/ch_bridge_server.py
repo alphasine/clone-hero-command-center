@@ -1110,7 +1110,7 @@ def build_sync_manifest(phone: Optional[str] = None) -> dict[str, Any]:
             sdir = ch_docs / sub
             if sdir.exists():
                 for item in sorted(sdir.rglob("*")):
-                    if item.is_file():
+                    if item.is_file() and not item.name.lower().endswith(".bak") and not item.name.startswith("."):
                         rel = item.relative_to(ch_docs).as_posix()
                         meta = _file_meta(item)
                         if meta:
@@ -1170,7 +1170,7 @@ def create_sync_bundle_bytes() -> bytes:
                 sdir = ch_docs / sub
                 if sdir.exists():
                     for item in sorted(sdir.rglob("*")):
-                        if item.is_file():
+                        if item.is_file() and not item.name.lower().endswith(".bak") and not item.name.startswith("."):
                             rel = item.relative_to(ch_docs).as_posix()
                             arc = f"Documents/{rel}"
                             data = item.read_bytes()
@@ -1278,7 +1278,7 @@ def _mirror_portable_profiles(prof_bytes: bytes) -> None:
         log.warning("portable PlayerData profiles.ini mirror failed: %s", p_exc)
 
 
-def _mirror_portable_scores(src_path: Path) -> None:
+def _mirror_portable_scores(src_path: Path, force: bool = False) -> None:
     """Keep portable CloneHero/GameData/scoredata.bin (and PlayerData if present) mirrored from newest local scoredata.bin."""
     if not src_path.is_file():
         return
@@ -1297,7 +1297,7 @@ def _mirror_portable_scores(src_path: Path) -> None:
             if target_file.is_file():
                 if _sha256_bytes(target_file.read_bytes()) == src_sha:
                     continue
-                if target_file.stat().st_mtime > src_mtime + 1.0:
+                if not force and target_file.stat().st_mtime > src_mtime + 1.0:
                     continue
                 shutil.copy2(target_file, target_file.with_suffix(".bin.bak"))
             _atomic_write_bytes(target_file, src_bytes, mtime=src_mtime)
@@ -1504,7 +1504,7 @@ def apply_sync_bundle_bytes(raw_zip: bytes) -> dict[str, Any]:
                             ledger_dirty = True
                             applied.append(safe)
 
-                        _mirror_portable_scores(dst)
+                        _mirror_portable_scores(dst, force=True)
                         continue
 
                     # Setlists / Custom files
@@ -2826,8 +2826,9 @@ def _run_songs_diff_job(job_id: str, peer_url: str, push_phone: bool, phone: str
                             phone_deleted += 1
                         else:
                             errors.append(f"phone_del:{rel}")
-                    # Push missing or updated songs to phone
-                    missing_phone = sorted((local_set - phone_set) | (updated_for_phone & local_set))
+                    # Push missing or updated Suno Originals to phone (skip multi-GB PC custom packs over wireless ADB)
+                    suno_local = {r for r in local_set if r.startswith("Suno Originals/")}
+                    missing_phone = sorted((suno_local - phone_set) | (updated_for_phone & suno_local))
                     for idx, rel in enumerate(missing_phone, 1):
                         update("running", min(98, int(85 + 13 * idx / max(1, len(missing_phone)))), f"Phone {idx}/{len(missing_phone)}: {rel.rsplit('/', 1)[-1]}")
                         if _push_song_to_phone(phone, rel):
