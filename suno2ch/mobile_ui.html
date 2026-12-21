@@ -58,14 +58,14 @@
   </header>
   <div class="card">
     <form id="chartForm">
-      <label>1. Upload MP3 / WAV from Phone (Best for Suno v6)</label>
+      <label>1. Upload Audio or Video from Phone (MP3, WAV, MP4, MOV, MKV…)</label>
       <label class="dropzone" id="dropzone">
-        <input type="file" id="fileInput" accept=".mp3,.wav,.m4a,.ogg,.flac,audio/*" />
-        <strong id="fileLabel">Tap to pick a Suno MP3 / WAV</strong>
-        <span>In Suno: tap ⋯ → Download → MP3 Audio, then pick here</span>
+        <input type="file" id="fileInput" accept="audio/*,video/*,.mp3,.wav,.m4a,.ogg,.opus,.flac,.aac,.mp4,.mov,.mkv,.webm,.avi,.m4v,.3gp" />
+        <strong id="fileLabel">Tap to pick an audio or video file</strong>
+        <span>Audio files or MP4/MOV/MKV videos (audio is extracted automatically)</span>
       </label>
-      <label for="sunoUrl">2. Suno Song or Playlist Link (Optional with MP3 = auto Cover Art!)</label>
-      <input type="url" id="sunoUrl" placeholder="https://suno.com/song/..." autocomplete="off" />
+      <label for="sunoUrl">2. Suno, Video, or Media Link (Optional with file = auto Cover Art!)</label>
+      <input type="url" id="sunoUrl" placeholder="https://suno.com/song/... or video/media URL" autocomplete="off" />
       <div class="hint">Paste a Suno link alone for direct tracks, or alongside an MP3 to auto-fill Title, Artist &amp; Cover Art.</div>
       <div class="row2">
         <div><label for="title">Title (optional)</label><input type="text" id="title" placeholder="Auto from Suno/file" /></div>
@@ -103,7 +103,7 @@ const dropzone = document.getElementById("dropzone");
 const fileLabel = document.getElementById("fileLabel");
 fileInput.addEventListener("change", () => {
   if (fileInput.files.length > 0) { dropzone.classList.add("has-file"); fileLabel.textContent = "Selected: " + fileInput.files[0].name; }
-  else { dropzone.classList.remove("has-file"); fileLabel.textContent = "Tap to pick a Suno MP3 / WAV"; }
+  else { dropzone.classList.remove("has-file"); fileLabel.textContent = "Tap to pick an audio or video file"; }
 });
 document.querySelectorAll("#densityPills .pill").forEach(el => {
   el.addEventListener("click", () => {
@@ -194,7 +194,7 @@ document.getElementById("chartForm").addEventListener("submit", async (e) => {
         progMsg.textContent = job.message || job.stage;
         if (job.status === "done") {
           clearInterval(poll); progMsg.className = "prog-msg ok"; btn.disabled = false;
-          fileInput.value = ""; dropzone.classList.remove("has-file"); fileLabel.textContent = "Tap to pick a Suno MP3 / WAV";
+          fileInput.value = ""; dropzone.classList.remove("has-file"); fileLabel.textContent = "Tap to pick an audio or video file";
           loadSongs();
         } else if (job.status === "error") {
           clearInterval(poll); progMsg.className = "prog-msg err"; btn.disabled = false;

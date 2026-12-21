@@ -580,7 +580,7 @@ class SunoApi {
     ): String = withContext(Dispatchers.IO) {
         val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
         if (fileUri != null) {
-            val mime = context.contentResolver.getType(fileUri) ?: "audio/mpeg"
+            val mime = context.contentResolver.getType(fileUri) ?: "application/octet-stream"
             val body = object : RequestBody() {
                 override fun contentType() = mime.toMediaType()
                 override fun contentLength(): Long = try {
@@ -1030,7 +1030,7 @@ fun SunoChSection(
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             fileUri = uri
-            fileName = queryDisplayName(context, uri) ?: "Selected audio"
+            fileName = queryDisplayName(context, uri) ?: "Selected media"
         }
     }
 
@@ -1126,7 +1126,7 @@ fun SunoChSection(
                 color = if (fileName != null) ChColors.Green.copy(alpha = 0.14f) else ChColors.SurfaceHigh.copy(alpha = 0.65f),
                 border = BorderStroke(1.dp, if (fileName != null) ChColors.Green.copy(alpha = 0.55f) else ChColors.Border),
                 shape = RoundedCornerShape(14.dp),
-                onClick = { picker.launch(arrayOf("audio/*")) },
+                onClick = { picker.launch(arrayOf("audio/*", "video/*", "application/ogg")) },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -1142,7 +1142,7 @@ fun SunoChSection(
                     )
                     Column(Modifier.weight(1f)) {
                         Text(
-                            text = fileName ?: "Pick Audio File",
+                            text = fileName ?: "Pick Audio or Video",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             color = ChColors.Text,
@@ -1150,7 +1150,7 @@ fun SunoChSection(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = if (fileName != null) "Tap to change" else "MP3 · WAV · M4A · FLAC",
+                            text = if (fileName != null) "Tap to change" else "MP3 · WAV · MP4 · MOV · MKV · FLAC",
                             fontSize = 11.sp,
                             color = ChColors.Muted,
                         )
@@ -1171,7 +1171,7 @@ fun SunoChSection(
             OutlinedTextField(
                 value = sunoUrl,
                 onValueChange = { sunoUrl = it },
-                label = { Text("Suno link (optional)") },
+                label = { Text("Suno, Video, or Media link (optional)") },
                 leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 trailingIcon = if (sunoUrl.isNotBlank()) {
                     { IconButton(onClick = { sunoUrl = "" }) { Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp)) } }

@@ -247,15 +247,112 @@ def fetch_suno_song(url_or_id: str, work_dir: Path) -> tuple[Path, Optional[Path
     return audio_path, cover_path, meta
 
 
+def fetch_any_url_source(url: str, work_dir: Path) -> tuple[Path, Optional[Path], SongMeta]:
+    """Fetch audio/video + cover art + metadata from Suno, a direct media URL, or yt-dlp."""
+    clean_url = (url or "").strip()
+    if extract_suno_id(clean_url):
+        return fetch_suno_song(clean_url, work_dir)
+
+    parsed = urllib.parse.urlparse(clean_url)
+    if parsed.scheme not in ("http", "https"):
+        raise RuntimeError(f"Unsupported URL scheme: {parsed.scheme or 'none'}")
+
+    path_ext = Path(urllib.parse.unquote(parsed.path)).suffix.lower()
+    direct_exts = {
+        ".mp3", ".wav", ".m4a", ".ogg", ".opus", ".flac", ".aac", ".wma", ".aiff", ".aif",
+        ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".3gp", ".ts", ".mts", ".flv", ".wmv",
+    }
+    if path_ext in direct_exts:
+        dest = work_dir / f"direct_{uuid.uuid4().hex[:8]}{path_ext}"
+        _http_download(clean_url, dest, timeout=180)
+        if dest.stat().st_size > 1024:
+            raw_title = Path(urllib.parse.unquote(parsed.path)).stem.replace("_", " ").strip() or "Downloaded Media"
+            return dest, None, SongMeta(title=raw_title)
+
+    yt_dlp_bin = shutil.which("yt-dlp")
+    cmd_prefix = [yt_dlp_bin] if yt_dlp_bin else [sys.executable, "-m", "yt_dlp"]
+    out_tpl = str(work_dir / "ytdlp_media.%(ext)s")
+    cmd = [
+        *cmd_prefix,
+        "--no-playlist",
+        "--no-warnings",
+        "--write-info-json",
+        "--write-thumbnail",
+        "-f", "bestaudio/best",
+        "-o", out_tpl,
+        clean_url,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if res.returncode != 0:
+        err_txt = (res.stderr or res.stdout or "").strip()
+        if "No module named yt_dlp" in err_txt:
+            raise RuntimeError(
+                "Non-Suno webpage URLs require yt-dlp (pip install yt-dlp), or download the MP3/MP4 and upload it directly."
+            )
+        raise RuntimeError(f"Could not download media from URL: {err_txt[:220] or 'yt-dlp failed'}")
+
+    media_files = [
+        p for p in sorted(work_dir.glob("ytdlp_media.*"))
+        if p.is_file() and not p.name.endswith(".json") and p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".part")
+    ]
+    if not media_files:
+        raise RuntimeError("No media file produced from URL.")
+    audio_src = media_files[0]
+
+    cover_src: Optional[Path] = None
+    for ext_img in (".jpg", ".jpeg", ".png", ".webp"):
+        cands = list(work_dir.glob(f"ytdlp_media*{ext_img}"))
+        if cands:
+            cover_src = cands[0]
+            break
+
+    title = "Downloaded Track"
+    artist = "Suno2CH"
+    info_files = list(work_dir.glob("ytdlp_media*.info.json"))
+    if info_files:
+        try:
+            info = json.loads(info_files[0].read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(info, dict):
+                title = str(info.get("title") or title).strip() or title
+                artist = str(info.get("artist") or info.get("uploader") or info.get("channel") or artist).strip() or artist
+        except Exception:
+            pass
+
+    return audio_src, cover_src, SongMeta(title=title, artist=artist)
+
+
+def extract_video_thumbnail(src: Path, dest_jpg: Path) -> Optional[Path]:
+    """Extract a representative frame from a video file to use as album art when none is provided."""
+    for seek in ("00:00:03", "00:00:00"):
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-ss", seek,
+            "-i", str(src),
+            "-frames:v", "1",
+            "-q:v", "2",
+            str(dest_jpg),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode == 0 and dest_jpg.is_file() and dest_jpg.stat().st_size > 100:
+            return dest_jpg
+    return None
+
+
 def decode_to_wav_44k_stereo(src: Path, dest: Path) -> Path:
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-i", str(src),
+        "-vn",
         "-ar", "44100", "-ac", "2",
         "-c:a", "pcm_f32le",
         str(dest),
     ]
-    subprocess.run(cmd, check=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not dest.is_file() or dest.stat().st_size <= 44:
+        err = (res.stderr or "").strip()[:220]
+        raise RuntimeError(
+            f"Could not extract audio from '{src.name}'" + (f": {err}" if err else " (no audio stream or unsupported codec)")
+        )
     return dest
 
 
@@ -1787,9 +1884,13 @@ def chart_song(
                     meta = SongMeta(title=src_path.stem.replace("_", " ").strip())
             else:
                 meta = SongMeta(title=src_path.stem.replace("_", " ").strip())
+            if cover_src is None and src_path.suffix.lower() in (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".3gp", ".ts", ".mts", ".m2ts", ".flv", ".wmv", ".mpg", ".mpeg"):
+                cover_src = extract_video_thumbnail(src_path, work / "video_thumb.jpg")
         else:
-            report("downloading", 8, "Downloading Suno audio & cover art...")
-            audio_src, cover_src, meta = fetch_suno_song(source, work)
+            report("downloading", 8, "Downloading media & metadata...")
+            audio_src, cover_src, meta = fetch_any_url_source(source, work)
+            if cover_src is None and audio_src.suffix.lower() in (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".3gp", ".ts", ".mts", ".m2ts", ".flv", ".wmv", ".mpg", ".mpeg"):
+                cover_src = extract_video_thumbnail(audio_src, work / "video_thumb.jpg")
 
         if title_override and title_override.strip():
             meta.title = title_override.strip()

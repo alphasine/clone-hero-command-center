@@ -161,6 +161,26 @@ def test_auth_cors_limits_and_zip_safety() -> None:
             finally:
                 ps.MAX_SMALL_BODY_BYTES = old_small
 
+            # Video upload (.mp4) & MIME-inferred extension are accepted by /api/chart
+            with mock.patch.object(ps, "_run_chart_job") as m_job:
+                r_mp4 = client.post(
+                    "/api/chart",
+                    files={"file": ("guitar_solo.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+                    headers=auth,
+                )
+                assert r_mp4.status_code == 200, f"Expected 200 on .mp4 upload, got {r_mp4.status_code}: {r_mp4.text}"
+                assert m_job.called
+                saved_src = Path(m_job.call_args.args[1])
+                assert saved_src.suffix == ".mp4"
+                saved_src.unlink(missing_ok=True)
+
+                r_bad_ext = client.post(
+                    "/api/chart",
+                    files={"file": ("malware.exe", b"MZ", "application/octet-stream")},
+                    headers=auth,
+                )
+                assert r_bad_ext.status_code == 400
+
             # ZIP traversal, missing notes.chart, and decompression bomb rejected
             ps.MAX_UPLOAD_BYTES = 120 * 1024 * 1024
             trav = _zip_bytes([("../evil/notes.chart", b"[Song]\n{\n}\n")])
@@ -243,8 +263,32 @@ def test_invalid_chart_and_partial_sync_jobs() -> None:
                 os.environ["CH_BRIDGE_TOKEN"] = old_tok
 
 
+def test_video_audio_extraction_with_ffmpeg() -> None:
+    import shutil
+    import subprocess
+    if not shutil.which("ffmpeg"):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        mp4 = Path(td) / "sample_video.mp4"
+        wav = Path(td) / "extracted.wav"
+        thumb = Path(td) / "thumb.jpg"
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.4",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4",
+            "-c:v", "mpeg4", "-c:a", "aac", "-shortest",
+            str(mp4),
+        ]
+        subprocess.run(cmd, check=True)
+        out_wav = suno2ch.decode_to_wav_44k_stereo(mp4, wav)
+        assert out_wav.is_file() and out_wav.stat().st_size > 1000
+        out_thumb = suno2ch.extract_video_thumbnail(mp4, thumb)
+        assert out_thumb is not None and out_thumb.is_file() and out_thumb.stat().st_size > 100
+
+
 if __name__ == "__main__":
     test_bind_host_defaults_loopback()
     test_auth_cors_limits_and_zip_safety()
     test_invalid_chart_and_partial_sync_jobs()
+    test_video_audio_extraction_with_ffmpeg()
     print("ALL SUNO2CH SECURITY AND JOB TESTS PASSED")

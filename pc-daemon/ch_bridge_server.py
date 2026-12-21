@@ -1631,7 +1631,7 @@ def fetch_peer_bundle(peer_url: str) -> Optional[bytes]:
 # --- HTTP Handler ---
 # --- Suno2CH reverse proxy: /suno/<path> -> http://127.0.0.1:18771/<path> ---
 SUNO2CH_UPSTREAM = ("127.0.0.1", 18771)
-SUNO_PROXY_MAX_BODY = 120 * 1024 * 1024
+SUNO_PROXY_MAX_BODY = 500 * 1024 * 1024
 _HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
                 "transfer-encoding", "upgrade", "host", "content-length"}
 

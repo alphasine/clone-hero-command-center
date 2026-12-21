@@ -53,8 +53,32 @@ UPLOAD_CACHE_DIR = Path(os.environ.get("SUNO2CH_UPLOAD_DIR", str(Path(__file__).
 BRIDGE_STATUS_URL = os.environ.get("CH_BRIDGE_URL", "http://127.0.0.1:18770/status")
 UI_HTML_PATH = Path(__file__).parent / "mobile_ui.html"
 
-MAX_UPLOAD_BYTES = 120 * 1024 * 1024
-MAX_UNZIPPED_BYTES = 200 * 1024 * 1024
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+MAX_UNZIPPED_BYTES = 500 * 1024 * 1024
+ALLOWED_MEDIA_EXTS = {
+    ".mp3", ".wav", ".m4a", ".ogg", ".opus", ".flac", ".aac", ".wma", ".aiff", ".aif", ".alac",
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".3gp", ".3g2", ".ts", ".mts", ".m2ts", ".flv", ".wmv", ".mpg", ".mpeg",
+}
+_MIME_TO_EXT = {
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/ogg": ".ogg",
+    "application/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/flac": ".flac",
+    "audio/aac": ".aac",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+    "video/webm": ".webm",
+    "video/x-msvideo": ".avi",
+    "video/3gpp": ".3gp",
+    "video/mp2t": ".ts",
+}
 MAX_SMALL_BODY_BYTES = 1 * 1024 * 1024
 MAX_ZIP_ENTRIES = 500
 MAX_JOBS_RETAINED = 100
@@ -1131,9 +1155,12 @@ async def api_chart(
     meta_url: Optional[str] = None
 
     if file is not None and file.filename:
-        ext = Path(file.filename).suffix.lower() or ".mp3"
-        if ext not in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"):
-            raise HTTPException(status_code=400, detail=f"Unsupported audio format: {ext}")
+        ext = Path(file.filename).suffix.lower()
+        if not ext:
+            ctype = (file.content_type or "").split(";")[0].strip().lower()
+            ext = _MIME_TO_EXT.get(ctype, ".mp3")
+        if ext not in ALLOWED_MEDIA_EXTS:
+            raise HTTPException(status_code=400, detail=f"Unsupported media format: {ext}")
         saved = UPLOAD_CACHE_DIR / f"{uuid.uuid4().hex}{ext}"
         written = 0
         try:
@@ -1144,7 +1171,7 @@ async def api_chart(
                         break
                     written += len(chunk)
                     if written > MAX_UPLOAD_BYTES:
-                        raise HTTPException(status_code=413, detail="Upload too large (max 120 MB)")
+                        raise HTTPException(status_code=413, detail="Upload too large (max 500 MB)")
                     out.write(chunk)
         except Exception:
             saved.unlink(missing_ok=True)
