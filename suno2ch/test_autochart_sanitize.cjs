@@ -130,4 +130,28 @@ const {
   assert(/192 = N 32 0/.test(drumsSec) && /192 = N 66 0/.test(drumsSec), "Pro Drums markers were altered!");
 }
 
+// 7. cascadeHopo ("Rainfall Flow") eliminates same-fret double HOPOs into diagonal cascades
+{
+  const repeatedHopos = [
+    "192 = N 2 0",
+    "192 = N 5 0",
+    "240 = N 2 0",
+    "240 = N 5 0",
+    "288 = N 2 0",
+    "288 = N 5 0",
+    "336 = N 2 0",
+    "336 = N 5 0",
+  ].join("\n");
+  const res = sanitizeTrackBody(repeatedHopos, "ExpertSingle", { cascadeHopo: true });
+  const singleFrets = [];
+  for (const line of res.text.split("\n")) {
+    const m = line.trim().match(/^(\d+)\s*=\s*N\s+([0-4])\s+\d+$/);
+    if (m) singleFrets.push(Number(m[2]));
+  }
+  assert.strictEqual(singleFrets.length, 4);
+  for (let i = 1; i < singleFrets.length; i += 1) {
+    assert.notStrictEqual(singleFrets[i], singleFrets[i - 1], `Same-fret double HOPO survived cascadeHopo: ${singleFrets}`);
+  }
+}
+
 console.log("ALL AUTOCHART SANITIZE TESTS PASSED");

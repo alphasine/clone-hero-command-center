@@ -79,6 +79,8 @@ data class ChartStyleControls(
     val movement: Int? = null,
     val guidanceScale: Float? = null, // null = auto, else 1.0..8.0 (step 0.5)
     val forceSolo: Boolean = false,
+    val cascadeHopo: Boolean = false,
+    val audioEnhance: Boolean = true,
     val randomSeed: Boolean = true,
     val fixedSeed: String = "",
     val parts: Set<String> = setOf("guitar"),
@@ -102,6 +104,8 @@ data class ChartStyleControls(
         put("movement", movement?.toString() ?: "auto")
         put("guidance_scale", if (guidanceScale == null) "auto" else formatOneDec(guidanceScale))
         put("force_solo", forceSolo)
+        put("cascade_hopo", cascadeHopo)
+        put("audio_enhance", audioEnhance)
         put("solos", true)
         put("seed_mode", if (randomSeed || fixedSeed.isBlank()) "random" else "fixed")
         put("seed", if (randomSeed) "" else fixedSeed.trim())
@@ -124,7 +128,26 @@ val CHART_RECIPES = listOf(
         shortLabel = "Classic GH",
         tagline = "Balanced strums, chords & hammer-ons.",
         applyTo = { c ->
-            c.copy(recipeId = "classic", preset = "standard", chords = null, hopos = null, taps = null, movement = null, forceSolo = false)
+            c.copy(recipeId = "classic", preset = "standard", chords = null, hopos = null, taps = null, movement = null, forceSolo = false, cascadeHopo = false)
+        },
+    ),
+    ChartRecipe(
+        id = "rainfall",
+        label = "Rainfall HOPO",
+        shortLabel = "Rainfall",
+        tagline = "Smooth cascading diagonal HOPOs — zero awkward same-fret double HOPOs.",
+        applyTo = { c ->
+            c.copy(
+                recipeId = "rainfall",
+                preset = "wild",
+                chords = 0,
+                hopos = 6,
+                taps = 1,
+                movement = 6,
+                guidanceScale = 5.5f,
+                forceSolo = true,
+                cascadeHopo = true,
+            )
         },
     ),
     ChartRecipe(
@@ -608,6 +631,8 @@ class SunoApi {
         mb.addFormDataPart("movement", controls.movement?.toString() ?: "auto")
         mb.addFormDataPart("guidance_scale", if (controls.guidanceScale == null) "auto" else formatOneDec(controls.guidanceScale))
         mb.addFormDataPart("force_solo", if (controls.forceSolo) "true" else "false")
+        mb.addFormDataPart("cascade_hopo", if (controls.cascadeHopo) "true" else "false")
+        mb.addFormDataPart("audio_enhance", if (controls.audioEnhance) "true" else "false")
         mb.addFormDataPart("solos", "true")
         mb.addFormDataPart("seed_mode", if (controls.randomSeed || controls.fixedSeed.isBlank()) "random" else "fixed")
         mb.addFormDataPart("seed", if (controls.randomSeed) "" else controls.fixedSeed.trim())
@@ -937,6 +962,8 @@ private fun parseSongReport(j: JSONObject): SongReport {
             movement = optKnob("knobMovement", "movement"),
             guidanceScale = gsVal,
             forceSolo = ctrlObj.optBoolean("forceSolo", false),
+            cascadeHopo = ctrlObj.optBoolean("cascadeHopo", false),
+            audioEnhance = ctrlObj.optBoolean("audioEnhance", true),
             randomSeed = true,
             parts = metaParts.filter { it in PART_ORDER }.toSet().ifEmpty { setOf("guitar") },
         )
@@ -1924,20 +1951,34 @@ fun ChartStyleControlsEditor(
                         }
                     }
 
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         FilterChip(
                             selected = controls.forceSolo,
                             onClick = { onChange(controls.copy(forceSolo = !controls.forceSolo, recipeId = "custom")) },
                             label = { Text("Force Solo", fontSize = 11.sp) },
                         )
+                        FilterChip(
+                            selected = controls.cascadeHopo,
+                            onClick = { onChange(controls.copy(cascadeHopo = !controls.cascadeHopo, recipeId = "custom")) },
+                            label = { Text("Rainfall Flow", fontSize = 11.sp) },
+                        )
                         if (showSeedControls) {
+                            FilterChip(
+                                selected = controls.audioEnhance,
+                                onClick = { onChange(controls.copy(audioEnhance = !controls.audioEnhance)) },
+                                label = { Text("Clean Audio", fontSize = 11.sp) },
+                            )
                             FilterChip(
                                 selected = controls.randomSeed,
                                 onClick = { onChange(controls.copy(randomSeed = !controls.randomSeed)) },
                                 label = { Text(if (controls.randomSeed) "Random Seed" else "Fixed Seed", fontSize = 11.sp) },
                             )
                         }
-                        Spacer(Modifier.weight(1f))
                         TextButton(onClick = onReset, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
                             Text("Reset", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }

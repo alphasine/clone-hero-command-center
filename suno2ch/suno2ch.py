@@ -338,6 +338,29 @@ def extract_video_thumbnail(src: Path, dest_jpg: Path) -> Optional[Path]:
     return None
 
 
+def enhance_audio_for_charting(src_wav: Path, dest_wav: Path) -> Path:
+    """Apply studio cleanup (45 Hz highpass, light FFT denoise, EBU R128 loudness norm) locally.
+
+    Improves transient clarity for Demucs & Fretformer 3 on quiet phone recordings and videos.
+    Falls back cleanly to src_wav if a filter fails.
+    """
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-i", str(src_wav),
+        "-af", "highpass=f=45,afftdn=nf=-25,loudnorm=I=-14:TP=-1.0:LRA=11",
+        "-ar", "44100", "-ac", "2",
+        "-c:a", "pcm_f32le",
+        str(dest_wav),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode == 0 and dest_wav.is_file() and dest_wav.stat().st_size > 44:
+            return dest_wav
+    except Exception:
+        pass
+    return src_wav
+
+
 def decode_to_wav_44k_stereo(src: Path, dest: Path) -> Path:
     cmd = [
         "ffmpeg", "-y", "-v", "error",
@@ -1901,6 +1924,9 @@ def chart_song(
 
         report("decoding", 15, "Decoding audio to 44.1 kHz studio WAV...")
         mix_wav = decode_to_wav_44k_stereo(audio_src, work / "mix.wav")
+        if (gen_options or {}).get("audioEnhance", True):
+            report("decoding", 17, "Cleaning & normalizing audio for clearer note detection...")
+            mix_wav = enhance_audio_for_charting(mix_wav, work / "mix_clean.wav")
 
         if meta.album and meta.album != "Suno Originals" and meta.album.lower() != meta.title.lower():
             folder_name = sanitize_filename(f"{meta.album} - {meta.title}")

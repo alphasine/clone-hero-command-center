@@ -226,6 +226,7 @@ function normalizeRunOptions(raw = {}) {
     guidanceScale,
     solos: normalizeBool(raw.solos, true),
     forceSolo: normalizeBool(raw.forceSolo ?? raw.force_solo, false),
+    cascadeHopo: normalizeBool(raw.cascadeHopo ?? raw.cascade_hopo, false),
     seedMode,
     resolvedSeed,
     parts: orderedParts,
@@ -456,8 +457,9 @@ function ensureStarPowerPhrases(trackText, fallbackTrackText = "") {
  * per-tick fret entries so Clone Hero / validate_chart.py sees 0 open notes
  * and 0 duplicate frets.
  */
-function sanitizeTrackBody(body, sectionName = "ExpertSingle") {
+function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
   const maxFret = DIFF_MAX_FRET[sectionName] ?? 4;
+  const cascadeHopo = Boolean(opts && opts.cascadeHopo) && (sectionName.endsWith("Single") || sectionName.endsWith("DoubleBass"));
   const lines = body.split(/\r?\n/);
   const notesByTick = new Map(); // tick -> Map(fret -> maxLen)
   const otherEvents = []; // { tick, line }
@@ -495,14 +497,48 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle") {
   const noteTicks = [...notesByTick.keys()].sort((a, b) => a - b);
   let noteTickIdx = 0;
   let eventCount = 0;
+  let prevSingleFret = null;
+  let prevSingleTick = -999999;
+  let cascadeDir = 1;
   for (const tk of sortedTicks) {
     const fmap = notesByTick.get(tk);
     if (fmap) {
       const frets = [...fmap.keys()].sort((a, b) => a - b);
       const playFrets = frets.filter((f) => f >= 0 && f <= 4);
-      const modFrets = frets.filter((f) => f === 5 || f === 6);
+      let modFrets = frets.filter((f) => f === 5 || f === 6);
       const maxOrigSustain = playFrets.reduce((mx, f) => Math.max(mx, fmap.get(f) || 0), 0);
-      const kept = clampChordToAllowed(playFrets, maxFret);
+      let kept = clampChordToAllowed(playFrets, maxFret);
+      if (cascadeHopo && kept.length === 1) {
+        let curFret = kept[0];
+        const origFret = curFret;
+        const dt = tk - prevSingleTick;
+        if (prevSingleFret !== null && curFret === prevSingleFret && dt <= 192) {
+          const isHopoOrFast = modFrets.includes(5) || modFrets.includes(6) || dt <= 96;
+          if (isHopoOrFast && maxFret >= 1) {
+            let nextFret = curFret + cascadeDir;
+            if (nextFret > maxFret || nextFret < 0) {
+              cascadeDir = -cascadeDir;
+              nextFret = curFret + cascadeDir;
+            }
+            curFret = Math.max(0, Math.min(maxFret, nextFret));
+            kept = [curFret];
+          } else {
+            modFrets = modFrets.filter((m) => m !== 5);
+          }
+        }
+        if (prevSingleFret !== null && curFret !== prevSingleFret) {
+          cascadeDir = curFret > prevSingleFret ? 1 : -1;
+        }
+        prevSingleFret = curFret;
+        prevSingleTick = tk;
+        if (kept[0] !== origFret) {
+          const origLen = fmap.get(origFret) || maxOrigSustain || 0;
+          fmap.delete(origFret);
+          fmap.set(kept[0], origLen);
+        }
+      } else if (kept.length !== 1) {
+        prevSingleFret = null;
+      }
       if (kept.length > 0) eventCount += 1;
       const nextNoteTick = noteTicks[noteTickIdx + 1];
       for (const f of kept) {
@@ -779,7 +815,7 @@ async function main() {
       const rawBody = extractSection(r.chartText, secName);
       if (!rawBody) throw new Error("Inpaint output missing [" + secName + "]");
       if (ip.part === "guitar" || ip.part === "bass") {
-        const cleaned = sanitizeTrackBody(rawBody, secName);
+        const cleaned = sanitizeTrackBody(rawBody, secName, opts);
         const withSp = ensureStarPowerPhrases(cleaned.text, extractSection(currentChart, secName) || "");
         currentChart = replaceChartSection(currentChart, secName, withSp);
       } else {
@@ -831,7 +867,7 @@ async function main() {
     if (diff === "expert") expertChart = r.chartText;
     const rawBody = extractSection(r.chartText, secName);
     if (!rawBody) throw new Error("Missing [" + secName + "] in Fretformer 3 output for " + diff);
-    const cleaned = sanitizeTrackBody(rawBody, secName);
+    const cleaned = sanitizeTrackBody(rawBody, secName, opts);
     tracks[secName] = ensureStarPowerPhrases(cleaned.text, tracks.ExpertSingle || "");
     counts[secName] = cleaned.eventCount;
   }
@@ -871,7 +907,7 @@ async function main() {
       const rawBody = extractSection(r.chartText, secName);
       if (!rawBody) continue;
       const retimed = await retimeBodyIfNeeded(rawBody, r.chartText, merged, partTracksMod);
-      const cleaned = sanitizeTrackBody(retimed, diffCap + "Single");
+      const cleaned = sanitizeTrackBody(retimed, diffCap + "Single", opts);
       const withSp = ensureStarPowerPhrases(cleaned.text, expertBassText || tracks.ExpertSingle);
       if (diff === "expert") expertBassText = withSp;
       extraSections.push("[" + secName + "]\n{\n" + withSp + "\n}");
