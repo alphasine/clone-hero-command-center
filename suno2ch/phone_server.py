@@ -1179,8 +1179,8 @@ async def api_chart(
         source = str(saved)
         cleanup_path = saved
         meta_url = suno_url if suno_url else None
-        if not title_o and not meta_url:
-            title_o = Path(file.filename).stem.replace("_", " ").strip()
+        if not title_o and (not meta_url or not suno2ch.extract_suno_id(meta_url)):
+            title_o = Path(file.filename).stem.replace("_", " ").strip() or None
     elif suno_url:
         source = suno_url
     else:
@@ -1482,17 +1482,17 @@ def _push_phone(folder: str) -> str:
         return "error: song folder missing"
     remote = f"{PHONE_SONGS_DIR}/Suno Originals/{folder}"
     try:
-        r = _adb_run(adb, ["-s", serial, "shell", f"mkdir -p {shlex.quote(remote)}"], timeout=20)
+        r = _adb_run(adb, ["-s", serial, "shell", f"mkdir -p {shlex.quote(remote)}"], timeout=10)
         if r.returncode != 0:
             return "offline: " + ((r.stderr or r.stdout).strip()[:160] or "mkdir failed")
         pushed = 0
         for f in sorted(src.iterdir()):
             if f.is_file() and not f.name.startswith("."):
-                r = _adb_run(adb, ["-s", serial, "push", str(f), f"{remote}/{f.name}"], timeout=180)
+                r = _adb_run(adb, ["-s", serial, "push", str(f), f"{remote}/{f.name}"], timeout=45)
                 if r.returncode != 0:
                     return "error: push " + f.name + " failed: " + ((r.stderr or r.stdout).strip()[:160])
                 pushed += 1
-        chk = _adb_run(adb, ["-s", serial, "shell", f"ls -1 {shlex.quote(remote)}"], timeout=20)
+        chk = _adb_run(adb, ["-s", serial, "shell", f"ls -1 {shlex.quote(remote)}"], timeout=10)
         names = {line.strip() for line in (chk.stdout or "").splitlines() if line.strip()}
         if "notes.chart" in names and ("song.ogg" in names or "guitar.ogg" in names):
             return "ok"

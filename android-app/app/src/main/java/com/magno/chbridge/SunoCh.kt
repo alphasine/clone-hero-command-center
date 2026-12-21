@@ -700,7 +700,16 @@ class SunoApi {
 
     suspend fun job(base: String, id: String): JobState = withContext(Dispatchers.IO) {
         client.newCall(Request.Builder().url("$base/api/jobs/$id").build()).execute().use { r ->
-            val j = JSONObject(r.body?.string().orEmpty())
+            val txt = r.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                throw IllegalStateException(detail?.ifBlank { null } ?: "HTTP ${r.code}")
+            }
+            val j = JSONObject(txt)
+            val statusStr = j.optString("status")
+            if (statusStr.isBlank()) {
+                throw IllegalStateException("Malformed job status response")
+            }
             val resObj = j.optJSONObject("result")
             val summary = if (resObj != null && resObj.has("folder_name")) {
                 val valObj = resObj.optJSONObject("validation")
