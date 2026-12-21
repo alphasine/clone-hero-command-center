@@ -17,6 +17,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -1017,6 +1019,21 @@ fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
     }
 }.getOrNull()
 
+private data class SunoLibrarySnapshot(
+    val serverOk: Boolean,
+    val serverInfo: String,
+    val songs: List<SunoSongRow>,
+    val models: ModelsStatus,
+)
+
+private object SunoLibraryCache {
+    private val map = HashMap<String, SunoLibrarySnapshot>()
+    fun get(base: String): SunoLibrarySnapshot? = map[base]
+    fun put(base: String, snap: SunoLibrarySnapshot) {
+        map[base] = snap
+    }
+}
+
 @Composable
 fun SunoChSection(
     desktopBridgeUrl: String,
@@ -1047,7 +1064,8 @@ fun SunoChSection(
     var artist by remember { mutableStateOf("") }
     var controls by remember { mutableStateOf(ChartStyleControls()) }
     var styleExpanded by remember { mutableStateOf(false) }
-    var modelsStatus by remember { mutableStateOf(ModelsStatus()) }
+    val cachedSnap = remember(base) { SunoLibraryCache.get(base) }
+    var modelsStatus by remember(base) { mutableStateOf(cachedSnap?.models ?: ModelsStatus()) }
     var installingPack by remember { mutableStateOf(false) }
 
     var running by remember { mutableStateOf(false) }
@@ -1055,9 +1073,10 @@ fun SunoChSection(
     var status by remember { mutableStateOf<String?>(null) }
     var isError by remember { mutableStateOf(false) }
     var lastSummary by remember { mutableStateOf<JobResultSummary?>(null) }
-    var serverInfo by remember { mutableStateOf("Checking $pcLabel...") }
-    var serverOk by remember { mutableStateOf(false) }
-    var songs by remember { mutableStateOf<List<SunoSongRow>>(emptyList()) }
+    var serverInfo by remember(base) { mutableStateOf(cachedSnap?.serverInfo ?: "Checking $pcLabel...") }
+    var serverOk by remember(base) { mutableStateOf(cachedSnap?.serverOk ?: false) }
+    var songs by remember(base) { mutableStateOf(cachedSnap?.songs ?: emptyList()) }
+    var initialLoading by remember(base) { mutableStateOf(cachedSnap == null) }
     var searchQuery by remember { mutableStateOf("") }
     var pendingDelete by remember { mutableStateOf<SunoSongRow?>(null) }
     var previewSong by remember { mutableStateOf<SunoSongRow?>(null) }
@@ -1087,14 +1106,21 @@ fun SunoChSection(
 
     suspend fun refresh() {
         val (ok, info) = api.health(base)
+        val fetchedSongs = if (ok) api.listSongs(base) else emptyList()
+        val fetchedModels = if (ok) api.getModels(base) else modelsStatus
         serverOk = ok
         serverInfo = if (ok) info else "$pcLabel offline"
-        songs = if (ok) api.listSongs(base) else emptyList()
-        onSongCountChanged(songs.size)
-        if (ok) modelsStatus = api.getModels(base)
+        songs = fetchedSongs
+        if (ok) modelsStatus = fetchedModels
+        initialLoading = false
+        SunoLibraryCache.put(base, SunoLibrarySnapshot(ok, serverInfo, fetchedSongs, fetchedModels))
+        onSongCountChanged(fetchedSongs.size)
     }
 
-    LaunchedEffect(base) { refresh() }
+    LaunchedEffect(base) {
+        cachedSnap?.let { onSongCountChanged(it.songs.size) }
+        refresh()
+    }
 
     // Sleek PC Target Switcher (shown in both Studio and Library)
     Surface(
@@ -1207,7 +1233,7 @@ fun SunoChSection(
             OutlinedTextField(
                 value = sunoUrl,
                 onValueChange = { sunoUrl = it },
-                label = { Text("Suno, Video, or Media link (optional)") },
+                label = { Text("Suno or video link (optional)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 trailingIcon = if (sunoUrl.isNotBlank()) {
                     { IconButton(onClick = { sunoUrl = "" }) { Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp)) } }
@@ -1490,14 +1516,19 @@ fun SunoChSection(
             }
 
             if (displaySongs.isEmpty()) {
-                Box(Modifier.fillMaxWidth().padding(vertical = 20.dp), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Rounded.MusicOff, contentDescription = null, tint = ChColors.Dim, modifier = Modifier.size(28.dp))
-                        Text(
-                            if (searchQuery.isNotBlank()) "No matching songs" else "No songs yet",
-                            fontSize = 13.sp,
-                            color = ChColors.Muted,
-                        )
+                Box(Modifier.fillMaxWidth().padding(vertical = 22.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (initialLoading && searchQuery.isBlank()) {
+                            CircularProgressIndicator(color = ChColors.Cyan, strokeWidth = 2.5.dp, modifier = Modifier.size(24.dp))
+                            Text("Loading songs...", fontSize = 13.sp, color = ChColors.Muted)
+                        } else {
+                            Icon(Icons.Rounded.MusicOff, contentDescription = null, tint = ChColors.Dim, modifier = Modifier.size(28.dp))
+                            Text(
+                                if (searchQuery.isNotBlank()) "No matching songs" else "No songs yet",
+                                fontSize = 13.sp,
+                                color = ChColors.Muted,
+                            )
+                        }
                     }
                 }
             }
@@ -1559,14 +1590,14 @@ fun SunoChSection(
                         // Crisp action bar — gives song titles full width on row 1
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Surface(
                                 color = ChColors.Green,
                                 shape = RoundedCornerShape(10.dp),
                                 onClick = { playGameSong = s },
-                                modifier = Modifier.weight(1f).height(34.dp),
+                                modifier = Modifier.weight(1f).height(38.dp),
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1582,7 +1613,7 @@ fun SunoChSection(
                                 color = ChColors.Purple,
                                 shape = RoundedCornerShape(10.dp),
                                 onClick = { previewSong = s },
-                                modifier = Modifier.weight(1f).height(34.dp),
+                                modifier = Modifier.weight(1f).height(38.dp),
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1608,10 +1639,10 @@ fun SunoChSection(
                                             status = "Sync ${s.name}: $res"
                                         }
                                     },
-                                    modifier = Modifier.size(34.dp),
+                                    modifier = Modifier.size(38.dp),
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Rounded.Sync, contentDescription = "Sync", tint = ChColors.Cyan, modifier = Modifier.size(17.dp))
+                                        Icon(Icons.Rounded.Sync, contentDescription = "Sync", tint = ChColors.Cyan, modifier = Modifier.size(18.dp))
                                     }
                                 }
                                 Surface(
@@ -1619,10 +1650,10 @@ fun SunoChSection(
                                     border = BorderStroke(1.dp, ChColors.Red.copy(alpha = 0.35f)),
                                     shape = RoundedCornerShape(10.dp),
                                     onClick = { pendingDelete = s },
-                                    modifier = Modifier.size(34.dp),
+                                    modifier = Modifier.size(38.dp),
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFFCA5A5), modifier = Modifier.size(17.dp))
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFFCA5A5), modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
@@ -1750,7 +1781,7 @@ fun ChartStyleControlsEditor(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(Icons.Rounded.HelpOutline, contentDescription = "Note Guide", tint = ChColors.Cyan, modifier = Modifier.size(13.dp))
+                    Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = "Note Guide", tint = ChColors.Cyan, modifier = Modifier.size(13.dp))
                     Text(if (showLingoGuide) "Hide Guide" else "Note Guide", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ChColors.Cyan)
                 }
             }
@@ -1772,7 +1803,8 @@ fun ChartStyleControlsEditor(
             val sel = controls.recipeId == recipe.id
             val rIcon = when (recipe.id) {
                 "classic" -> Icons.Rounded.MusicNote
-                "hopo_solo" -> Icons.Rounded.TrendingUp
+                "rainfall" -> Icons.Rounded.WaterDrop
+                "hopo_solo" -> Icons.AutoMirrored.Rounded.TrendingUp
                 "tap_shred" -> Icons.Rounded.AutoAwesome
                 "shred" -> Icons.Rounded.LocalFireDepartment
                 "rhythm" -> Icons.Rounded.Bolt
@@ -2111,7 +2143,7 @@ fun ChartLingoGuideCard(onApplyHopoSolo: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    Icon(Icons.Rounded.TrendingUp, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(18.dp))
+                    Icon(Icons.AutoMirrored.Rounded.TrendingUp, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(18.dp))
                     Column(Modifier.weight(1f)) {
                         Text("Tip: Progressive HOPO Solos", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
                         Text("Tap to apply: HOPOs 6 · Travel 5 · Chords 0 · Follow 5.0", fontSize = 9.5.sp, color = Color(0xFFCBD5E1))

@@ -9,12 +9,15 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,12 +30,15 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,6 +76,8 @@ private val DRUM_LANE_COLORS = listOf(
 private val STAR_POWER_CYAN = Color(0xFF38BDF8)
 private val KICK_GOLD = Color(0xFFF59E0B)
 private val INPAINT_PURPLE = Color(0xFF7C5CFF)
+private val PEAK_AMBER = Color(0xFFF59E0B)
+private val CALM_SLATE = Color(0xFF475569)
 
 private const val FLAG_HOPO = 1
 private const val FLAG_TAP = 2
@@ -88,6 +96,13 @@ private fun fmtTime(ms: Long): String {
 }
 
 private const val LOCAL_AFTER_TAKE_ID = "__local_after__"
+
+private data class SectionSummary(
+    val section: PreviewSection,
+    val prettyName: String,
+    val noteCount: Int,
+    val nps: Double,
+)
 
 private fun computeLocalTakeDiff(
     before: PreviewChart,
@@ -132,6 +147,38 @@ private fun computeLocalTakeDiff(
     )
 }
 
+private fun computeDensityBins(track: PreviewTrack?, durationMs: Long): List<Float> {
+    val serverBins = track?.densityBins.orEmpty()
+    if (serverBins.isNotEmpty()) return serverBins
+    val notes = track?.notes.orEmpty()
+    val totalMs = max(1000L, durationMs).toDouble()
+    val numBins = 80
+    if (notes.isEmpty()) return emptyList()
+    val counts = FloatArray(numBins)
+    var maxCount = 0f
+    for (n in notes) {
+        val idx = ((n.ms.toDouble() / totalMs) * numBins).toInt().coerceIn(0, numBins - 1)
+        counts[idx] += 1f
+        if (counts[idx] > maxCount) maxCount = counts[idx]
+    }
+    return if (maxCount <= 0f) emptyList() else counts.map { (it / maxCount).coerceIn(0f, 1f) }
+}
+
+private fun findNearestBarNum(bars: List<PreviewBar>, targetMs: Long): Int {
+    if (bars.isEmpty()) return 1
+    var best = bars.first()
+    var bestDist = Long.MAX_VALUE
+    for (b in bars) {
+        if (targetMs in b.ms..b.endMs) return b.bar
+        val d = abs(b.ms - targetMs)
+        if (d < bestDist) {
+            bestDist = d
+            best = b
+        }
+    }
+    return best.bar
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChartPreviewDialog(
@@ -147,6 +194,8 @@ fun ChartPreviewDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val usePinnedStage = screenHeightDp >= 720
 
     var activeBase by remember(base) { mutableStateOf(base) }
     var fallbackNotice by remember { mutableStateOf<String?>(null) }
@@ -158,6 +207,11 @@ fun ChartPreviewDialog(
     var draftChart by remember { mutableStateOf<PreviewChart?>(null) }
     var draftReport by remember { mutableStateOf<SongReport?>(null) }
     var viewingDraft by remember { mutableStateOf(false) }
+
+    // 3-mode visual A/B comparison: "ghost" | "split" | "solo"
+    var abViewMode by remember { mutableStateOf("ghost") }
+    var compactHighwayUserToggle by remember { mutableStateOf<Boolean?>(null) }
+    var showMapGuide by remember { mutableStateOf(false) }
 
     var activeTakeId by remember { mutableStateOf("") }
     var takes by remember { mutableStateOf<List<TakeInfo>>(emptyList()) }
@@ -182,7 +236,6 @@ fun ChartPreviewDialog(
 
     // 3 clean bottom studio tabs: "listen" | "redo" | "song"
     var studioTab by remember { mutableStateOf("listen") }
-    var sectionFineTuneOpen by remember { mutableStateOf(false) }
 
     // Redo Section state
     var inpaintStartBar by remember { mutableIntStateOf(1) }
@@ -257,7 +310,7 @@ fun ChartPreviewDialog(
     suspend fun loadDraftTake(targetBase: String, info: TakeInfo) {
         try {
             jobError = false
-            jobMsg = "Loading ${info.label} for A/B compare..."
+            jobMsg = "Loading ${cleanTakeLabel(info.label)} for A/B compare..."
             val (dc, dr) = supervisorScope {
                 val cDef = async { api.getChart(targetBase, song.folder, takeId = info.id) }
                 val rDef = async { runCatching { api.getReport(targetBase, song.folder, takeId = info.id) }.getOrNull() }
@@ -277,7 +330,7 @@ fun ChartPreviewDialog(
                     player.seekTo(loopStartMs)
                 }
             }
-            scrollState.animateScrollTo(0)
+            if (!usePinnedStage) scrollState.animateScrollTo(0)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -384,11 +437,19 @@ fun ChartPreviewDialog(
         }
     }
 
-    val showingDraft = viewingDraft && draftChart != null
+    val hasDraftCompare = draftTake != null && draftChart != null
+    val showingDraft = viewingDraft && hasDraftCompare
     val displayedChart = if (showingDraft) draftChart else liveChart
     val displayedReport = if (showingDraft) (draftReport ?: liveReport) else liveReport
+    val referenceChart = if (hasDraftCompare) {
+        if (showingDraft) liveChart else draftChart
+    } else null
 
+    val liveTrack = liveChart?.parts?.get(selectedPart)?.get(selectedDiff)
+    val draftTrack = draftChart?.parts?.get(selectedPart)?.get(selectedDiff)
     val activeTrack = displayedChart?.parts?.get(selectedPart)?.get(selectedDiff)
+    val referenceTrack = referenceChart?.parts?.get(selectedPart)?.get(selectedDiff)
+
     val activeDiffReport: DiffReport? = when (selectedPart) {
         "bass" -> displayedReport?.bassDiffs?.get(selectedDiff)
         "drums" -> displayedReport?.drumDiffs?.get(selectedDiff)
@@ -401,14 +462,14 @@ fun ChartPreviewDialog(
     val selectedBarEnd = barsList.firstOrNull { it.bar == inpaintEndBar }
 
     val highlightStartMs = when {
-        showingDraft && draftTake?.regionMs != null -> draftTake!!.regionMs!!.first
         studioTab == "redo" -> selectedBarStart?.ms
+        hasDraftCompare && draftTake?.regionMs != null -> draftTake!!.regionMs!!.first
         loopEnabled && loopEndMs > loopStartMs -> loopStartMs
         else -> null
     }
     val highlightEndMs = when {
-        showingDraft && draftTake?.regionMs != null -> draftTake!!.regionMs!!.second
         studioTab == "redo" -> selectedBarEnd?.endMs
+        hasDraftCompare && draftTake?.regionMs != null -> draftTake!!.regionMs!!.second
         loopEnabled && loopEndMs > loopStartMs -> loopEndMs
         else -> null
     }
@@ -425,6 +486,19 @@ fun ChartPreviewDialog(
         }
     }
 
+    val sectionSummaries = remember(jumpSections, activeTrack) {
+        val notes = activeTrack?.notes.orEmpty()
+        jumpSections.map { sec ->
+            val (cnt, nps) = computeSectionStats(sec, notes)
+            SectionSummary(
+                section = sec,
+                prettyName = formatSectionTitle(sec.name),
+                noteCount = cnt,
+                nps = nps,
+            )
+        }
+    }
+
     fun selectSectionForRedo(sec: PreviewSection, enableLoop: Boolean = false) {
         inpaintStartBar = sec.startBar.coerceIn(1, maxBarNum)
         inpaintEndBar = sec.endBar.coerceIn(inpaintStartBar, maxBarNum)
@@ -433,10 +507,23 @@ fun ChartPreviewDialog(
         if (enableLoop) loopEnabled = true
     }
 
+    fun updateRangeBars(newStart: Int, newEnd: Int) {
+        val cs = newStart.coerceIn(1, maxBarNum)
+        val ce = newEnd.coerceIn(cs, maxBarNum)
+        inpaintStartBar = cs
+        inpaintEndBar = ce
+        val sb = barsList.firstOrNull { it.bar == cs }
+        val eb = barsList.firstOrNull { it.bar == ce }
+        if (sb != null && eb != null) {
+            loopStartMs = sb.ms
+            loopEndMs = eb.endMs
+        }
+    }
+
     fun triggerRedoSectionDraft(customControls: ChartStyleControls = redoControls) {
         val sBar = barsList.firstOrNull { it.bar == inpaintStartBar } ?: return
         val eBar = barsList.firstOrNull { it.bar == inpaintEndBar } ?: return
-        val secName = jumpSections.firstOrNull { it.startBar == inpaintStartBar && it.endBar == inpaintEndBar }?.name
+        val secName = jumpSections.firstOrNull { it.startBar == inpaintStartBar && it.endBar == inpaintEndBar }?.let { formatSectionTitle(it.name) }
             ?: "Bars $inpaintStartBar–$inpaintEndBar"
         val recLabel = CHART_RECIPES.firstOrNull { it.id == customControls.recipeId }?.shortLabel ?: ""
         val niceLabel = if (recLabel.isNotBlank()) "$secName · $recLabel" else secName
@@ -501,7 +588,7 @@ fun ChartPreviewDialog(
                         val tk = js.draftTake
                         if (tk != null) {
                             loadDraftTake(activeBase, tk)
-                            jobMsg = "Draft ready — toggle A ↔ B above to compare!"
+                            jobMsg = "Draft ready — compare Ghost / Split above!"
                         } else if (beforeChart != null) {
                             val (newChart, newReport) = supervisorScope {
                                 val cDef = async { api.getChart(activeBase, song.folder) }
@@ -536,8 +623,8 @@ fun ChartPreviewDialog(
                             loopEnabled = true
                             playheadMs.longValue = loopStartMs
                             player.seekTo(loopStartMs)
-                            scrollState.animateScrollTo(0)
-                            jobMsg = "Compare A (Before) ↔ B (New) above! (Update $pcLabel to v2.7.0 for Discard/Undo)"
+                            if (!usePinnedStage) scrollState.animateScrollTo(0)
+                            jobMsg = "Compare A (Before) vs B (New) above! (Update $pcLabel to v2.7.0 for Discard/Undo)"
                             onSongUpdated()
                         } else {
                             reloadNonce += 1
@@ -609,7 +696,7 @@ fun ChartPreviewDialog(
                         val tk = js.draftTake
                         if (tk != null) {
                             loadDraftTake(activeBase, tk)
-                            jobMsg = "Full draft ready — toggle A ↔ B above to compare!"
+                            jobMsg = "Full draft ready — compare Ghost / Split above!"
                         } else if (beforeChart != null) {
                             val (newChart, newReport) = supervisorScope {
                                 val cDef = async { api.getChart(activeBase, song.folder) }
@@ -639,8 +726,8 @@ fun ChartPreviewDialog(
                                 diffVsActive = localDiff,
                             )
                             viewingDraft = true
-                            scrollState.animateScrollTo(0)
-                            jobMsg = "Compare A (Before) ↔ B (New) above! (Update $pcLabel to v2.7.0 for Discard/Undo)"
+                            if (!usePinnedStage) scrollState.animateScrollTo(0)
+                            jobMsg = "Compare A (Before) vs B (New) above! (Update $pcLabel to v2.7.0 for Discard/Undo)"
                             onSongUpdated()
                         } else {
                             reloadNonce += 1
@@ -710,6 +797,1109 @@ fun ChartPreviewDialog(
         }
     }
 
+    val effectiveDensityBins = remember(activeTrack, durationMs) {
+        computeDensityBins(activeTrack, durationMs)
+    }
+    val referenceDensityBins = remember(referenceTrack, durationMs, hasDraftCompare) {
+        if (hasDraftCompare) computeDensityBins(referenceTrack, durationMs) else emptyList()
+    }
+
+    // Highway height adapts cleanly so pinned top stage always leaves roomy editing controls below
+    val isCompactHighway = compactHighwayUserToggle ?: (hasDraftCompare || studioTab == "redo")
+    val highwayHeightDp = when {
+        hasDraftCompare && abViewMode == "split" -> if (compactHighwayUserToggle == false) 220.dp else 174.dp
+        compactHighwayUserToggle == false -> 235.dp
+        compactHighwayUserToggle == true -> 158.dp
+        isCompactHighway -> 170.dp
+        else -> 212.dp
+    }
+
+    @Composable
+    fun TopStageContent() {
+        // Header
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            if (coverBitmap != null) {
+                Image(
+                    bitmap = coverBitmap!!.asImageBitmap(),
+                    contentDescription = "Album art",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)),
+                )
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(Brush.linearGradient(listOf(ChColors.Purple, ChColors.Cyan)))
+                ) {
+                    Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color.White, modifier = Modifier.size(21.dp))
+                }
+            }
+            Column(Modifier.weight(1f)) {
+                Text(song.name, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(song.artist, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    bgSyncBadge?.let { sb ->
+                        val badgeCol = when {
+                            sb.contains("err") -> Color(0xFFEF4444)
+                            sb.contains("partial") || sb.contains("Local") -> Color(0xFFF59E0B)
+                            else -> Color(0xFF22C55E)
+                        }
+                        HealthBadge(sb, badgeCol)
+                    }
+                }
+            }
+            Surface(
+                color = ChColors.Green,
+                shape = RoundedCornerShape(999.dp),
+                enabled = displayedChart != null,
+                onClick = {
+                    player.pause()
+                    playGameOpen = true
+                },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Rounded.SportsEsports, contentDescription = "Play Tap Mode", tint = ChColors.GreenDark, modifier = Modifier.size(16.dp))
+                    Text("Play", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.GreenDark)
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(38.dp).clip(CircleShape).background(ChColors.SurfaceHigh),
+            ) {
+                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = ChColors.Text, modifier = Modifier.size(19.dp))
+            }
+        }
+
+        fallbackNotice?.let { notice ->
+            Surface(
+                color = Color(0xFF2B2212),
+                shape = RoundedCornerShape(9.dp),
+                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(notice, color = Color(0xFFFCD34D), fontSize = 10.5.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+            }
+        }
+
+        if (!serverSupportsDrafts && fallbackNotice == null && !loading) {
+            Surface(
+                color = Color(0xFF2B2212),
+                shape = RoundedCornerShape(9.dp),
+                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    "$pcLabel server is on v2.5 — local A/B works; update $pcLabel to v2.7.0 for safe Drafts & Undo.",
+                    color = Color(0xFFFCD34D),
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+
+    @Composable
+    fun LoadedStageControls() {
+        // Single-line horizontal Health Stats Strip (never steals 2 rows!)
+        val rep = displayedReport
+        val bpmShow = if ((rep?.bpmMedian ?: 0.0) > 0) rep!!.bpmMedian else (displayedChart?.bpmMedian ?: 0.0)
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HealthBadge("${"%.0f".format(bpmShow)} BPM", Color(0xFF38BDF8))
+            if (selectedPart != "drums") {
+                val openCount = activeDiffReport?.openNotes ?: 0
+                HealthBadge(
+                    if (openCount == 0) "✓ 0 Open" else "✗ $openCount Open",
+                    if (openCount == 0) Color(0xFF22C55E) else Color(0xFFEF4444),
+                )
+            }
+            activeDiffReport?.let { dr ->
+                HealthBadge("★ ${dr.starPowerPhrases} SP", Color(0xFFF59E0B))
+                HealthBadge("${"%.1f".format(dr.avgNps)} NPS (pk ${"%.0f".format(dr.peakNps)})", Color(0xFFA78BFA))
+                HealthBadge("${dr.noteEvents} notes", Color(0xFF94A3B8))
+            }
+            if (rep != null && rep.stemDeltaSec > 0.0) {
+                HealthBadge("Δ ${"%.2f".format(rep.stemDeltaSec)}s", if (rep.stemDeltaSec <= 0.5) Color(0xFF22C55E) else Color(0xFFEF4444))
+            }
+            if (rep != null && !rep.ok) {
+                HealthBadge("⚠ ${rep.errors.size} issue(s)", Color(0xFFEF4444))
+            }
+        }
+
+        // Instrument switcher (when multi-instrument)
+        val playableParts = displayedChart?.availableParts?.filter { it in listOf("guitar", "bass", "drums") }.orEmpty()
+        if (playableParts.size > 1) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                playableParts.forEach { part ->
+                    val sel = selectedPart == part
+                    val label = when (part) {
+                        "bass" -> "Bass"
+                        "drums" -> "Pro Drums"
+                        else -> "Guitar"
+                    }
+                    Surface(
+                        color = if (sel) Color(0xFF0EA5E9) else Color(0xFF181C26),
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, if (sel) Color(0xFF0EA5E9) else Color(0xFF2B3245)),
+                        onClick = { selectedPart = part },
+                        modifier = Modifier.weight(1f).height(32.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) Color(0xFF04141F) else Color.White)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact Difficulty picker with notes · NPS
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            listOf("easy" to "Easy", "medium" to "Med", "hard" to "Hard", "expert" to "Exp").forEach { (dk, label) ->
+                val trackCount = displayedChart?.parts?.get(selectedPart)?.get(dk)?.notes?.size ?: 0
+                val dNps = when (selectedPart) {
+                    "bass" -> displayedReport?.bassDiffs?.get(dk)?.avgNps
+                    "drums" -> displayedReport?.drumDiffs?.get(dk)?.avgNps
+                    else -> displayedReport?.guitarDiffs?.get(dk)?.avgNps
+                }
+                val sel = selectedDiff == dk
+                val col = when (dk) {
+                    "easy" -> Color(0xFF22C55E)
+                    "medium" -> Color(0xFFEAB308)
+                    "hard" -> Color(0xFFF97316)
+                    else -> Color(0xFFEF4444)
+                }
+                Surface(
+                    color = if (sel) col.copy(alpha = 0.24f) else Color(0xFF181C26),
+                    shape = RoundedCornerShape(9.dp),
+                    border = BorderStroke(1.dp, if (sel) col else Color(0xFF2B3245)),
+                    onClick = { selectedDiff = dk },
+                    modifier = Modifier.weight(1f).height(46.dp),
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
+                    ) {
+                        Text(label, fontSize = 11.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.Bold, color = if (sel) col else Color.White, maxLines = 1)
+                        val sub = if (dNps != null && dNps > 0.0) "$trackCount · ${"%.1f".format(dNps)}/s" else "$trackCount"
+                        Text(sub, fontSize = 9.5.sp, lineHeight = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        // Upgraded 3-Mode Visual A/B Compare Card (Ghost Overlay | Split A|B | Solo)
+        val curDraft = draftTake
+        if (curDraft != null && draftChart != null) {
+            val isLocalCompare = curDraft.id == LOCAL_AFTER_TAKE_ID
+            val cleanLabel = cleanTakeLabel(curDraft.label)
+            Surface(
+                color = Color(0xFF181326),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, INPAINT_PURPLE.copy(alpha = 0.72f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(horizontal = 9.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // Row 1: Focus A/B toggle on left + 3-mode view switch on right
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // Compact A vs B focus switcher
+                        Row(
+                            Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).background(Color(0xFF231C36)).padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Surface(
+                                color = if (!viewingDraft) ChColors.Green else Color.Transparent,
+                                shape = RoundedCornerShape(6.dp),
+                                onClick = { viewingDraft = false },
+                                modifier = Modifier.weight(0.85f).height(28.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        if (isLocalCompare) "A: Prev" else "A: Live",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = if (!viewingDraft) Color(0xFF071A0E) else Color(0xFFCBD5E1),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Surface(
+                                color = if (viewingDraft) INPAINT_PURPLE else Color.Transparent,
+                                shape = RoundedCornerShape(6.dp),
+                                onClick = { viewingDraft = true },
+                                modifier = Modifier.weight(1.15f).height(28.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                    Text(
+                                        "B: $cleanLabel",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (viewingDraft) Color.White else Color(0xFFCBD5E1),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        // 3-way view mode pill: Ghost | Split | Solo
+                        Row(
+                            Modifier.clip(RoundedCornerShape(8.dp)).background(Color(0xFF0F131D)).padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            listOf("ghost" to "Ghost", "split" to "Split", "solo" to "Solo").forEach { (id, lbl) ->
+                                val activeMode = abViewMode == id
+                                Surface(
+                                    color = if (activeMode) ChColors.Cyan else Color.Transparent,
+                                    shape = RoundedCornerShape(6.dp),
+                                    onClick = { abViewMode = id },
+                                    modifier = Modifier.height(28.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 7.dp)) {
+                                        Text(
+                                            lbl,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = if (activeMode) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                            color = if (activeMode) Color(0xFF04141F) else Color(0xFF94A3B8),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Row 2: Diff stats + visual legend
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        curDraft.diffVsActive?.let { d ->
+                            Text(
+                                (if (isLocalCompare) "vs Prev: " else "Diff: ") + d.formatCompact(),
+                                fontSize = 10.5.sp,
+                                color = Color(0xFFD8B4FE),
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (abViewMode == "ghost") {
+                            Text(
+                                "● Solid = ${if (showingDraft) "B (New)" else "A (Live)"}   ◌ Ghost = ${if (showingDraft) "A (Old)" else "B (Draft)"}   ◯ Purple = Changed",
+                                fontSize = 9.sp,
+                                color = Color(0xFF94A3B8),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else if (abViewMode == "split") {
+                            Text(
+                                "Synced side-by-side · Purple rim on B marks added/changed notes",
+                                fontSize = 9.sp,
+                                color = Color(0xFF94A3B8),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    // Row 3: Compact action buttons
+                    if (isLocalCompare) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                enabled = !jobRunning,
+                                onClick = {
+                                    if (lastRedoWasFull) triggerFullRerollDraft()
+                                    else triggerRedoSectionDraft()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.weight(1f).height(34.dp),
+                            ) {
+                                Icon(Icons.Rounded.Casino, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Retry", fontSize = 11.sp)
+                            }
+                            Button(
+                                enabled = !jobRunning,
+                                onClick = {
+                                    liveChart = draftChart
+                                    liveReport = draftReport ?: liveReport
+                                    draftTake = null
+                                    draftChart = null
+                                    draftReport = null
+                                    viewingDraft = false
+                                    loopEnabled = false
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.weight(1.2f).height(34.dp),
+                            ) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Done", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                enabled = !jobRunning,
+                                onClick = {
+                                    scope.launch {
+                                        api.deleteTake(activeBase, song.folder, curDraft.id)
+                                        draftTake = null
+                                        draftChart = null
+                                        draftReport = null
+                                        viewingDraft = false
+                                        loopEnabled = false
+                                        refreshTakes(activeBase)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.weight(0.95f).height(34.dp),
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = Color(0xFFFCA5A5), modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Drop", fontSize = 10.5.sp, color = Color(0xFFFCA5A5), maxLines = 1)
+                            }
+                            OutlinedButton(
+                                enabled = !jobRunning,
+                                onClick = {
+                                    if (lastRedoWasFull) triggerFullRerollDraft()
+                                    else triggerRedoSectionDraft()
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.weight(0.95f).height(34.dp),
+                            ) {
+                                Icon(Icons.Rounded.Casino, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Retry", fontSize = 10.5.sp, maxLines = 1)
+                            }
+                            Button(
+                                enabled = !jobRunning,
+                                onClick = { applyTakeAndBgSync(curDraft.id) },
+                                colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier.weight(1.18f).height(34.dp),
+                            ) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Keep & Sync", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2D Scrolling Note Highway (supports Ghost Overlay, Side-by-Side Split A|B, and Solo)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(highwayHeightDp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF0B0E14))
+        ) {
+            if (hasDraftCompare && abViewMode == "split") {
+                val isLocal = draftTake?.id == LOCAL_AFTER_TAKE_ID
+                Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Box(Modifier.weight(1f).fillMaxHeight().background(Color(0xFF0D1119))) {
+                        NoteHighwayCanvas(
+                            track = liveTrack,
+                            bars = liveChart?.bars.orEmpty(),
+                            sections = liveChart?.sections.orEmpty(),
+                            isDrums = selectedPart == "drums",
+                            playheadMs = playheadMs,
+                            highlightStartMs = highlightStartMs,
+                            highlightEndMs = highlightEndMs,
+                            compactPane = true,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        Surface(
+                            color = ChColors.Green.copy(alpha = 0.90f),
+                            shape = RoundedCornerShape(5.dp),
+                            modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
+                        ) {
+                            Text(
+                                if (isLocal) "A · PREV" else "A · LIVE",
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFF071A0E),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(INPAINT_PURPLE.copy(alpha = 0.65f)))
+                    Box(Modifier.weight(1f).fillMaxHeight().background(Color(0xFF100E1B))) {
+                        NoteHighwayCanvas(
+                            track = draftTrack,
+                            bars = draftChart?.bars.orEmpty(),
+                            sections = draftChart?.sections.orEmpty(),
+                            isDrums = selectedPart == "drums",
+                            playheadMs = playheadMs,
+                            highlightStartMs = highlightStartMs,
+                            highlightEndMs = highlightEndMs,
+                            highlightDiffVs = liveTrack,
+                            compactPane = true,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        Surface(
+                            color = INPAINT_PURPLE.copy(alpha = 0.92f),
+                            shape = RoundedCornerShape(5.dp),
+                            modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                        ) {
+                            Text(
+                                if (isLocal) "B · NEW" else "B · DRAFT",
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+            } else {
+                NoteHighwayCanvas(
+                    track = activeTrack,
+                    bars = barsList,
+                    sections = displayedChart?.sections.orEmpty(),
+                    isDrums = selectedPart == "drums",
+                    playheadMs = playheadMs,
+                    highlightStartMs = highlightStartMs,
+                    highlightEndMs = highlightEndMs,
+                    referenceTrack = if (hasDraftCompare && abViewMode == "ghost") referenceTrack else null,
+                    enableGhostDiff = hasDraftCompare && abViewMode == "ghost",
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                // Corner indicator when comparing A/B takes in Ghost / Solo mode
+                val cornerTake = draftTake
+                if (cornerTake != null && draftChart != null) {
+                    val isLocal = cornerTake.id == LOCAL_AFTER_TAKE_ID
+                    val badgeText = when {
+                        abViewMode == "ghost" && showingDraft -> "B + GHOST A"
+                        abViewMode == "ghost" -> "A + GHOST B"
+                        showingDraft && isLocal -> "NEW B"
+                        showingDraft -> "DRAFT B"
+                        isLocal -> "BEFORE A"
+                        else -> "LIVE A"
+                    }
+                    Surface(
+                        color = (if (showingDraft) INPAINT_PURPLE else Color(0xFF22C55E)).copy(alpha = 0.9f),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(7.dp),
+                    ) {
+                        Text(
+                            badgeText,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (showingDraft) Color.White else Color(0xFF071A0E),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+
+            // Expand / compact highway height toggle (centered in Split mode so neither pane is covered)
+            Surface(
+                color = Color(0xCC0F172A),
+                border = BorderStroke(1.dp, Color(0x44FFFFFF)),
+                shape = RoundedCornerShape(8.dp),
+                onClick = { compactHighwayUserToggle = !isCompactHighway },
+                modifier = Modifier
+                    .align(if (hasDraftCompare && abViewMode == "split") Alignment.TopCenter else Alignment.TopStart)
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = if (isCompactHighway) Icons.Rounded.UnfoldMore else Icons.Rounded.UnfoldLess,
+                    contentDescription = if (isCompactHighway) "Expand Highway" else "Compact Highway",
+                    tint = Color(0xFFCBD5E1),
+                    modifier = Modifier.padding(4.dp).size(15.dp),
+                )
+            }
+
+            // Karaoke lyric overlay when vocals are present
+            val phrases = displayedChart?.lyricPhrases.orEmpty()
+            if (phrases.isNotEmpty()) {
+                val now = playheadMs.longValue
+                val activePhrase = phrases.firstOrNull { now >= it.ms - 400 && now <= it.endMs + 400 }
+                if (activePhrase != null) {
+                    Surface(
+                        color = Color(0xCC0B0E14),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp, start = 36.dp, end = 36.dp),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            activePhrase.words.take(10).forEach { w ->
+                                val sung = now >= w.ms
+                                Text(
+                                    w.text,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (sung) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (sung) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unified Transport Bar + Loop + Segmented Speed Control
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Button(
+                onClick = {
+                    if (player.isPlaying) {
+                        player.pause()
+                    } else {
+                        if (player.playbackState == Player.STATE_ENDED) player.seekTo(0L)
+                        player.play()
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
+                shape = RoundedCornerShape(11.dp),
+                modifier = Modifier.size(40.dp),
+                contentPadding = PaddingValues(0.dp),
+            ) {
+                Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (isPlaying) "Pause" else "Play",
+                    modifier = Modifier.size(23.dp),
+                )
+            }
+            Text(
+                "${fmtTime(playheadMs.longValue)} / ${fmtTime(durationMs)}",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = ChColors.Text,
+                modifier = Modifier.weight(1f).padding(start = 3.dp),
+                maxLines = 1,
+                softWrap = false,
+            )
+            Surface(
+                color = if (loopEnabled) ChColors.Purple else ChColors.SurfaceHigh,
+                shape = RoundedCornerShape(9.dp),
+                border = BorderStroke(1.dp, if (loopEnabled) ChColors.PurpleBright else ChColors.Border),
+                onClick = {
+                    if (!loopEnabled && loopEndMs <= loopStartMs) {
+                        val sb = selectedBarStart ?: barsList.firstOrNull()
+                        val eb = selectedBarEnd ?: barsList.getOrNull(min(3, max(0, barsList.size - 1)))
+                        if (sb != null && eb != null) {
+                            loopStartMs = sb.ms
+                            loopEndMs = eb.endMs
+                        }
+                    }
+                    loopEnabled = !loopEnabled
+                },
+                modifier = Modifier.height(36.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Rounded.Repeat, contentDescription = "Loop", tint = Color.White, modifier = Modifier.size(14.dp))
+                    Text("Loop", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false)
+                }
+            }
+            Row(
+                Modifier.height(36.dp).clip(RoundedCornerShape(9.dp)).background(Color(0xFF151A26)).padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                listOf(0.5f to ".5×", 0.75f to ".75×", 1f to "1×").forEach { (sp, lbl) ->
+                    val sel = abs(playbackSpeed - sp) < 0.01f
+                    Surface(
+                        color = if (sel) Color(0xFF38BDF8) else Color.Transparent,
+                        shape = RoundedCornerShape(7.dp),
+                        onClick = {
+                            playbackSpeed = sp
+                            player.playbackParameters = PlaybackParameters(sp)
+                        },
+                        modifier = Modifier.fillMaxHeight(),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 7.dp)) {
+                            Text(
+                                lbl,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (sel) Color(0xFF04141F) else Color(0xFFCBD5E1),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Explained & Interactive Note-Density Song Map Card
+        SongDensityMapCard(
+            densityBins = effectiveDensityBins,
+            referenceDensityBins = referenceDensityBins,
+            maxBinNps = activeTrack?.maxBinNps ?: 0.0,
+            notes = activeTrack?.notes.orEmpty(),
+            bars = barsList,
+            sections = jumpSections,
+            durationMs = max(1000L, durationMs),
+            playheadMs = playheadMs,
+            highlightStartMs = highlightStartMs,
+            highlightEndMs = highlightEndMs,
+            editableRange = studioTab == "redo",
+            showGuide = showMapGuide,
+            onToggleGuide = { showMapGuide = !showMapGuide },
+            onSeek = { targetMs ->
+                playheadMs.longValue = targetMs
+                player.seekTo(targetMs)
+            },
+            onSectionTap = { sec ->
+                playheadMs.longValue = sec.ms
+                player.seekTo(sec.ms)
+                selectSectionForRedo(sec, enableLoop = (studioTab == "redo"))
+            },
+            onRangeBarsChanged = { newStart, newEnd ->
+                updateRangeBars(newStart, newEnd)
+            },
+        )
+
+        // Active job progress banner (pinned above tabs so always visible!)
+        if (jobMsg != null || jobRunning) {
+            Surface(
+                color = if (jobError) Color(0xFF2B1418) else Color(0xFF142029),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (jobError) Color(0xFFEF4444).copy(alpha = 0.6f) else Color(0xFF38BDF8).copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (jobRunning) {
+                        LinearProgressIndicator(progress = { (jobPct.coerceIn(0, 100)) / 100f }, modifier = Modifier.fillMaxWidth().height(5.dp))
+                    }
+                    Text(jobMsg ?: "Working...", fontSize = 11.sp, color = if (jobError) Color(0xFFFCA5A5) else Color(0xFFBAE6FD), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
+        // 3 Focused Bottom Studio Tabs with Material Vector Icons
+        Surface(
+            color = ChColors.Surface,
+            shape = RoundedCornerShape(13.dp),
+            border = BorderStroke(1.dp, ChColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(Modifier.fillMaxWidth().padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf(
+                    Triple("listen", "Listen", Icons.Rounded.Headphones),
+                    Triple("redo", "Redo", Icons.Rounded.AutoAwesome),
+                    Triple("song", if (takes.size > 1) "Takes (${takes.size})" else "Takes", Icons.Rounded.History),
+                ).forEach { (id, label, icon) ->
+                    val sel = studioTab == id
+                    Surface(
+                        color = if (sel) ChColors.Purple else Color.Transparent,
+                        shape = RoundedCornerShape(10.dp),
+                        onClick = { studioTab = id },
+                        modifier = Modifier.weight(1f).height(36.dp),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(icon, contentDescription = null, tint = if (sel) Color.White else ChColors.Muted, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(label, fontSize = 12.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, color = if (sel) Color.White else ChColors.Muted, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun BottomStudioTabContent() {
+        when (studioTab) {
+            "listen" -> {
+                Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                        SectionHeaderRow(icon = Icons.Rounded.Headphones, title = "Jump to Section", accent = ChColors.Cyan)
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val now = playheadMs.longValue
+                            sectionSummaries.forEach { ss ->
+                                val sec = ss.section
+                                val active = now >= sec.ms && now < sec.endMs
+                                SectionPreviewCard(
+                                    summary = ss,
+                                    selected = active,
+                                    accent = ChColors.Cyan,
+                                    onClick = {
+                                        playheadMs.longValue = sec.ms
+                                        player.seekTo(sec.ms)
+                                        selectSectionForRedo(sec, enableLoop = false)
+                                    },
+                                )
+                            }
+                        }
+                        if (sectionSummaries.isNotEmpty()) {
+                            val currentSec = sectionSummaries.firstOrNull { playheadMs.longValue in it.section.ms until it.section.endMs }
+                                ?: sectionSummaries.firstOrNull { it.section.startBar == inpaintStartBar && it.section.endBar == inpaintEndBar }
+                                ?: sectionSummaries.first()
+                            Surface(
+                                color = ChColors.Purple.copy(alpha = 0.18f),
+                                border = BorderStroke(1.dp, ChColors.PurpleBright.copy(alpha = 0.55f)),
+                                shape = RoundedCornerShape(10.dp),
+                                onClick = {
+                                    selectSectionForRedo(currentSec.section, enableLoop = true)
+                                    playheadMs.longValue = max(0L, currentSec.section.ms - 600L)
+                                    player.seekTo(playheadMs.longValue)
+                                    studioTab = "redo"
+                                },
+                                modifier = Modifier.fillMaxWidth().height(40.dp),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = ChColors.PurpleBright, modifier = Modifier.size(16.dp))
+                                        Text(
+                                            "Redo ${currentSec.prettyName} (Bars ${currentSec.section.startBar}–${currentSec.section.endBar})",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null, tint = ChColors.PurpleBright, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                        displayedReport?.let { rep2 ->
+                            if (rep2.errors.isNotEmpty() || rep2.warnings.isNotEmpty()) {
+                                HorizontalDivider(color = Color(0xFF262D40))
+                                rep2.errors.take(4).forEach { e ->
+                                    Text("• $e", fontSize = 11.sp, color = Color(0xFFFCA5A5))
+                                }
+                                rep2.warnings.take(3).forEach { w ->
+                                    Text("• $w", fontSize = 11.sp, color = Color(0xFFFCD34D))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            "redo" -> {
+                Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SectionHeaderRow(icon = Icons.Rounded.AutoAwesome, title = "Pick Section to Remake", accent = ChColors.PurpleBright)
+
+                        // Visual Horizontal Section Cards (shows name, bars, timestamp, notes & NPS!)
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            sectionSummaries.forEach { ss ->
+                                val sec = ss.section
+                                val sel = inpaintStartBar == sec.startBar && inpaintEndBar == sec.endBar
+                                SectionPreviewCard(
+                                    summary = ss,
+                                    selected = sel,
+                                    accent = INPAINT_PURPLE,
+                                    onClick = {
+                                        selectSectionForRedo(sec, enableLoop = true)
+                                        playheadMs.longValue = max(0L, sec.ms - 800L)
+                                        player.seekTo(playheadMs.longValue)
+                                    },
+                                )
+                            }
+                        }
+
+                        // Quick-Grab Pills from current playhead
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            QuickRangePill(
+                                icon = Icons.Rounded.MyLocation,
+                                label = "Here (4 Bars)",
+                                onClick = {
+                                    val sb = findNearestBarNum(barsList, playheadMs.longValue)
+                                    updateRangeBars(sb, min(maxBarNum, sb + 3))
+                                    loopEnabled = true
+                                },
+                            )
+                            QuickRangePill(
+                                icon = Icons.Rounded.MyLocation,
+                                label = "Here (8 Bars)",
+                                onClick = {
+                                    val sb = findNearestBarNum(barsList, playheadMs.longValue)
+                                    updateRangeBars(sb, min(maxBarNum, sb + 7))
+                                    loopEnabled = true
+                                },
+                            )
+                            QuickRangePill(
+                                icon = Icons.Rounded.CenterFocusStrong,
+                                label = "Current Sec",
+                                onClick = {
+                                    val sec = jumpSections.firstOrNull { playheadMs.longValue in it.ms until it.endMs }
+                                        ?: jumpSections.firstOrNull()
+                                    if (sec != null) {
+                                        selectSectionForRedo(sec, enableLoop = true)
+                                    }
+                                },
+                            )
+                        }
+
+                        // Always-visible 36dp side-by-side Start/End bar steppers
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BarRangeStepperTile(
+                                title = "Start Bar",
+                                barNum = inpaintStartBar,
+                                timeText = fmtTime(selectedBarStart?.ms ?: 0L),
+                                canDec = inpaintStartBar > 1,
+                                canInc = inpaintStartBar < maxBarNum,
+                                onDec = { updateRangeBars(inpaintStartBar - 1, inpaintEndBar) },
+                                onInc = {
+                                    val ns = min(maxBarNum, inpaintStartBar + 1)
+                                    updateRangeBars(ns, max(ns, inpaintEndBar))
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            BarRangeStepperTile(
+                                title = "End Bar",
+                                barNum = inpaintEndBar,
+                                timeText = fmtTime(selectedBarEnd?.endMs ?: 0L),
+                                canDec = inpaintEndBar > inpaintStartBar,
+                                canInc = inpaintEndBar < maxBarNum,
+                                onDec = { updateRangeBars(inpaintStartBar, inpaintEndBar - 1) },
+                                onInc = { updateRangeBars(inpaintStartBar, inpaintEndBar + 1) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        SectionHeaderRow(icon = Icons.Rounded.Tune, title = "Pick Vibe", accent = ChColors.PurpleBright)
+                        ChartStyleControlsEditor(
+                            controls = redoControls,
+                            modelsStatus = modelsStatus,
+                            onChange = { redoControls = it },
+                            onReset = { redoControls = ChartStyleControls() },
+                            showSeedControls = false,
+                            showInstruments = false,
+                            currentSongNps = currentSongNps,
+                            showVibeHeader = false,
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(selected = !inpaintAllDiffs, onClick = { inpaintAllDiffs = false }, label = { Text("Only ${selectedDiff.replaceFirstChar { it.uppercase() }}", fontSize = 11.sp) })
+                            FilterChip(selected = inpaintAllDiffs, onClick = { inpaintAllDiffs = true }, label = { Text("All 4 Difficulties", fontSize = 11.sp) })
+                        }
+
+                        HeroGradientButton(
+                            icon = Icons.Rounded.AutoAwesome,
+                            text = "Draft Section (Bars $inpaintStartBar–$inpaintEndBar)",
+                            colors = listOf(Color(0xFF8B5CF6), Color(0xFF6366F1)),
+                            contentColor = Color.White,
+                            enabled = !jobRunning && barsList.isNotEmpty() && selectedPart in listOf("guitar", "bass", "drums"),
+                            height = 48.dp,
+                            onClick = { triggerRedoSectionDraft() },
+                        )
+                        Text(
+                            if (serverSupportsDrafts) {
+                                "Saves as a safe Draft B first — compare with Ghost or Split before tapping Keep & Sync."
+                            } else {
+                                "$pcLabel is on v2.5 (writes live immediately). You'll still get instant A/B compare right after it finishes!"
+                            },
+                            fontSize = 10.sp,
+                            color = if (serverSupportsDrafts) Color(0xFF94A3B8) else Color(0xFFFCD34D),
+                        )
+                    }
+                }
+            }
+
+            "song" -> {
+                Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SectionHeaderRow(icon = Icons.Rounded.History, title = "Take History & Undo", accent = ChColors.Cyan)
+                        if (takes.isEmpty()) {
+                            Text("Original chart is automatically saved before any edit.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            takes.take(10).forEach { tk ->
+                                val isLoadedDraft = draftTake?.id == tk.id
+                                val prettyLabel = cleanTakeLabel(tk.label)
+                                Surface(
+                                    color = when {
+                                        tk.isActive -> Color(0xFF14241C)
+                                        isLoadedDraft -> Color(0xFF23183D)
+                                        else -> Color(0xFF10141D)
+                                    },
+                                    shape = RoundedCornerShape(11.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        when {
+                                            tk.isActive -> ChColors.Green.copy(alpha = 0.65f)
+                                            isLoadedDraft -> ChColors.PurpleBright
+                                            else -> Color(0xFF2B3245)
+                                        }
+                                    ),
+                                    onClick = {
+                                        if (!jobRunning) {
+                                            if (tk.isActive) {
+                                                viewingDraft = false
+                                                if (!usePinnedStage) scope.launch { scrollState.animateScrollTo(0) }
+                                            } else {
+                                                scope.launch { loadDraftTake(activeBase, tk) }
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                                    ) {
+                                        Row(
+                                            Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            if (tk.isActive) {
+                                                Surface(color = ChColors.Green.copy(alpha = 0.22f), shape = RoundedCornerShape(4.dp)) {
+                                                    Text("A · LIVE", fontSize = 8.5.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.Green, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+                                                }
+                                            } else if (isLoadedDraft) {
+                                                Surface(color = ChColors.Purple.copy(alpha = 0.35f), shape = RoundedCornerShape(4.dp)) {
+                                                    Text("B · COMPARE", fontSize = 8.5.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+                                                }
+                                            }
+                                            Text(
+                                                prettyLabel,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (tk.isActive) Color(0xFF86EFAC) else Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                        Text(
+                                            "${tk.noteCount} notes · ${"%.1f".format(tk.avgNps)} NPS" + (tk.seed?.let { " · Seed #$it" } ?: ""),
+                                            fontSize = 10.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                        if (!tk.isActive) {
+                                            Row(
+                                                Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Surface(
+                                                    color = if (isLoadedDraft) ChColors.Purple else ChColors.Purple.copy(alpha = 0.24f),
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    onClick = { if (!jobRunning) scope.launch { loadDraftTake(activeBase, tk) } },
+                                                    modifier = Modifier.weight(1.1f).height(36.dp),
+                                                ) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.Center,
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Icon(Icons.Rounded.SwapHoriz, contentDescription = "Compare", tint = Color.White, modifier = Modifier.size(15.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("Compare A/B", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
+                                                    }
+                                                }
+                                                Surface(
+                                                    color = ChColors.Green.copy(alpha = 0.16f),
+                                                    border = BorderStroke(1.dp, ChColors.Green.copy(alpha = 0.50f)),
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    enabled = !jobRunning,
+                                                    onClick = { applyTakeAndBgSync(tk.id) },
+                                                    modifier = Modifier.weight(0.9f).height(36.dp),
+                                                ) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.Center,
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Icon(Icons.Rounded.Check, contentDescription = "Use", tint = ChColors.Green, modifier = Modifier.size(15.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("Use Live", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ChColors.Green, maxLines = 1)
+                                                    }
+                                                }
+                                                Spacer(Modifier.width(2.dp))
+                                                Surface(
+                                                    color = ChColors.Surface,
+                                                    border = BorderStroke(1.dp, ChColors.Red.copy(alpha = 0.35f)),
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    enabled = !jobRunning,
+                                                    onClick = {
+                                                        scope.launch {
+                                                            api.deleteTake(activeBase, song.folder, tk.id)
+                                                            if (draftTake?.id == tk.id) {
+                                                                draftTake = null; draftChart = null; viewingDraft = false
+                                                            }
+                                                            refreshTakes(activeBase)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.size(36.dp),
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFFCA5A5), modifier = Modifier.size(17.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = Color(0xFF262D40))
+                        Text("FULL SONG RE-ROLL (NEW DRAFT)", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp, color = Color(0xFFA78BFA))
+                        ChartStyleControlsEditor(
+                            controls = rerollControls,
+                            modelsStatus = modelsStatus,
+                            onChange = { rerollControls = it },
+                            onReset = { rerollControls = ChartStyleControls() },
+                            showSeedControls = false,
+                            currentSongNps = currentSongNps,
+                        )
+                        HeroGradientButton(
+                            icon = Icons.Rounded.Casino,
+                            text = "Draft Full Song",
+                            colors = listOf(Color(0xFF8B5CF6), Color(0xFF6366F1)),
+                            contentColor = Color.White,
+                            enabled = !jobRunning,
+                            height = 48.dp,
+                            onClick = { triggerFullRerollDraft() },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
@@ -721,868 +1911,58 @@ fun ChartPreviewDialog(
                 .statusBarsPadding()
                 .navigationBarsPadding()
         ) {
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .verticalScroll(scrollState)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // Header
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+            if (usePinnedStage) {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    if (coverBitmap != null) {
-                        Image(
-                            bitmap = coverBitmap!!.asImageBitmap(),
-                            contentDescription = "Album art",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)),
-                        )
+                    TopStageContent()
+                    if (loading && liveChart == null) {
+                        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = Color(0xFF7C5CFF))
+                        }
+                    } else if (loadError != null && liveChart == null) {
+                        Surface(color = Color(0xFF2B1418), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Text("Preview error: $loadError", color = Color(0xFFFCA5A5), modifier = Modifier.padding(14.dp), fontSize = 13.sp)
+                        }
                     } else {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Brush.linearGradient(listOf(ChColors.Purple, ChColors.Cyan)))
+                        LoadedStageControls()
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(scrollState),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Color.White, modifier = Modifier.size(24.dp))
+                            BottomStudioTabContent()
+                            Spacer(Modifier.height(10.dp))
                         }
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text(song.name, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(song.artist, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            bgSyncBadge?.let { sb ->
-                                val badgeCol = when {
-                                    sb.contains("err") -> Color(0xFFEF4444)
-                                    sb.contains("partial") || sb.contains("Local") -> Color(0xFFF59E0B)
-                                    else -> Color(0xFF22C55E)
-                                }
-                                HealthBadge(sb, badgeCol)
-                            }
-                        }
-                    }
-                    Surface(
-                        color = ChColors.Green,
-                        shape = RoundedCornerShape(999.dp),
-                        enabled = displayedChart != null,
-                        onClick = {
-                            player.pause()
-                            playGameOpen = true
-                        },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(Icons.Rounded.SportsEsports, contentDescription = "Play Tap Mode", tint = ChColors.GreenDark, modifier = Modifier.size(16.dp))
-                            Text("Play", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.GreenDark)
-                        }
-                    }
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.size(38.dp).clip(CircleShape).background(ChColors.SurfaceHigh),
-                    ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = ChColors.Text, modifier = Modifier.size(20.dp))
                     }
                 }
-
-                fallbackNotice?.let { notice ->
-                    Surface(
-                        color = Color(0xFF2B2212),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(notice, color = Color(0xFFFCD34D), fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp))
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TopStageContent()
+                    if (loading && liveChart == null) {
+                        Box(Modifier.fillMaxWidth().height(260.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = Color(0xFF7C5CFF))
+                        }
+                    } else if (loadError != null && liveChart == null) {
+                        Surface(color = Color(0xFF2B1418), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Text("Preview error: $loadError", color = Color(0xFFFCA5A5), modifier = Modifier.padding(14.dp), fontSize = 13.sp)
+                        }
+                    } else {
+                        LoadedStageControls()
+                        BottomStudioTabContent()
                     }
-                }
-
-                if (!serverSupportsDrafts && fallbackNotice == null && !loading) {
-                    Surface(
-                        color = Color(0xFF2B2212),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            "$pcLabel server is on v2.5 — local A/B Compare works, but update $pcLabel to v2.7.0 for safe Drafts, Discard & Undo.",
-                            color = Color(0xFFFCD34D),
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
-                }
-
-                if (loading && liveChart == null) {
-                    Box(Modifier.fillMaxWidth().height(260.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = Color(0xFF7C5CFF))
-                    }
-                } else if (loadError != null && liveChart == null) {
-                    Surface(color = Color(0xFF2B1418), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                        Text("Preview error: $loadError", color = Color(0xFFFCA5A5), modifier = Modifier.padding(14.dp), fontSize = 13.sp)
-                    }
-                } else {
-                    // Non-clipping FlowRow Health Badges
-                    val rep = displayedReport
-                    val bpmShow = if ((rep?.bpmMedian ?: 0.0) > 0) rep!!.bpmMedian else (displayedChart?.bpmMedian ?: 0.0)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        HealthBadge("${"%.0f".format(bpmShow)} BPM", Color(0xFF38BDF8))
-                        if (selectedPart != "drums") {
-                            val openCount = activeDiffReport?.openNotes ?: 0
-                            HealthBadge(
-                                if (openCount == 0) "✓ 0 Open" else "✗ $openCount Open",
-                                if (openCount == 0) Color(0xFF22C55E) else Color(0xFFEF4444),
-                            )
-                        }
-                        activeDiffReport?.let { dr ->
-                            HealthBadge("★ ${dr.starPowerPhrases} SP", Color(0xFFF59E0B))
-                            HealthBadge("${"%.1f".format(dr.avgNps)} NPS (pk ${"%.0f".format(dr.peakNps)})", Color(0xFFA78BFA))
-                            HealthBadge("${dr.noteEvents} notes", Color(0xFF94A3B8))
-                        }
-                        if (rep != null && rep.stemDeltaSec > 0.0) {
-                            HealthBadge("Δ ${"%.2f".format(rep.stemDeltaSec)}s", if (rep.stemDeltaSec <= 0.5) Color(0xFF22C55E) else Color(0xFFEF4444))
-                        }
-                        if (rep != null && !rep.ok) {
-                            HealthBadge("⚠ ${rep.errors.size} issue(s)", Color(0xFFEF4444))
-                        }
-                    }
-
-                    // Instrument switcher (when multi-instrument)
-                    val playableParts = displayedChart?.availableParts?.filter { it in listOf("guitar", "bass", "drums") }.orEmpty()
-                    if (playableParts.size > 1) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            playableParts.forEach { part ->
-                                val sel = selectedPart == part
-                                val label = when (part) {
-                                    "bass" -> "Bass"
-                                    "drums" -> "Pro Drums"
-                                    else -> "Guitar"
-                                }
-                                Surface(
-                                    color = if (sel) Color(0xFF0EA5E9) else Color(0xFF181C26),
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, if (sel) Color(0xFF0EA5E9) else Color(0xFF2B3245)),
-                                    onClick = { selectedPart = part },
-                                    modifier = Modifier.weight(1f).height(34.dp),
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) Color(0xFF04141F) else Color.White)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Difficulty picker with notes · NPS
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("easy" to "Easy", "medium" to "Med", "hard" to "Hard", "expert" to "Exp").forEach { (dk, label) ->
-                            val trackCount = displayedChart?.parts?.get(selectedPart)?.get(dk)?.notes?.size ?: 0
-                            val dNps = when (selectedPart) {
-                                "bass" -> displayedReport?.bassDiffs?.get(dk)?.avgNps
-                                "drums" -> displayedReport?.drumDiffs?.get(dk)?.avgNps
-                                else -> displayedReport?.guitarDiffs?.get(dk)?.avgNps
-                            }
-                            val sel = selectedDiff == dk
-                            val col = when (dk) {
-                                "easy" -> Color(0xFF22C55E)
-                                "medium" -> Color(0xFFEAB308)
-                                "hard" -> Color(0xFFF97316)
-                                else -> Color(0xFFEF4444)
-                            }
-                            Surface(
-                                color = if (sel) col.copy(alpha = 0.24f) else Color(0xFF181C26),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, if (sel) col else Color(0xFF2B3245)),
-                                onClick = { selectedDiff = dk },
-                                modifier = Modifier.weight(1f).height(44.dp),
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) col else Color.White)
-                                    val sub = if (dNps != null && dNps > 0.0) "$trackCount · ${"%.1f".format(dNps)}/s" else "$trackCount"
-                                    Text(sub, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                                }
-                            }
-                        }
-                    }
-
-                    // Live A/B Compare Bar (visible whenever a Draft Take B is loaded!)
-                    val curDraft = draftTake
-                    if (curDraft != null && draftChart != null) {
-                        val isLocalCompare = curDraft.id == LOCAL_AFTER_TAKE_ID
-                        Surface(
-                            color = Color(0xFF1B152C),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, INPAINT_PURPLE.copy(alpha = 0.7f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Surface(
-                                        color = if (!viewingDraft) Color(0xFF22C55E) else Color(0xFF26203A),
-                                        shape = RoundedCornerShape(8.dp),
-                                        onClick = { viewingDraft = false },
-                                        modifier = Modifier.weight(1f).height(34.dp),
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(
-                                                if (isLocalCompare) "A: Before (Prev)" else "A: Live Chart",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (!viewingDraft) Color(0xFF071A0E) else Color.White,
-                                            )
-                                        }
-                                    }
-                                    Surface(
-                                        color = if (viewingDraft) INPAINT_PURPLE else Color(0xFF26203A),
-                                        shape = RoundedCornerShape(8.dp),
-                                        onClick = { viewingDraft = true },
-                                        modifier = Modifier.weight(1f).height(34.dp),
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(
-                                                if (isLocalCompare) "B: New · ${curDraft.label}" else "B: ${curDraft.label}",
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = Color.White,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.padding(horizontal = 6.dp),
-                                            )
-                                        }
-                                    }
-                                }
-                                curDraft.diffVsActive?.let { d ->
-                                    Text(
-                                        (if (isLocalCompare) "Change vs Before: " else "Draft B diff: ") + d.formatCompact(),
-                                        fontSize = 11.sp,
-                                        color = Color(0xFFC4B5FD),
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
-                                if (isLocalCompare) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        OutlinedButton(
-                                            enabled = !jobRunning,
-                                            onClick = {
-                                                if (lastRedoWasFull) triggerFullRerollDraft()
-                                                else triggerRedoSectionDraft()
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1f).height(36.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.Casino, contentDescription = null, modifier = Modifier.size(14.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Retry", fontSize = 11.sp)
-                                        }
-                                        Button(
-                                            enabled = !jobRunning,
-                                            onClick = {
-                                                liveChart = draftChart
-                                                liveReport = draftReport ?: liveReport
-                                                draftTake = null
-                                                draftChart = null
-                                                draftReport = null
-                                                viewingDraft = false
-                                                loopEnabled = false
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1.2f).height(36.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(15.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Done", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-                                    Text(
-                                        "$pcLabel is on v2.5 (saved live). Update $pcLabel to v2.7.0 for safe Discard & Take History.",
-                                        fontSize = 10.sp,
-                                        color = Color(0xFFFCD34D),
-                                    )
-                                } else {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        OutlinedButton(
-                                            enabled = !jobRunning,
-                                            onClick = {
-                                                scope.launch {
-                                                    api.deleteTake(activeBase, song.folder, curDraft.id)
-                                                    draftTake = null
-                                                    draftChart = null
-                                                    draftReport = null
-                                                    viewingDraft = false
-                                                    loopEnabled = false
-                                                    refreshTakes(activeBase)
-                                                }
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(0.95f).height(36.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = Color(0xFFFCA5A5), modifier = Modifier.size(14.dp))
-                                            Spacer(Modifier.width(3.dp))
-                                            Text("Drop", fontSize = 11.sp, color = Color(0xFFFCA5A5))
-                                        }
-                                        OutlinedButton(
-                                            enabled = !jobRunning,
-                                            onClick = {
-                                                if (lastRedoWasFull) triggerFullRerollDraft()
-                                                else triggerRedoSectionDraft()
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(0.95f).height(36.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.Casino, contentDescription = null, modifier = Modifier.size(14.dp))
-                                            Spacer(Modifier.width(3.dp))
-                                            Text("Retry", fontSize = 11.sp)
-                                        }
-                                        Button(
-                                            enabled = !jobRunning,
-                                            onClick = { applyTakeAndBgSync(curDraft.id) },
-                                            colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                            modifier = Modifier.weight(1.1f).height(36.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(15.dp))
-                                            Spacer(Modifier.width(3.dp))
-                                            Text("Keep & Sync", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2D Scrolling Note Highway (Visual-only Preview — synced to ExoPlayer clock)
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(255.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFF0B0E14))
-                    ) {
-                        NoteHighwayCanvas(
-                            track = activeTrack,
-                            bars = barsList,
-                            sections = displayedChart?.sections.orEmpty(),
-                            isDrums = selectedPart == "drums",
-                            playheadMs = playheadMs,
-                            highlightStartMs = highlightStartMs,
-                            highlightEndMs = highlightEndMs,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-
-                        // Corner indicator when comparing A/B takes
-                        val cornerTake = draftTake
-                        if (cornerTake != null && draftChart != null) {
-                            val isLocal = cornerTake.id == LOCAL_AFTER_TAKE_ID
-                            val badgeText = when {
-                                showingDraft && isLocal -> "NEW B"
-                                showingDraft -> "DRAFT B"
-                                isLocal -> "BEFORE A"
-                                else -> null
-                            }
-                            if (badgeText != null) {
-                                Surface(
-                                    color = (if (showingDraft) INPAINT_PURPLE else Color(0xFF22C55E)).copy(alpha = 0.9f),
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
-                                ) {
-                                    Text(
-                                        badgeText,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (showingDraft) Color.White else Color(0xFF071A0E),
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        // Karaoke lyric overlay when vocals are present
-                        val phrases = displayedChart?.lyricPhrases.orEmpty()
-                        if (phrases.isNotEmpty()) {
-                            val now = playheadMs.longValue
-                            val activePhrase = phrases.firstOrNull { now >= it.ms - 400 && now <= it.endMs + 400 }
-                            if (activePhrase != null) {
-                                Surface(
-                                    color = Color(0xCC0B0E14),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 12.dp, end = 12.dp),
-                                ) {
-                                    Row(
-                                        Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        activePhrase.words.take(10).forEach { w ->
-                                            val sung = now >= w.ms
-                                            Text(
-                                                w.text,
-                                                fontSize = 12.sp,
-                                                fontWeight = if (sung) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (sung) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Transport controls + Loop + Speed toggle
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Button(
-                            onClick = {
-                                if (player.isPlaying) {
-                                    player.pause()
-                                } else {
-                                    if (player.playbackState == Player.STATE_ENDED) player.seekTo(0L)
-                                    player.play()
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.size(42.dp),
-                            contentPadding = PaddingValues(0.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (isPlaying) "Pause" else "Play",
-                                modifier = Modifier.size(24.dp),
-                            )
-                        }
-                        Text(
-                            "${fmtTime(playheadMs.longValue)}/${fmtTime(durationMs)}",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = ChColors.Text,
-                            modifier = Modifier.weight(1f).padding(start = 4.dp),
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                        Surface(
-                            color = if (loopEnabled) ChColors.Purple else ChColors.SurfaceHigh,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, if (loopEnabled) ChColors.Purple else ChColors.Border),
-                            onClick = {
-                                if (!loopEnabled && loopEndMs <= loopStartMs) {
-                                    val sb = selectedBarStart ?: barsList.firstOrNull()
-                                    val eb = selectedBarEnd ?: barsList.getOrNull(min(3, max(0, barsList.size - 1)))
-                                    if (sb != null && eb != null) {
-                                        loopStartMs = sb.ms
-                                        loopEndMs = eb.endMs
-                                    }
-                                }
-                                loopEnabled = !loopEnabled
-                            },
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(Icons.Rounded.Repeat, contentDescription = "Loop", tint = Color.White, modifier = Modifier.size(15.dp))
-                                Text("Loop", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false)
-                            }
-                        }
-                        listOf(0.5f to ".5×", 0.75f to ".75×", 1f to "1×").forEach { (sp, lbl) ->
-                            val sel = abs(playbackSpeed - sp) < 0.01f
-                            Surface(
-                                color = if (sel) Color(0xFF38BDF8) else Color(0xFF181C26),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, if (sel) Color(0xFF38BDF8) else Color(0xFF2B3245)),
-                                onClick = {
-                                    playbackSpeed = sp
-                                    player.playbackParameters = PlaybackParameters(sp)
-                                },
-                            ) {
-                                Text(lbl, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = if (sel) Color(0xFF04141F) else Color.White, maxLines = 1, softWrap = false, modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp))
-                            }
-                        }
-                    }
-
-                    // Interactive Note-Density Sparkline Scrubber (falls back to client-side binning for older backends)
-                    val effectiveDensityBins = remember(activeTrack, durationMs) {
-                        val serverBins = activeTrack?.densityBins.orEmpty()
-                        if (serverBins.isNotEmpty()) {
-                            serverBins
-                        } else {
-                            val notes = activeTrack?.notes.orEmpty()
-                            val totalMs = max(1000L, durationMs).toDouble()
-                            val numBins = 80
-                            if (notes.isEmpty()) {
-                                emptyList()
-                            } else {
-                                val counts = FloatArray(numBins)
-                                var maxCount = 0f
-                                for (n in notes) {
-                                    val idx = ((n.ms.toDouble() / totalMs) * numBins).toInt().coerceIn(0, numBins - 1)
-                                    counts[idx] += 1f
-                                    if (counts[idx] > maxCount) maxCount = counts[idx]
-                                }
-                                if (maxCount <= 0f) emptyList() else counts.map { (it / maxCount).coerceIn(0f, 1f) }
-                            }
-                        }
-                    }
-                    DensitySparklineScrubber(
-                        densityBins = effectiveDensityBins,
-                        sections = displayedChart?.sections.orEmpty(),
-                        durationMs = max(1000L, durationMs),
-                        playheadMs = playheadMs,
-                        highlightStartMs = highlightStartMs,
-                        highlightEndMs = highlightEndMs,
-                        onSeek = { targetMs ->
-                            playheadMs.longValue = targetMs
-                            player.seekTo(targetMs)
-                        },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                    )
-
-                    // Active job progress banner (pinned ABOVE the tabs so it's always visible!)
-                    if (jobMsg != null || jobRunning) {
-                        Surface(
-                            color = if (jobError) Color(0xFF2B1418) else Color(0xFF142029),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, if (jobError) Color(0xFFEF4444).copy(alpha = 0.6f) else Color(0xFF38BDF8).copy(alpha = 0.45f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                if (jobRunning) {
-                                    LinearProgressIndicator(progress = { (jobPct.coerceIn(0, 100)) / 100f }, modifier = Modifier.fillMaxWidth().height(6.dp))
-                                }
-                                Text(jobMsg ?: "Working...", fontSize = 12.sp, color = if (jobError) Color(0xFFFCA5A5) else Color(0xFFBAE6FD))
-                            }
-                        }
-                    }
-
-                    // 3 Focused Bottom Studio Tabs with Material Vector Icons
-                    Surface(
-                        color = ChColors.Surface,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, ChColors.Border),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            listOf(
-                                Triple("listen", "Listen", Icons.Rounded.Headphones),
-                                Triple("redo", "Redo", Icons.Rounded.AutoAwesome),
-                                Triple("song", if (takes.size > 1) "Takes (${takes.size})" else "Takes", Icons.Rounded.History),
-                            ).forEach { (id, label, icon) ->
-                                val sel = studioTab == id
-                                Surface(
-                                    color = if (sel) ChColors.Purple else Color.Transparent,
-                                    shape = RoundedCornerShape(10.dp),
-                                    onClick = { studioTab = id },
-                                    modifier = Modifier.weight(1f).height(38.dp),
-                                ) {
-                                    Row(
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Icon(icon, contentDescription = null, tint = if (sel) Color.White else ChColors.Muted, modifier = Modifier.size(15.dp))
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(label, fontSize = 12.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, color = if (sel) Color.White else ChColors.Muted, maxLines = 1)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Tab Content
-                    when (studioTab) {
-                        "listen" -> {
-                            Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    SectionHeaderRow(icon = Icons.Rounded.Headphones, title = "Sections", accent = ChColors.Cyan)
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        jumpSections.forEach { sec ->
-                                            val now = playheadMs.longValue
-                                            val active = now >= sec.ms && now < sec.endMs
-                                            Surface(
-                                                color = if (active) Color(0xFF38BDF8).copy(alpha = 0.22f) else Color(0xFF10141D),
-                                                shape = RoundedCornerShape(8.dp),
-                                                border = BorderStroke(1.dp, if (active) Color(0xFF38BDF8) else Color(0xFF2B3245)),
-                                                onClick = {
-                                                    playheadMs.longValue = sec.ms
-                                                    player.seekTo(sec.ms)
-                                                    selectSectionForRedo(sec, enableLoop = false)
-                                                },
-                                            ) {
-                                                Text(
-                                                    "${sec.name} · ${fmtTime(sec.ms)}",
-                                                    fontSize = 11.sp,
-                                                    color = if (active) Color(0xFF38BDF8) else Color.White,
-                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                                )
-                                            }
-                                        }
-                                    }
-                                    displayedReport?.let { rep2 ->
-                                        if (rep2.errors.isNotEmpty() || rep2.warnings.isNotEmpty()) {
-                                            HorizontalDivider(color = Color(0xFF262D40))
-                                            rep2.errors.take(4).forEach { e ->
-                                                Text("• $e", fontSize = 11.sp, color = Color(0xFFFCA5A5))
-                                            }
-                                            rep2.warnings.take(3).forEach { w ->
-                                                Text("• $w", fontSize = 11.sp, color = Color(0xFFFCD34D))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        "redo" -> {
-                            Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    SectionHeaderRow(icon = Icons.Rounded.AutoAwesome, title = "Pick Section", accent = ChColors.PurpleBright)
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        jumpSections.forEach { sec ->
-                                            val sel = inpaintStartBar == sec.startBar && inpaintEndBar == sec.endBar
-                                            Surface(
-                                                color = if (sel) INPAINT_PURPLE.copy(alpha = 0.28f) else Color(0xFF10141D),
-                                                shape = RoundedCornerShape(8.dp),
-                                                border = BorderStroke(1.dp, if (sel) INPAINT_PURPLE else Color(0xFF2B3245)),
-                                                onClick = {
-                                                    selectSectionForRedo(sec, enableLoop = true)
-                                                    playheadMs.longValue = max(0L, sec.ms - 800L)
-                                                    player.seekTo(playheadMs.longValue)
-                                                },
-                                            ) {
-                                                Text(
-                                                    "${sec.name} · ${fmtTime(sec.ms)}",
-                                                    fontSize = 11.sp,
-                                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                                                    color = if (sel) Color.White else Color(0xFFCBD5E1),
-                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    // Optional fine-tune bar steppers with timestamps
-                                    Surface(
-                                        color = Color(0xFF10141D),
-                                        shape = RoundedCornerShape(8.dp),
-                                        onClick = { sectionFineTuneOpen = !sectionFineTuneOpen },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Row(
-                                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                        ) {
-                                            val sTxt = "Bar $inpaintStartBar (${fmtTime(selectedBarStart?.ms ?: 0L)})"
-                                            val eTxt = "Bar $inpaintEndBar (${fmtTime(selectedBarEnd?.endMs ?: 0L)})"
-                                            Text("Selected: $sTxt → $eTxt", fontSize = 11.sp, color = Color.White)
-                                            Text(if (sectionFineTuneOpen) "▲" else "Adjust ▼", fontSize = 10.sp, color = Color(0xFF38BDF8))
-                                        }
-                                    }
-                                    if (sectionFineTuneOpen) {
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Text("Start Bar: $inpaintStartBar (${fmtTime(selectedBarStart?.ms ?: 0L)})", fontSize = 11.sp, color = Color.White)
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                OutlinedButton(onClick = { inpaintStartBar = max(1, inpaintStartBar - 1) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp), modifier = Modifier.height(28.dp)) { Text("-") }
-                                                OutlinedButton(onClick = {
-                                                    inpaintStartBar = min(maxBarNum, inpaintStartBar + 1)
-                                                    if (inpaintEndBar < inpaintStartBar) inpaintEndBar = inpaintStartBar
-                                                }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp), modifier = Modifier.height(28.dp)) { Text("+") }
-                                            }
-                                        }
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Text("End Bar: $inpaintEndBar (${fmtTime(selectedBarEnd?.endMs ?: 0L)})", fontSize = 11.sp, color = Color.White)
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                OutlinedButton(onClick = { inpaintEndBar = max(inpaintStartBar, inpaintEndBar - 1) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp), modifier = Modifier.height(28.dp)) { Text("-") }
-                                                OutlinedButton(onClick = { inpaintEndBar = min(maxBarNum, inpaintEndBar + 1) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp), modifier = Modifier.height(28.dp)) { Text("+") }
-                                            }
-                                        }
-                                    }
-
-                                    SectionHeaderRow(icon = Icons.Rounded.Tune, title = "Pick Vibe", accent = ChColors.PurpleBright)
-                                    ChartStyleControlsEditor(
-                                        controls = redoControls,
-                                        modelsStatus = modelsStatus,
-                                        onChange = { redoControls = it },
-                                        onReset = { redoControls = ChartStyleControls() },
-                                        showSeedControls = false,
-                                        showInstruments = false,
-                                        currentSongNps = currentSongNps,
-                                        showVibeHeader = false,
-                                    )
-
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        FilterChip(selected = !inpaintAllDiffs, onClick = { inpaintAllDiffs = false }, label = { Text("Only ${selectedDiff.replaceFirstChar { it.uppercase() }}", fontSize = 11.sp) })
-                                        FilterChip(selected = inpaintAllDiffs, onClick = { inpaintAllDiffs = true }, label = { Text("All 4 Difficulties", fontSize = 11.sp) })
-                                    }
-
-                                    HeroGradientButton(
-                                        icon = Icons.Rounded.AutoAwesome,
-                                        text = "Draft Section",
-                                        colors = listOf(Color(0xFF8B5CF6), Color(0xFF6366F1)),
-                                        contentColor = Color.White,
-                                        enabled = !jobRunning && barsList.isNotEmpty() && selectedPart in listOf("guitar", "bass", "drums"),
-                                        height = 48.dp,
-                                        onClick = { triggerRedoSectionDraft() },
-                                    )
-                                    Text(
-                                        if (serverSupportsDrafts) {
-                                            "Saves as a safe Draft B first — your live chart won't change until you tap Keep & Sync."
-                                        } else {
-                                            "$pcLabel is on v2.5 (writes live immediately). You'll still get instant A (Before) ↔ B (New) compare right after it finishes!"
-                                        },
-                                        fontSize = 10.sp,
-                                        color = if (serverSupportsDrafts) Color(0xFF94A3B8) else Color(0xFFFCD34D),
-                                    )
-                                }
-                            }
-                        }
-
-                        "song" -> {
-                            Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text("TAKE HISTORY & UNDO", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp, color = Color(0xFF38BDF8))
-                                    if (takes.isEmpty()) {
-                                        Text("Original chart is automatically saved before any edit.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    } else {
-                                        takes.take(10).forEach { tk ->
-                                            val isLoadedDraft = draftTake?.id == tk.id
-                                            Surface(
-                                                color = when {
-                                                    tk.isActive -> Color(0xFF14241C)
-                                                    isLoadedDraft -> Color(0xFF23183D)
-                                                    else -> Color(0xFF10141D)
-                                                },
-                                                shape = RoundedCornerShape(10.dp),
-                                                border = BorderStroke(
-                                                    1.dp,
-                                                    when {
-                                                        tk.isActive -> ChColors.Green.copy(alpha = 0.65f)
-                                                        isLoadedDraft -> ChColors.PurpleBright
-                                                        else -> Color(0xFF2B3245)
-                                                    }
-                                                ),
-                                                onClick = {
-                                                    if (!jobRunning) {
-                                                        if (tk.isActive) {
-                                                            viewingDraft = false
-                                                            scope.launch { scrollState.animateScrollTo(0) }
-                                                        } else {
-                                                            scope.launch { loadDraftTake(activeBase, tk) }
-                                                        }
-                                                    }
-                                                },
-                                                modifier = Modifier.fillMaxWidth(),
-                                            ) {
-                                                Row(
-                                                    Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                ) {
-                                                    Column(Modifier.weight(1f)) {
-                                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                                            if (tk.isActive) {
-                                                                Surface(color = ChColors.Green.copy(alpha = 0.22f), shape = RoundedCornerShape(4.dp)) {
-                                                                    Text("A · LIVE", fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.Green, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
-                                                                }
-                                                            } else if (isLoadedDraft) {
-                                                                Surface(color = ChColors.Purple.copy(alpha = 0.35f), shape = RoundedCornerShape(4.dp)) {
-                                                                    Text("B · COMPARE", fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
-                                                                }
-                                                            }
-                                                            Text(
-                                                                tk.label,
-                                                                fontSize = 12.sp,
-                                                                fontWeight = FontWeight.Bold,
-                                                                color = if (tk.isActive) Color(0xFF86EFAC) else Color.White,
-                                                                maxLines = 1,
-                                                                overflow = TextOverflow.Ellipsis,
-                                                            )
-                                                        }
-                                                        Text(
-                                                            "${tk.noteCount} notes · ${"%.1f".format(tk.avgNps)} NPS" + (tk.seed?.let { " · #$it" } ?: ""),
-                                                            fontSize = 10.sp,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        )
-                                                    }
-                                                    if (!tk.isActive) {
-                                                        Surface(
-                                                            color = if (isLoadedDraft) ChColors.Purple else ChColors.Purple.copy(alpha = 0.22f),
-                                                            shape = RoundedCornerShape(7.dp),
-                                                            onClick = { if (!jobRunning) scope.launch { loadDraftTake(activeBase, tk) } },
-                                                        ) {
-                                                            Row(
-                                                                Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                                            ) {
-                                                                Icon(Icons.Rounded.SwapHoriz, contentDescription = "Compare", tint = Color.White, modifier = Modifier.size(14.dp))
-                                                                Text("A/B", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                                                            }
-                                                        }
-                                                        IconButton(
-                                                            enabled = !jobRunning,
-                                                            onClick = { applyTakeAndBgSync(tk.id) },
-                                                            modifier = Modifier.size(30.dp),
-                                                        ) { Icon(Icons.Rounded.CheckCircle, contentDescription = "Use", tint = ChColors.Green, modifier = Modifier.size(18.dp)) }
-                                                        IconButton(
-                                                            enabled = !jobRunning,
-                                                            onClick = {
-                                                                scope.launch {
-                                                                    api.deleteTake(activeBase, song.folder, tk.id)
-                                                                    if (draftTake?.id == tk.id) {
-                                                                        draftTake = null; draftChart = null; viewingDraft = false
-                                                                    }
-                                                                    refreshTakes(activeBase)
-                                                                }
-                                                            },
-                                                            modifier = Modifier.size(30.dp),
-                                                        ) { Icon(Icons.Rounded.Close, contentDescription = "Delete", tint = Color(0xFFFCA5A5), modifier = Modifier.size(18.dp)) }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    HorizontalDivider(color = Color(0xFF262D40))
-                                    Text("FULL SONG RE-ROLL (NEW DRAFT)", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp, color = Color(0xFFA78BFA))
-                                    ChartStyleControlsEditor(
-                                        controls = rerollControls,
-                                        modelsStatus = modelsStatus,
-                                        onChange = { rerollControls = it },
-                                        onReset = { rerollControls = ChartStyleControls() },
-                                        showSeedControls = false,
-                                        currentSongNps = currentSongNps,
-                                    )
-                                    HeroGradientButton(
-                                        icon = Icons.Rounded.Casino,
-                                        text = "Draft Full Song",
-                                        colors = listOf(Color(0xFF8B5CF6), Color(0xFF6366F1)),
-                                        contentColor = Color.White,
-                                        enabled = !jobRunning,
-                                        height = 48.dp,
-                                        onClick = { triggerFullRerollDraft() },
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    Spacer(Modifier.height(10.dp))
                 }
             }
         }
@@ -1600,98 +1980,495 @@ fun ChartPreviewDialog(
     }
 }
 
-private fun lowerBoundNotes(notes: List<PreviewNote>, targetMs: Long): Int {
-    var lo = 0
-    var hi = notes.size
-    while (lo < hi) {
-        val mid = (lo + hi) ushr 1
-        if (notes[mid].ms + notes[mid].durMs < targetMs) lo = mid + 1 else hi = mid
+@Composable
+private fun SectionPreviewCard(
+    summary: SectionSummary,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+) {
+    val sec = summary.section
+    Surface(
+        color = if (selected) accent.copy(alpha = 0.24f) else Color(0xFF10141E),
+        border = BorderStroke(1.dp, if (selected) accent else Color(0xFF2B3245)),
+        shape = RoundedCornerShape(11.dp),
+        onClick = onClick,
+        modifier = Modifier.widthIn(min = 122.dp),
+    ) {
+        Column(
+            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                summary.prettyName,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (selected) Color.White else Color(0xFFE2E8F0),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                "Bars ${sec.startBar}–${sec.endBar} · ${fmtTime(sec.ms)}",
+                fontSize = 9.5.sp,
+                color = Color(0xFF94A3B8),
+                maxLines = 1,
+            )
+            Text(
+                "${summary.noteCount} notes · ${"%.1f".format(summary.nps)}/s",
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (selected) ChColors.Cyan else Color(0xFFA78BFA),
+                maxLines = 1,
+            )
+        }
     }
-    return lo
 }
 
 @Composable
-private fun DensitySparklineScrubber(
+private fun QuickRangePill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = Color(0xFF10141E),
+        border = BorderStroke(1.dp, Color(0xFF2B3245)),
+        shape = RoundedCornerShape(8.dp),
+        onClick = onClick,
+        modifier = Modifier.height(32.dp),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(icon, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(13.dp))
+            Text(label, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFE2E8F0), maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun BarRangeStepperTile(
+    title: String,
+    barNum: Int,
+    timeText: String,
+    canDec: Boolean,
+    canInc: Boolean,
+    onDec: () -> Unit,
+    onInc: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = Color(0xFF10141E),
+        border = BorderStroke(1.dp, Color(0xFF283044)),
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier,
+    ) {
+        Column(
+            Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                "$title · $timeText",
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF94A3B8),
+                maxLines = 1,
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    color = if (canDec) ChColors.SurfacePress else Color(0xFF151923),
+                    shape = RoundedCornerShape(8.dp),
+                    enabled = canDec,
+                    onClick = onDec,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Remove, contentDescription = "Decrease $title", tint = if (canDec) Color.White else ChColors.Dim, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Text(
+                    "Bar $barNum",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White,
+                    maxLines = 1,
+                )
+                Surface(
+                    color = if (canInc) ChColors.SurfacePress else Color(0xFF151923),
+                    shape = RoundedCornerShape(8.dp),
+                    enabled = canInc,
+                    onClick = onInc,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Increase $title", tint = if (canInc) Color.White else ChColors.Dim, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SongDensityMapCard(
     densityBins: List<Float>,
+    referenceDensityBins: List<Float>,
+    maxBinNps: Double,
+    notes: List<PreviewNote>,
+    bars: List<PreviewBar>,
     sections: List<PreviewSection>,
     durationMs: Long,
     playheadMs: State<Long>,
     highlightStartMs: Long?,
     highlightEndMs: Long?,
+    editableRange: Boolean,
+    showGuide: Boolean,
+    onToggleGuide: () -> Unit,
     onSeek: (Long) -> Unit,
-    modifier: Modifier = Modifier,
+    onSectionTap: (PreviewSection) -> Unit,
+    onRangeBarsChanged: (Int, Int) -> Unit,
 ) {
+    val now = playheadMs.value
+    val activeSecName = remember(sections, now / 250L) {
+        val raw = sections.firstOrNull { now >= it.ms && now < it.endMs }?.name
+            ?: sections.firstOrNull()?.name
+            ?: ""
+        if (raw.isBlank()) "Song" else formatSectionTitle(raw)
+    }
+    val activeBarNum = remember(bars, now / 200L) {
+        findNearestBarNum(bars, now)
+    }
+    val localNps = remember(densityBins, maxBinNps, notes, durationMs, now / 250L) {
+        livePlayheadNps(densityBins, maxBinNps, notes, durationMs, now)
+    }
+
+    val currentHighlightStart by rememberUpdatedState(highlightStartMs)
+    val currentHighlightEnd by rememberUpdatedState(highlightEndMs)
+    val currentBars by rememberUpdatedState(bars)
+    val currentSections by rememberUpdatedState(sections)
+    val currentEditable by rememberUpdatedState(editableRange)
+    val currentOnSeek by rememberUpdatedState(onSeek)
+    val currentOnSectionTap by rememberUpdatedState(onSectionTap)
+    val currentOnRangeChanged by rememberUpdatedState(onRangeBarsChanged)
+
+    val density = LocalDensity.current
+    val ribbonHeightPx = with(density) { 17.dp.toPx() }
+    val handleGrabPx = with(density) { 24.dp.toPx() }
+    val sectionLabelPaint = remember(density) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(230, 226, 232, 240)
+            textSize = with(density) { 8.5.sp.toPx() }
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+    }
+
     val total = max(1000L, durationMs).toFloat()
     var widthPx by remember { mutableFloatStateOf(1f) }
+    var dragTarget by remember { mutableStateOf("seek") } // "seek" | "start" | "end"
 
-    Canvas(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xFF141822))
-            .pointerInput(total) {
-                detectTapGestures { offset ->
-                    val frac = (offset.x / max(1f, widthPx)).coerceIn(0f, 1f)
-                    onSeek((frac * total).toLong())
-                }
-            }
-            .pointerInput(total) {
-                detectHorizontalDragGestures { change, _ ->
-                    change.consume()
-                    val frac = (change.position.x / max(1f, widthPx)).coerceIn(0f, 1f)
-                    onSeek((frac * total).toLong())
-                }
-            }
+    Surface(
+        color = Color(0xFF131824),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, ChColors.BorderSoft),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        widthPx = size.width
-        val w = size.width
-        val h = size.height
-        val nowFrac = (playheadMs.value.toFloat() / total).coerceIn(0f, 1f)
-
-        // Active redo / loop highlight band
-        if (highlightStartMs != null && highlightEndMs != null && highlightEndMs > highlightStartMs) {
-            val sx = (highlightStartMs.toFloat() / total).coerceIn(0f, 1f) * w
-            val ex = (highlightEndMs.toFloat() / total).coerceIn(0f, 1f) * w
-            drawRect(color = INPAINT_PURPLE.copy(alpha = 0.30f), topLeft = Offset(sx, 0f), size = Size(max(3f, ex - sx), h))
-            drawLine(color = INPAINT_PURPLE, start = Offset(sx, 0f), end = Offset(sx, h), strokeWidth = 2f)
-            drawLine(color = INPAINT_PURPLE, start = Offset(ex, 0f), end = Offset(ex, h), strokeWidth = 2f)
-        }
-
-        // Section divider ticks
-        for (sec in sections) {
-            val x = (sec.ms.toFloat() / total).coerceIn(0f, 1f) * w
-            drawLine(color = Color(0x55FFFFFF), start = Offset(x, 0f), end = Offset(x, 8f), strokeWidth = 1.5f)
-        }
-
-        // Density bars
-        if (densityBins.isNotEmpty()) {
-            val stepW = w / densityBins.size.toFloat()
-            val barW = max(1.5f, stepW - 1.5f)
-            for (i in densityBins.indices) {
-                val frac = i.toFloat() / densityBins.size.toFloat()
-                val v = densityBins[i].coerceIn(0.05f, 1f)
-                val barH = max(3f, v * (h - 10f))
-                val played = frac <= nowFrac
-                val col = when {
-                    played -> Color(0xFF22C55E).copy(alpha = 0.85f)
-                    v > 0.72f -> Color(0xFF38BDF8).copy(alpha = 0.75f)
-                    else -> Color(0xFF475569).copy(alpha = 0.65f)
+        Column(
+            Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            // Header row with title, ? info toggle, and live readout
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(Icons.Rounded.Equalizer, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(14.dp))
+                    Text(
+                        "NOTE DENSITY MAP",
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.7.sp,
+                        color = ChColors.Muted,
+                    )
+                    Surface(
+                        color = if (showGuide) ChColors.Cyan.copy(alpha = 0.22f) else Color(0xFF1D2434),
+                        shape = RoundedCornerShape(999.dp),
+                        onClick = onToggleGuide,
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = "Explain Density Map", tint = ChColors.Cyan, modifier = Modifier.size(11.dp))
+                            Text(if (showGuide) "Hide" else "Info", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = ChColors.Cyan)
+                        }
+                    }
                 }
-                drawRoundRect(
-                    color = col,
-                    topLeft = Offset(i * stepW, h - barH - 3f),
-                    size = Size(barW, barH),
-                    cornerRadius = CornerRadius(2f, 2f),
+                Text(
+                    "$activeSecName · Bar $activeBarNum · ${"%.1f".format(localNps)}/s",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ChColors.Cyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-        } else {
-            drawLine(color = Color(0xFF334155), start = Offset(0f, h / 2f), end = Offset(w, h / 2f), strokeWidth = 4f)
-            drawLine(color = Color(0xFF22C55E), start = Offset(0f, h / 2f), end = Offset(w * nowFrac, h / 2f), strokeWidth = 4f)
-        }
 
-        // Playhead needle
-        val px = nowFrac * w
-        drawLine(color = Color.White, start = Offset(px, 0f), end = Offset(px, h), strokeWidth = 3f)
-        drawCircle(color = Color.White, radius = 5f, center = Offset(px, 6f))
+            if (showGuide) {
+                Surface(
+                    color = Color(0xFF0D1320),
+                    border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.35f)),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "Shows chart note speed (notes/sec) across the song — not raw audio volume. Taller amber/cyan bars = faster riffs & solos. Tap section blocks on top to jump, drag to scrub, or drag purple handles in Redo to resize bars.",
+                        fontSize = 9.5.sp,
+                        lineHeight = 13.sp,
+                        color = Color(0xFFCBD5E1),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(Color(0xFF0D111A))
+                    .pointerInput(total) {
+                        detectTapGestures { offset ->
+                            val frac = (offset.x / max(1f, widthPx)).coerceIn(0f, 1f)
+                            val targetMs = (frac * total).toLong()
+                            if (offset.y <= ribbonHeightPx + 4f) {
+                                val sec = currentSections.firstOrNull { targetMs >= it.ms && targetMs < it.endMs }
+                                if (sec != null) {
+                                    currentOnSectionTap(sec)
+                                    return@detectTapGestures
+                                }
+                            }
+                            currentOnSeek(targetMs)
+                        }
+                    }
+                    .pointerInput(total) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { offset ->
+                                val hs = currentHighlightStart
+                                val he = currentHighlightEnd
+                                if (currentEditable && hs != null && he != null && he > hs) {
+                                    val sx = (hs.toFloat() / total).coerceIn(0f, 1f) * max(1f, widthPx)
+                                    val ex = (he.toFloat() / total).coerceIn(0f, 1f) * max(1f, widthPx)
+                                    val dStart = abs(offset.x - sx)
+                                    val dEnd = abs(offset.x - ex)
+                                    dragTarget = when {
+                                        dStart <= handleGrabPx && dStart <= dEnd -> "start"
+                                        dEnd <= handleGrabPx -> "end"
+                                        else -> "seek"
+                                    }
+                                } else {
+                                    dragTarget = "seek"
+                                }
+                            },
+                            onDragEnd = { dragTarget = "seek" },
+                            onDragCancel = { dragTarget = "seek" },
+                        ) { change, _ ->
+                            change.consume()
+                            val frac = (change.position.x / max(1f, widthPx)).coerceIn(0f, 1f)
+                            val targetMs = (frac * total).toLong()
+                            when (dragTarget) {
+                                "start" -> {
+                                    val barsNow = currentBars
+                                    if (barsNow.isNotEmpty()) {
+                                        val newStart = findNearestBarNum(barsNow, targetMs)
+                                        val curEndBar = currentHighlightEnd?.let { findNearestBarNum(barsNow, it - 10L) } ?: newStart
+                                        currentOnRangeChanged(min(newStart, curEndBar), max(newStart, curEndBar))
+                                    }
+                                }
+                                "end" -> {
+                                    val barsNow = currentBars
+                                    if (barsNow.isNotEmpty()) {
+                                        val newEnd = findNearestBarNum(barsNow, targetMs)
+                                        val curStartBar = currentHighlightStart?.let { findNearestBarNum(barsNow, it + 10L) } ?: newEnd
+                                        currentOnRangeChanged(min(curStartBar, newEnd), max(curStartBar, newEnd))
+                                    }
+                                }
+                                else -> currentOnSeek(targetMs)
+                            }
+                        }
+                    }
+            ) {
+                widthPx = size.width
+                val w = size.width
+                val h = size.height
+                val barsTop = ribbonHeightPx + 2f
+                val barsBottom = h - 5f
+                val barsAreaH = max(8f, barsBottom - barsTop)
+                val nowFrac = (playheadMs.value.toFloat() / total).coerceIn(0f, 1f)
+
+                // Top named section ribbon
+                drawRect(color = Color(0xFF171E2E), topLeft = Offset.Zero, size = Size(w, ribbonHeightPx))
+                for (i in sections.indices) {
+                    val sec = sections[i]
+                    val sx = (sec.ms.toFloat() / total).coerceIn(0f, 1f) * w
+                    val ex = (sec.endMs.toFloat() / total).coerceIn(0f, 1f) * w
+                    val bw = max(1f, ex - sx)
+                    drawRect(
+                        color = if (i % 2 == 0) Color(0xFF1D263B) else Color(0xFF161D2E),
+                        topLeft = Offset(sx, 0f),
+                        size = Size(bw, ribbonHeightPx),
+                    )
+                    if (i > 0) {
+                        drawLine(color = Color(0x6694A3B8), start = Offset(sx, 0f), end = Offset(sx, ribbonHeightPx), strokeWidth = 1.2f)
+                    }
+                    if (bw >= 34f) {
+                        val pretty = formatSectionTitle(sec.name)
+                        var lbl = pretty
+                        while (lbl.length > 2 && sectionLabelPaint.measureText(lbl) > bw - 8f) {
+                            lbl = lbl.dropLast(1)
+                        }
+                        if (sectionLabelPaint.measureText(lbl) <= bw - 4f) {
+                            drawContext.canvas.nativeCanvas.drawText(
+                                lbl,
+                                sx + 4f,
+                                ribbonHeightPx - 4.5f,
+                                sectionLabelPaint,
+                            )
+                        }
+                    }
+                }
+                drawLine(color = Color(0xFF28324A), start = Offset(0f, ribbonHeightPx), end = Offset(w, ribbonHeightPx), strokeWidth = 1f)
+
+                // Active redo / loop highlight band
+                val hasHighlight = highlightStartMs != null && highlightEndMs != null && highlightEndMs > highlightStartMs
+                val hsX = if (hasHighlight) (highlightStartMs.toFloat() / total).coerceIn(0f, 1f) * w else 0f
+                val heX = if (hasHighlight) (highlightEndMs.toFloat() / total).coerceIn(0f, 1f) * w else 0f
+                if (hasHighlight) {
+                    drawRect(
+                        color = INPAINT_PURPLE.copy(alpha = 0.28f),
+                        topLeft = Offset(hsX, ribbonHeightPx),
+                        size = Size(max(3f, heX - hsX), h - ribbonHeightPx),
+                    )
+                }
+
+                // Density bars (preserve true intensity color across the whole song!)
+                if (densityBins.isNotEmpty()) {
+                    val stepW = w / densityBins.size.toFloat()
+                    val barW = max(1.5f, stepW - 1.5f)
+                    for (i in densityBins.indices) {
+                        val cxBin = i * stepW + stepW * 0.5f
+                        val inRange = hasHighlight && cxBin in hsX..heX
+                        val v = densityBins[i].coerceIn(0.05f, 1f)
+                        val barH = max(3f, v * barsAreaH)
+                        val baseCol = when {
+                            v >= 0.70f -> PEAK_AMBER
+                            v >= 0.35f -> STAR_POWER_CYAN
+                            else -> CALM_SLATE
+                        }
+                        drawRoundRect(
+                            color = baseCol.copy(alpha = if (inRange) 0.96f else 0.78f),
+                            topLeft = Offset(i * stepW, barsBottom - barH),
+                            size = Size(barW, barH),
+                            cornerRadius = CornerRadius(2f, 2f),
+                        )
+                    }
+                } else {
+                    drawLine(color = Color(0xFF334155), start = Offset(0f, barsTop + barsAreaH / 2f), end = Offset(w, barsTop + barsAreaH / 2f), strokeWidth = 3f)
+                }
+
+                // Optional A-vs-B reference density tick caps
+                if (referenceDensityBins.isNotEmpty()) {
+                    val stepW = w / referenceDensityBins.size.toFloat()
+                    val capW = max(2f, stepW - 1f)
+                    for (i in referenceDensityBins.indices) {
+                        val rv = referenceDensityBins[i].coerceIn(0.05f, 1f)
+                        val ry = barsBottom - max(3f, rv * barsAreaH)
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.72f),
+                            start = Offset(i * stepW, ry),
+                            end = Offset(i * stepW + capW, ry),
+                            strokeWidth = 2.4f,
+                        )
+                    }
+                }
+
+                // Sleek green playback progress bar along bottom edge
+                drawLine(color = Color(0xFF1F2937), start = Offset(0f, h - 2f), end = Offset(w, h - 2f), strokeWidth = 4f)
+                drawLine(color = ChColors.Green, start = Offset(0f, h - 2f), end = Offset(w * nowFrac, h - 2f), strokeWidth = 4f)
+
+                // Highlight borders + draggable purple grab handles in Redo mode
+                if (hasHighlight) {
+                    drawLine(color = INPAINT_PURPLE, start = Offset(hsX, ribbonHeightPx), end = Offset(hsX, h), strokeWidth = 2.5f)
+                    drawLine(color = INPAINT_PURPLE, start = Offset(heX, ribbonHeightPx), end = Offset(heX, h), strokeWidth = 2.5f)
+                    if (editableRange) {
+                        val handleW = 10f
+                        val handleH = 22f
+                        val handleY = barsTop + (barsAreaH - handleH) * 0.5f
+                        listOf(hsX, heX).forEach { hx ->
+                            val cxH = hx.coerceIn(handleW * 0.5f, w - handleW * 0.5f)
+                            drawRoundRect(
+                                color = INPAINT_PURPLE,
+                                topLeft = Offset(cxH - handleW * 0.5f, handleY),
+                                size = Size(handleW, handleH),
+                                cornerRadius = CornerRadius(4f, 4f),
+                            )
+                            drawLine(Color.White.copy(alpha = 0.85f), Offset(cxH - 1.5f, handleY + 6f), Offset(cxH - 1.5f, handleY + handleH - 6f), strokeWidth = 1.4f)
+                            drawLine(Color.White.copy(alpha = 0.85f), Offset(cxH + 1.5f, handleY + 6f), Offset(cxH + 1.5f, handleY + handleH - 6f), strokeWidth = 1.4f)
+                        }
+                    }
+                }
+
+                // Crisp white playhead needle
+                val px = nowFrac * w
+                drawLine(color = Color.White, start = Offset(px, 0f), end = Offset(px, h), strokeWidth = 2.8f)
+                drawCircle(color = Color.White, radius = 4.5f, center = Offset(px, 5f))
+            }
+
+            // 1-line color legend + interaction hint
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    LegendDot("Calm", CALM_SLATE)
+                    LegendDot("Active", STAR_POWER_CYAN)
+                    LegendDot("Peak", PEAK_AMBER)
+                    if (highlightStartMs != null && highlightEndMs != null && highlightEndMs > highlightStartMs) {
+                        LegendDot("Range", INPAINT_PURPLE)
+                    }
+                }
+                Text(
+                    if (editableRange) "Drag purple handles" else "Tap/drag to scrub",
+                    fontSize = 8.5.sp,
+                    color = ChColors.Dim,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegendDot(label: String, color: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(color))
+        Text(label, fontSize = 8.5.sp, color = Color(0xFF94A3B8), maxLines = 1)
     }
 }
 
@@ -1704,20 +2481,26 @@ private fun NoteHighwayCanvas(
     playheadMs: State<Long>,
     highlightStartMs: Long?,
     highlightEndMs: Long?,
+    referenceTrack: PreviewTrack? = null,
+    enableGhostDiff: Boolean = false,
+    highlightDiffVs: PreviewTrack? = null,
+    compactPane: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val laneCount = if (isDrums) 4 else 5
-    val barTextPaint = remember {
+    val ghostDash = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
+    val chordDash = remember { PathEffect.dashPathEffect(floatArrayOf(9f, 7f), 0f) }
+    val barTextPaint = remember(compactPane) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.argb(150, 148, 163, 184)
-            textSize = 22f
+            textSize = if (compactPane) 18f else 22f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
     }
-    val secTextPaint = remember {
+    val secTextPaint = remember(compactPane) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.argb(240, 224, 231, 255)
-            textSize = 24f
+            textSize = if (compactPane) 19f else 24f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
     }
@@ -1730,8 +2513,8 @@ private fun NoteHighwayCanvas(
         val strikeY = h * 0.84f
         val deckH = strikeY - topY
 
-        val topHalf = w * 0.16f
-        val botHalf = w * 0.44f
+        val topHalf = if (compactPane) w * 0.23f else w * 0.16f
+        val botHalf = if (compactPane) w * 0.47f else w * 0.44f
         val cx = w * 0.5f
 
         fun prog(ms: Long): Float = ((ms - now).toFloat() / LOOKAHEAD_MS.toFloat())
@@ -1787,7 +2570,7 @@ private fun NoteHighwayCanvas(
                 moveTo(cx - hw1, y1); lineTo(cx + hw1, y1)
                 lineTo(cx + hw2, y2); lineTo(cx - hw2, y2); close()
             }
-            drawPath(p, color = INPAINT_PURPLE.copy(alpha = 0.28f))
+            drawPath(p, color = INPAINT_PURPLE.copy(alpha = 0.25f))
         }
 
         // Lane dividers
@@ -1799,7 +2582,7 @@ private fun NoteHighwayCanvas(
                 color = if (i == 0 || i == laneCount) Color(0xFF475569) else Color(0xFF232B3D),
                 start = Offset(xTop, topY),
                 end = Offset(xBot, h),
-                strokeWidth = if (i == 0 || i == laneCount) 2.6f else 1.2f,
+                strokeWidth = if (i == 0 || i == laneCount) 2.4f else 1.1f,
             )
         }
 
@@ -1809,45 +2592,135 @@ private fun NoteHighwayCanvas(
             if (bar.ms > now + LOOKAHEAD_MS) break
             val y = yForMs(bar.ms)
             val hw = halfWAtY(y)
-            drawLine(color = Color(0x5594A3B8), start = Offset(cx - hw, y), end = Offset(cx + hw, y), strokeWidth = 1.6f)
-            if (y > topY + 26f && y < strikeY + 12f) {
-                val tx = (cx - hw - 52f).coerceAtLeast(6f)
+            drawLine(color = Color(0x5594A3B8), start = Offset(cx - hw, y), end = Offset(cx + hw, y), strokeWidth = 1.4f)
+            if (y > topY + 24f && y < strikeY + 10f) {
+                val tx = if (compactPane) 6f else (cx - hw - 52f).coerceAtLeast(6f)
                 drawContext.canvas.nativeCanvas.drawText("#${bar.bar}", tx, y + 6f, barTextPaint)
             }
         }
 
-        // Section boundary marker lines + floating pill labels
+        // Section boundary marker lines (pill labels drawn after notes so notes never cover them)
         for (sec in sections) {
             if (sec.ms < now - PAST_TAIL_MS || sec.ms > now + LOOKAHEAD_MS) continue
             val y = yForMs(sec.ms)
             val hw = halfWAtY(y)
-            drawLine(color = INPAINT_PURPLE, start = Offset(cx - hw - 10f, y), end = Offset(cx + hw + 10f, y), strokeWidth = 3f)
-            if (y > topY + 28f && y < strikeY) {
-                val label = sec.name.take(14)
-                val tw = secTextPaint.measureText(label)
-                val px = (cx - hw - 6f).coerceAtLeast(8f)
-                drawRoundRect(
-                    color = Color(0xDD4C1D95),
-                    topLeft = Offset(px - 6f, y - 24f),
-                    size = Size(tw + 12f, 24f),
-                    cornerRadius = CornerRadius(6f, 6f),
-                )
-                drawContext.canvas.nativeCanvas.drawText(label, px, y - 5f, secTextPaint)
+            drawLine(color = INPAINT_PURPLE, start = Offset(cx - hw - 8f, y), end = Offset(cx + hw + 8f, y), strokeWidth = 2.8f)
+        }
+
+        // Strikeline receptor line
+        val strikeHw = halfWAtY(strikeY)
+        drawLine(color = Color(0xFF64748B), start = Offset(cx - strikeHw, strikeY), end = Offset(cx + strikeHw, strikeY), strokeWidth = 2.8f)
+
+        val hitGlowMask = IntArray(laneCount)
+        val maxNotesEnd = now + LOOKAHEAD_MS
+        val diffRef = when {
+            enableGhostDiff && referenceTrack != null && !isDrums -> referenceTrack
+            highlightDiffVs != null && !isDrums -> highlightDiffVs
+            else -> null
+        }
+
+        val abDiff = if (diffRef != null && track != null) {
+            classifyVisibleAbNotes(
+                primaryNotes = track.notes,
+                referenceNotes = diffRef.notes,
+                windowStartMs = now - PAST_TAIL_MS,
+                windowEndMs = maxNotesEnd,
+            )
+        } else null
+
+        // PASS 1: Ghost Notes & Ghost Chord Bars (drawn behind solid active notes)
+        if (enableGhostDiff && abDiff != null && !isDrums) {
+            for (g in abDiff.ghostNotes) {
+                val pastAlpha = if (g.ms < now && g.durMs <= 60L) {
+                    (1f - ((now - g.ms).toFloat() / PAST_TAIL_MS.toFloat())).coerceIn(0f, 1f)
+                } else 1f
+                if (pastAlpha <= 0.02f) continue
+
+                val yHead = yForMs(g.ms)
+                val headHw = halfWAtY(yHead)
+                val scale = (0.45f + 0.55f * ((yHead - topY) / deckH)).coerceIn(0.42f, 1.12f)
+                val ghostFrets = (0 until 5).filter { (g.ghostFretsMask and (1 shl it)) != 0 }
+                val refFrets = (0 until 5).filter { (g.fullReferenceMask and (1 shl it)) != 0 }
+                val isGhostHopo = (g.flags and FLAG_HOPO) != 0
+
+                // Faint ghost sustain ribbon
+                if (g.durMs > 60L) {
+                    val tailMs = min(g.ms + g.durMs, maxNotesEnd)
+                    val clampedHeadMs = if (g.ms < now && g.ms + g.durMs > now) now else g.ms
+                    if (tailMs > clampedHeadMs) {
+                        val ySStart = yForMs(clampedHeadMs)
+                        val ySEnd = yForMs(tailMs)
+                        for (f in ghostFrets) {
+                            val x1 = laneX(f, ySStart)
+                            val x2 = laneX(f, ySEnd)
+                            val w1 = (halfWAtY(ySStart) * 2f / laneCount) * 0.12f
+                            val w2 = (halfWAtY(ySEnd) * 2f / laneCount) * 0.12f
+                            val sp = Path().apply {
+                                moveTo(x1 - w1, ySStart); lineTo(x1 + w1, ySStart)
+                                lineTo(x2 + w2, ySEnd); lineTo(x2 - w2, ySEnd); close()
+                            }
+                            drawPath(sp, color = FRET_COLORS[f].copy(alpha = 0.20f * pastAlpha))
+                        }
+                    }
+                }
+
+                // Dashed ghost chord connector bar across full reference chord span
+                if (refFrets.size >= 2) {
+                    val xLeft = laneX(refFrets.first(), yHead)
+                    val xRight = laneX(refFrets.last(), yHead)
+                    drawLine(
+                        color = Color(0xFF94A3B8).copy(alpha = 0.52f * pastAlpha),
+                        start = Offset(xLeft, yHead),
+                        end = Offset(xRight, yHead),
+                        strokeWidth = 4.5f * scale,
+                        pathEffect = chordDash,
+                    )
+                }
+
+                // Hollow dashed ghost gems
+                for (f in ghostFrets) {
+                    val lx = laneX(f, yHead)
+                    val col = FRET_COLORS[f]
+                    val rx = (headHw * 2f / laneCount) * 0.37f
+                    val ry = (if (compactPane) 10.2f else 12.2f) * scale
+                    drawOval(
+                        color = col.copy(alpha = 0.16f * pastAlpha),
+                        topLeft = Offset(lx - rx, yHead - ry),
+                        size = Size(rx * 2f, ry * 2f),
+                    )
+                    drawOval(
+                        color = col.copy(alpha = 0.78f * pastAlpha),
+                        topLeft = Offset(lx - rx, yHead - ry),
+                        size = Size(rx * 2f, ry * 2f),
+                        style = Stroke(width = 2.4f, pathEffect = ghostDash),
+                    )
+                    if (isGhostHopo) {
+                        drawOval(
+                            color = Color.White.copy(alpha = 0.48f * pastAlpha),
+                            topLeft = Offset(lx - rx * 0.38f, yHead - ry * 0.38f),
+                            size = Size(rx * 0.76f, ry * 0.76f),
+                        )
+                    }
+                }
             }
         }
 
-        // Strikeline receptor line (visual-only)
-        val strikeHw = halfWAtY(strikeY)
-        drawLine(color = Color(0xFF64748B), start = Offset(cx - strikeHw, strikeY), end = Offset(cx + strikeHw, strikeY), strokeWidth = 3f)
-
-        val hitGlowMask = IntArray(laneCount)
-
+        // PASS 2: Solid active notes
         if (track != null && track.notes.isNotEmpty()) {
-            val startIdx = lowerBoundNotes(track.notes, now - PAST_TAIL_MS)
-            val maxNotesEnd = now + LOOKAHEAD_MS
-            for (idx in startIdx until track.notes.size) {
-                val n = track.notes[idx]
-                if (n.ms > maxNotesEnd) break
+            val useList = abDiff?.primaryNotes ?: run {
+                val startIdx = lowerBoundPreviewNotes(track.notes, now - PAST_TAIL_MS)
+                val out = ArrayList<PreviewNote>()
+                for (idx in startIdx until track.notes.size) {
+                    val n = track.notes[idx]
+                    if (n.ms > maxNotesEnd) break
+                    out.add(n)
+                }
+                out
+            }
+            for (idx in useList.indices) {
+                val n = useList[idx]
+                val diffStatus = abDiff?.primaryStatuses?.getOrNull(idx)
+                val isChanged = diffStatus is PrimaryNoteDiffStatus.ADDED || diffStatus is PrimaryNoteDiffStatus.MODIFIED
                 val isSp = (n.flags and FLAG_STAR_POWER) != 0
                 val inHitWindow = now in (n.ms - 55L)..(n.ms + max(90L, n.durMs))
                 val pastAlpha = if (n.ms < now && n.durMs <= 60L) {
@@ -1927,7 +2800,7 @@ private fun NoteHighwayCanvas(
                             color = (if (isSp) STAR_POWER_CYAN else Color.White).copy(alpha = 0.58f * pastAlpha),
                             start = Offset(xLeft, yHead),
                             end = Offset(xRight, yHead),
-                            strokeWidth = 6f * scale,
+                            strokeWidth = (if (compactPane) 4.5f else 6f) * scale,
                         )
                     }
 
@@ -1936,21 +2809,30 @@ private fun NoteHighwayCanvas(
                         val lx = laneX(f, yHead)
                         val col = (if (isSp) STAR_POWER_CYAN else FRET_COLORS[f]).copy(alpha = pastAlpha)
                         val rx = (headHw * 2f / laneCount) * 0.37f
-                        val ry = 12.5f * scale
+                        val ry = (if (compactPane) 10.2f else 12.2f) * scale
                         if (isSp) {
                             drawOval(color = STAR_POWER_CYAN.copy(alpha = 0.34f * pastAlpha), topLeft = Offset(lx - rx * 1.25f, yHead - ry * 1.35f), size = Size(rx * 2.5f, ry * 2.7f))
                         }
+                        if (isChanged) {
+                            // Crisp neon purple halo marks added/modified gems in A/B compare!
+                            drawOval(
+                                color = INPAINT_PURPLE.copy(alpha = 0.88f * pastAlpha),
+                                topLeft = Offset(lx - rx * 1.20f, yHead - ry * 1.24f),
+                                size = Size(rx * 2.40f, ry * 2.48f),
+                                style = Stroke(width = if (compactPane) 2.2f else 2.8f),
+                            )
+                        }
                         // Dark beveled rim shadow
-                        drawOval(color = Color.Black.copy(alpha = 0.65f * pastAlpha), topLeft = Offset(lx - rx - 1f, yHead - ry + 2.5f * scale), size = Size(rx * 2f + 2f, ry * 2f))
+                        drawOval(color = Color.Black.copy(alpha = 0.65f * pastAlpha), topLeft = Offset(lx - rx - 1f, yHead - ry + 2.2f * scale), size = Size(rx * 2f + 2f, ry * 2f))
                         // Main gem body
                         drawOval(color = col, topLeft = Offset(lx - rx, yHead - ry), size = Size(rx * 2f, ry * 2f))
                         if (isHopo) {
                             drawOval(color = Color.White.copy(alpha = pastAlpha), topLeft = Offset(lx - rx * 0.56f, yHead - ry * 0.56f), size = Size(rx * 1.12f, ry * 1.12f))
                         } else if (isTap) {
                             drawOval(color = Color(0xFF0B0E14).copy(alpha = pastAlpha), topLeft = Offset(lx - rx * 0.58f, yHead - ry * 0.58f), size = Size(rx * 1.16f, ry * 1.16f))
-                            drawOval(color = STAR_POWER_CYAN.copy(alpha = pastAlpha), topLeft = Offset(lx - rx * 0.72f, yHead - ry * 0.72f), size = Size(rx * 1.44f, ry * 1.44f), style = Stroke(width = 2.4f))
+                            drawOval(color = STAR_POWER_CYAN.copy(alpha = pastAlpha), topLeft = Offset(lx - rx * 0.72f, yHead - ry * 0.72f), size = Size(rx * 1.44f, ry * 1.44f), style = Stroke(width = 2.2f))
                         } else {
-                            drawOval(color = Color.White.copy(alpha = 0.38f * pastAlpha), topLeft = Offset(lx - rx * 0.68f, yHead - ry * 0.68f), size = Size(rx * 1.36f, ry * 1.36f), style = Stroke(width = 2f))
+                            drawOval(color = Color.White.copy(alpha = 0.38f * pastAlpha), topLeft = Offset(lx - rx * 0.68f, yHead - ry * 0.68f), size = Size(rx * 1.36f, ry * 1.36f), style = Stroke(width = 1.8f))
                             drawOval(color = Color.White.copy(alpha = 0.55f * pastAlpha), topLeft = Offset(lx - rx * 0.32f, yHead - ry * 0.62f), size = Size(rx * 0.64f, ry * 0.42f))
                         }
                     }
@@ -1962,7 +2844,7 @@ private fun NoteHighwayCanvas(
         for (lane in 0 until laneCount) {
             val lx = laneX(lane, strikeY)
             val rx = (strikeHw * 2f / laneCount) * 0.39f
-            val ry = 12f
+            val ry = if (compactPane) 9.5f else 11.5f
             val col = if (isDrums) DRUM_LANE_COLORS[lane] else FRET_COLORS[lane]
             val lit = hitGlowMask[lane] == 1
             if (lit) {
@@ -1977,7 +2859,7 @@ private fun NoteHighwayCanvas(
                 color = if (lit) Color.White else col.copy(alpha = 0.88f),
                 topLeft = Offset(lx - rx, strikeY - ry),
                 size = Size(rx * 2f, ry * 2f),
-                style = Stroke(width = if (lit) 3.6f else 2.4f),
+                style = Stroke(width = if (lit) 3.4f else 2.2f),
             )
         }
 
@@ -1990,5 +2872,26 @@ private fun NoteHighwayCanvas(
             ),
             size = Size(w, h * 0.22f),
         )
+
+        // PASS 3: Floating section boundary pill labels (left rail, above notes so never clipped!)
+        if (!compactPane) {
+            for (sec in sections) {
+                if (sec.ms < now - PAST_TAIL_MS || sec.ms > now + LOOKAHEAD_MS) continue
+                val y = yForMs(sec.ms)
+                val hw = halfWAtY(y)
+                if (y > topY + 28f && y < strikeY - 8f) {
+                    val label = formatSectionTitle(sec.name).take(14)
+                    val tw = secTextPaint.measureText(label)
+                    val px = (cx - hw - tw - 16f).coerceAtLeast(10f)
+                    drawRoundRect(
+                        color = Color(0xE64C1D95),
+                        topLeft = Offset(px - 6f, y - 22f),
+                        size = Size(tw + 12f, 24f),
+                        cornerRadius = CornerRadius(6f, 6f),
+                    )
+                    drawContext.canvas.nativeCanvas.drawText(label, px, y - 4f, secTextPaint)
+                }
+            }
+        }
     }
 }
