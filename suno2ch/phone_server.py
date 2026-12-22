@@ -46,7 +46,7 @@ if sys.stdout is None or sys.stderr is None:
     if sys.stderr is None:
         sys.stderr = _log_f
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 PORT = int(os.environ.get("SUNO2CH_PORT", "18771"))
 DEFAULT_SONGS_DIR = Path.home() / "CloneHeroBridge" / "Songs" / "Suno Originals"
 SONGS_DIR = Path(os.environ.get("SUNO2CH_SONGS_DIR", str(DEFAULT_SONGS_DIR)))

@@ -76,17 +76,21 @@ fun parseSunoPlayerOcr(lines: List<OcrLineBox>, stripHeight: Int): ParsedSunoOcr
         .filter { it.text.isNotBlank() }
         .sortedWith(compareBy<OcrLineBox> { it.top }.thenBy { it.left })
 
-    // 1. Find MM:SS timestamps in the lower half of the OCR strip
+    // 1. Find MM:SS timestamps in the lower half of the OCR strip (handles both separate & merged lines)
     val timeMatches = mutableListOf<Pair<Int, Long>>() // (leftX, ms)
     var earliestTimerTop = Int.MAX_VALUE
     for (ln in sorted) {
         if (ln.top < (stripHeight * 0.35f).toInt()) continue
-        val m = TIME_REGEX.find(ln.text)
-        if (m != null && ln.text.length <= 8) {
-            val mins = m.groupValues[1].toLongOrNull() ?: continue
-            val secs = m.groupValues[2].toLongOrNull() ?: continue
-            val ms = (mins * 60L + secs) * 1000L
-            timeMatches.add(ln.left to ms)
+        if (ln.text.length > 28) continue
+        val matches = TIME_REGEX.findAll(ln.text).toList()
+        if (matches.isNotEmpty()) {
+            matches.forEachIndexed { mIdx, m ->
+                val mins = m.groupValues[1].toLongOrNull() ?: return@forEachIndexed
+                val secs = m.groupValues[2].toLongOrNull() ?: return@forEachIndexed
+                val ms = (mins * 60L + secs) * 1000L
+                val approxX = ln.left + mIdx * 100
+                timeMatches.add(approxX to ms)
+            }
             earliestTimerTop = min(earliestTimerTop, ln.top)
         }
     }
@@ -316,18 +320,26 @@ object VideoTrackDetector {
                 }
             }
 
-            // Gap recovery: if timer math left an uncovered >25s gap between tracks, probe its midpoint
+            // Gap recovery: walk any >25s uncovered gap between tracks so no song is skipped
             val withRecovered = mutableListOf<VideoTrackHint>()
             for (i in merged.indices) {
                 val cur = merged[i]
-                val prev = withRecovered.lastOrNull()
-                if (prev != null && cur.startMs - prev.endMs > 25_000L) {
-                    val gapMid = (prev.endMs + cur.startMs) / 2L
-                    val extra = inspectFrameAt(gapMid, withRecovered.size)?.hint
-                    if (extra != null && !extra.title.equals(prev.title, ignoreCase = true) && !extra.title.equals(cur.title, ignoreCase = true)) {
+                var prev = withRecovered.lastOrNull()
+                var guard = 0
+                while (prev != null && cur.startMs - prev.endMs > 25_000L && guard < 12) {
+                    guard += 1
+                    val probeT = min(cur.startMs - 8_000L, prev.endMs + 12_000L)
+                    val extraHit = inspectFrameAt(probeT, withRecovered.size)
+                    val extra = extraHit?.hint
+                    if (extra != null &&
+                        !extra.title.equals(prev.title, ignoreCase = true) &&
+                        !extra.title.equals(cur.title, ignoreCase = true)
+                    ) {
                         withRecovered.add(extra)
+                        prev = extra
                     } else {
                         extra?.coverFile?.delete()
+                        break
                     }
                 }
                 withRecovered.add(cur)

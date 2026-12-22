@@ -89,5 +89,16 @@ class RecordingSplitterHelpersTest {
         assertEquals("Alphasine", parsed.artist)
         assertEquals(42_000L, parsed.elapsedMs)
         assertEquals(153_000L, parsed.totalMs)
+
+        // Merged timer line ("00:42   02:33") must also parse both timestamps
+        val mergedBoxes = listOf(
+            OcrLineBox("Crown of Harmonics", top = 20, bottom = 54, left = 30, right = 500),
+            OcrLineBox("Alphasine", top = 66, bottom = 92, left = 30, right = 210),
+            OcrLineBox("00:42   02:33", top = 185, bottom = 205, left = 25, right = 680),
+        )
+        val parsedMerged = parseSunoPlayerOcr(mergedBoxes, stripHeight = 250)
+        assertEquals("Crown of Harmonics", parsedMerged.title)
+        assertEquals(42_000L, parsedMerged.elapsedMs)
+        assertEquals(153_000L, parsedMerged.totalMs)
     }
 }
