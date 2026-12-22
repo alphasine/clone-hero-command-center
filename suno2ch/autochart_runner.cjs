@@ -459,7 +459,11 @@ function ensureStarPowerPhrases(trackText, fallbackTrackText = "") {
  */
 function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
   const maxFret = DIFF_MAX_FRET[sectionName] ?? 4;
-  const cascadeHopo = Boolean(opts && opts.cascadeHopo) && (sectionName.endsWith("Single") || sectionName.endsWith("DoubleBass"));
+  const isGuitarLike = sectionName.endsWith("Single") || sectionName.endsWith("DoubleBass");
+  const cascadeHopo = Boolean(opts && opts.cascadeHopo) && isGuitarLike;
+  const hopoKnobNum = Number.parseFloat(String(opts && opts.knobHopos !== undefined ? opts.knobHopos : "auto"));
+  const autoHopoRuns = (cascadeHopo || (Number.isFinite(hopoKnobNum) && hopoKnobNum >= 4)) &&
+    (sectionName === "ExpertSingle" || sectionName === "HardSingle" || sectionName === "ExpertDoubleBass");
   const lines = body.split(/\r?\n/);
   const notesByTick = new Map(); // tick -> Map(fret -> maxLen)
   const otherEvents = []; // { tick, line }
@@ -498,8 +502,10 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
   let noteTickIdx = 0;
   let eventCount = 0;
   let prevSingleFret = null;
+  let prevPrevSingleFret = null;
   let prevSingleTick = -999999;
   let cascadeDir = 1;
+  let runLen = 0;
   for (const tk of sortedTicks) {
     const fmap = notesByTick.get(tk);
     if (fmap) {
@@ -508,10 +514,10 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
       let modFrets = frets.filter((f) => f === 5 || f === 6);
       const maxOrigSustain = playFrets.reduce((mx, f) => Math.max(mx, fmap.get(f) || 0), 0);
       let kept = clampChordToAllowed(playFrets, maxFret);
+      const dt = tk - prevSingleTick;
       if (cascadeHopo && kept.length === 1) {
         let curFret = kept[0];
         const origFret = curFret;
-        const dt = tk - prevSingleTick;
         if (prevSingleFret !== null && curFret === prevSingleFret && dt <= 192) {
           const isHopoOrFast = modFrets.includes(5) || modFrets.includes(6) || dt <= 96;
           if (isHopoOrFast && maxFret >= 1) {
@@ -519,6 +525,15 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
             if (nextFret > maxFret || nextFret < 0) {
               cascadeDir = -cascadeDir;
               nextFret = curFret + cascadeDir;
+            }
+            // Prefer diagonal rainfall sweep over 2-fret bounce unless ultra-fast trill (dt <= 64)
+            if (dt > 64 && prevPrevSingleFret !== null && nextFret === prevPrevSingleFret) {
+              const altDir = -cascadeDir;
+              const altFret = curFret + altDir;
+              if (altFret >= 0 && altFret <= maxFret) {
+                cascadeDir = altDir;
+                nextFret = altFret;
+              }
             }
             curFret = Math.max(0, Math.min(maxFret, nextFret));
             kept = [curFret];
@@ -529,15 +544,32 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
         if (prevSingleFret !== null && curFret !== prevSingleFret) {
           cascadeDir = curFret > prevSingleFret ? 1 : -1;
         }
-        prevSingleFret = curFret;
-        prevSingleTick = tk;
         if (kept[0] !== origFret) {
           const origLen = fmap.get(origFret) || maxOrigSustain || 0;
           fmap.delete(origFret);
           fmap.set(kept[0], origLen);
         }
-      } else if (kept.length !== 1) {
+      }
+      // Track fast single-note phrases and promote notes 2..N of 3+ note runs to Forced HOPO (N 5 0)
+      if (kept.length === 1) {
+        const curFret = kept[0];
+        if (prevSingleFret !== null && dt <= 144) {
+          runLen += 1;
+          if (autoHopoRuns && runLen >= 2 && curFret !== prevSingleFret && !modFrets.includes(5) && !modFrets.includes(6)) {
+            modFrets.push(5);
+            fmap.set(5, 0);
+          }
+        } else {
+          runLen = 1;
+        }
+        prevPrevSingleFret = prevSingleFret;
+        prevSingleFret = curFret;
+        prevSingleTick = tk;
+      } else {
+        prevPrevSingleFret = null;
         prevSingleFret = null;
+        prevSingleTick = -999999;
+        runLen = 0;
       }
       if (kept.length > 0) eventCount += 1;
       const nextNoteTick = noteTicks[noteTickIdx + 1];

@@ -158,6 +158,25 @@ val CHART_RECIPES = listOf(
         },
     ),
     ChartRecipe(
+        id = "hybrid_flow",
+        label = "Hybrid Flow",
+        shortLabel = "Hybrid",
+        tagline = "Punchy chords on downbeats + auto-promoted progressive HOPO runs on riffs & solos.",
+        applyTo = { c ->
+            c.copy(
+                recipeId = "hybrid_flow",
+                preset = "wild",
+                chords = 2,
+                hopos = 5,
+                taps = 3,
+                movement = 4,
+                guidanceScale = 4.5f,
+                forceSolo = true,
+                cascadeHopo = true,
+            )
+        },
+    ),
+    ChartRecipe(
         id = "rainfall",
         label = "Rainfall HOPO",
         shortLabel = "Rainfall",

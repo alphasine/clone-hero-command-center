@@ -100,6 +100,22 @@ const {
   assert(/= S 2 \d+/.test(withSynth), "Failed to synthesize S 2 phrase");
 }
 
+// 5b. Diagonal Rainfall cascade & auto-promoted HOPO runs (keeps note 1 strum anchor)
+{
+  const runBody = [
+    "192 = N 0 0",
+    "288 = N 1 0",
+    "384 = N 1 0",
+    "480 = N 2 0",
+  ].join("\n");
+  const res = sanitizeTrackBody(runBody, "ExpertSingle", { cascadeHopo: true, knobHopos: "6" });
+  const lines = res.text.split("\n").map((l) => l.trim());
+  assert(!lines.some((l) => l.startsWith("192 = N 5")), "First note of phrase must stay a strum anchor");
+  assert(lines.some((l) => l.startsWith("288 = N 5")), "Note 2 of fast run should be promoted to Forced HOPO");
+  assert(lines.some((l) => l.startsWith("384 = N 2")), "Same-fret repeated note should cascade forward to fret 2");
+  assert(lines.some((l) => l.startsWith("384 = N 5")), "Note 3 of fast run should be Forced HOPO");
+}
+
 // 6. replaceChartSection preserves extra instrument sections & Events lyrics when inpainting ExpertSingle
 {
   const orig = [
