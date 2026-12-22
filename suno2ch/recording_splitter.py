@@ -6,6 +6,7 @@ auto-detects silence/gap boundaries between songs, and slices chosen ranges.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import shutil
@@ -14,6 +15,11 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    import numpy as np
+except Exception:  # pragma: no cover - fallback if numpy unavailable
+    np = None  # type: ignore[assignment]
 
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -147,6 +153,167 @@ def _compute_energy_and_cuts(
     return duration_ms, bins, segments
 
 
+def _compute_rich_waveform_bytes(
+    pcm_s16le: bytes,
+    sample_rate: int = 8000,
+    frame_ms: int = 50,
+) -> tuple[int, bytes]:
+    """Compute quantized 5-byte-per-frame [rms, peak, low, mid, high] (0..255) waveform."""
+    total_samples = len(pcm_s16le) // 2
+    if total_samples <= 0:
+        return 0, b""
+    duration_ms = int((total_samples * 1000) / sample_rate)
+    frame_samples = max(1, (sample_rate * frame_ms) // 1000)
+    n_frames = max(1, total_samples // frame_samples)
+    used_samples = n_frames * frame_samples
+
+    if np is not None and used_samples >= frame_samples:
+        arr = np.frombuffer(pcm_s16le[: used_samples * 2], dtype="<i2").astype(np.float32) / 32768.0
+        frames = arr.reshape(n_frames, frame_samples)
+        rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        peak = np.max(np.abs(frames), axis=1)
+
+        win = np.hanning(frame_samples).astype(np.float32)
+        spec = np.abs(np.fft.rfft(frames * win, axis=1))
+        freqs = np.fft.rfftfreq(frame_samples, d=1.0 / float(sample_rate))
+        low_mask = (freqs >= 20.0) & (freqs < 260.0)
+        mid_mask = (freqs >= 260.0) & (freqs < 2200.0)
+        high_mask = freqs >= 2200.0
+
+        low = np.sqrt(np.mean(spec[:, low_mask] ** 2, axis=1) + 1e-12) if np.any(low_mask) else np.zeros(n_frames, dtype=np.float32)
+        mid = np.sqrt(np.mean(spec[:, mid_mask] ** 2, axis=1) + 1e-12) if np.any(mid_mask) else np.zeros(n_frames, dtype=np.float32)
+        high = np.sqrt(np.mean(spec[:, high_mask] ** 2, axis=1) + 1e-12) if np.any(high_mask) else np.zeros(n_frames, dtype=np.float32)
+
+        def _norm_amp(v: "np.ndarray", gamma: float) -> "np.ndarray":
+            p10 = float(np.percentile(v, 10))
+            p96 = float(np.percentile(v, 96))
+            fl = p10 * 0.80
+            sp = max(1e-6, p96 - fl)
+            return np.power(np.clip((v - fl) / sp, 0.0, 1.0), gamma)
+
+        rms_n = _norm_amp(rms, 1.15)
+        peak_n = np.maximum(rms_n, _norm_amp(peak, 0.90))
+
+        # Normalize each frequency band by its 92nd percentile so RGB reflects spectral character
+        low_n = low / max(1e-6, float(np.percentile(low, 92)))
+        mid_n = mid / max(1e-6, float(np.percentile(mid, 92)))
+        high_n = high / max(1e-6, float(np.percentile(high, 92)))
+        band_max = np.maximum(1e-6, np.maximum(low_n, np.maximum(mid_n, high_n)))
+        low_c = np.clip(low_n / band_max, 0.0, 1.0)
+        mid_c = np.clip(mid_n / band_max, 0.0, 1.0)
+        high_c = np.clip(high_n / band_max, 0.0, 1.0)
+
+        stacked = np.stack([rms_n, peak_n, low_c, mid_c, high_c], axis=1)
+        q = np.clip(np.rint(stacked * 255.0), 0, 255).astype(np.uint8)
+        return duration_ms, q.tobytes()
+
+    # Pure-Python fallback if numpy is absent
+    samples = struct.unpack(f"<{used_samples}h", pcm_s16le[: used_samples * 2])
+    out = bytearray(n_frames * 5)
+    raw_rms: list[float] = []
+    raw_pk: list[float] = []
+    for i in range(n_frames):
+        seg = samples[i * frame_samples : (i + 1) * frame_samples]
+        sq = sum(s * s for s in seg)
+        raw_rms.append(math.sqrt(sq / len(seg)) / 32768.0)
+        raw_pk.append(max(abs(s) for s in seg) / 32768.0)
+    s_rms = sorted(raw_rms)
+    p10 = s_rms[int(len(s_rms) * 0.10)]
+    p96 = max(p10 + 1e-4, s_rms[int(len(s_rms) * 0.96)])
+    for i in range(n_frames):
+        r = max(0.0, min(1.0, (raw_rms[i] - p10 * 0.8) / (p96 - p10 * 0.8))) ** 1.15
+        p = max(r, max(0.0, min(1.0, (raw_pk[i] - p10 * 0.8) / (p96 - p10 * 0.8))) ** 0.90)
+        out[i * 5 + 0] = int(round(r * 255))
+        out[i * 5 + 1] = int(round(p * 255))
+        out[i * 5 + 2] = 100
+        out[i * 5 + 3] = 220
+        out[i * 5 + 4] = 120
+    return duration_ms, bytes(out)
+
+
+def downsample_rich_waveform(
+    raw_bytes: bytes,
+    duration_ms: int,
+    frame_ms: int = 50,
+    start_ms: int = 0,
+    end_ms: int | None = None,
+    num_bins: int = DEFAULT_ENERGY_BINS,
+) -> list[dict[str, float]]:
+    """Downsample [start_ms, end_ms] of 5-byte-per-frame waveform into num_bins dicts."""
+    n_frames = len(raw_bytes) // 5
+    if n_frames <= 0 or duration_ms <= 0 or num_bins <= 0:
+        return []
+    s_ms = max(0, min(start_ms, max(0, duration_ms - 100)))
+    e_ms = duration_ms if end_ms is None else max(s_ms + 100, min(duration_ms, end_ms))
+
+    f0 = max(0, min(n_frames - 1, int(s_ms // frame_ms)))
+    f1 = max(f0 + 1, min(n_frames, int(math.ceil(e_ms / frame_ms))))
+    span_frames = f1 - f0
+
+    bins: list[dict[str, float]] = []
+    for b in range(num_bins):
+        i0 = f0 + int(b * span_frames / num_bins)
+        i1 = f0 + max(int(b * span_frames / num_bins) + 1, int((b + 1) * span_frames / num_bins))
+        i0 = max(f0, min(f1 - 1, i0))
+        i1 = max(i0 + 1, min(f1, i1))
+        count = i1 - i0
+        rms_sum = 0
+        pk_max = 0
+        low_sum = 0
+        mid_sum = 0
+        high_sum = 0
+        for idx in range(i0, i1):
+            base = idx * 5
+            rms_sum += raw_bytes[base]
+            pk = raw_bytes[base + 1]
+            if pk > pk_max:
+                pk_max = pk
+            low_sum += raw_bytes[base + 2]
+            mid_sum += raw_bytes[base + 3]
+            high_sum += raw_bytes[base + 4]
+        bins.append({
+            "rms": round((rms_sum / count) / 255.0, 3),
+            "peak": round(pk_max / 255.0, 3),
+            "low": round((low_sum / count) / 255.0, 3),
+            "mid": round((mid_sum / count) / 255.0, 3),
+            "high": round((high_sum / count) / 255.0, 3),
+        })
+    return bins
+
+
+def query_session_waveform(
+    session_dir: Path,
+    start_ms: int = 0,
+    end_ms: int | None = None,
+    num_bins: int = 240,
+) -> dict[str, Any]:
+    """Read cached high-res waveform.bin for a recording session and slice [start_ms, end_ms]."""
+    meta_path = session_dir / "waveform_meta.json"
+    bin_path = session_dir / "waveform.bin"
+    if not meta_path.is_file() or not bin_path.is_file():
+        return {"duration_ms": 0, "start_ms": start_ms, "end_ms": end_ms or 0, "waveform_bins": []}
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    duration_ms = int(meta.get("duration_ms", 0))
+    frame_ms = int(meta.get("frame_ms", 50))
+    raw_bytes = bin_path.read_bytes()
+    s_ms = max(0, min(start_ms, max(0, duration_ms - 100)))
+    e_ms = duration_ms if end_ms is None else max(s_ms + 100, min(duration_ms, end_ms))
+    bins = downsample_rich_waveform(
+        raw_bytes,
+        duration_ms=duration_ms,
+        frame_ms=frame_ms,
+        start_ms=s_ms,
+        end_ms=e_ms,
+        num_bins=max(32, min(480, int(num_bins))),
+    )
+    return {
+        "duration_ms": duration_ms,
+        "start_ms": s_ms,
+        "end_ms": e_ms,
+        "waveform_bins": bins,
+    }
+
+
 def analyze_recording(
     src_path: Path,
     session_dir: Path,
@@ -181,6 +348,18 @@ def analyze_recording(
         raise RuntimeError("Failed to analyze recording audio waveform")
 
     duration_ms, energy_bins, segments = _compute_energy_and_cuts(res_pcm.stdout, sample_rate=8000, num_bins=num_bins)
+    frame_ms = 50
+    _, rich_bytes = _compute_rich_waveform_bytes(res_pcm.stdout, sample_rate=8000, frame_ms=frame_ms)
+    if rich_bytes:
+        (session_dir / "waveform.bin").write_bytes(rich_bytes)
+        (session_dir / "waveform_meta.json").write_text(
+            json.dumps({"duration_ms": duration_ms, "frame_ms": frame_ms}),
+            encoding="utf-8",
+        )
+    waveform_bins = downsample_rich_waveform(
+        rich_bytes, duration_ms=duration_ms, frame_ms=frame_ms, start_ms=0, end_ms=duration_ms, num_bins=num_bins
+    )
+
     clean_hint = title_hint.strip()
     if clean_hint and len(segments) > 1:
         for i, seg in enumerate(segments, 1):
@@ -191,6 +370,7 @@ def analyze_recording(
     return {
         "duration_ms": duration_ms,
         "energy_bins": energy_bins,
+        "waveform_bins": waveform_bins,
         "segments": segments,
         "preview_path": str(preview_mp3),
     }

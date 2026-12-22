@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
@@ -65,6 +66,7 @@ fun RecordingSplitterDialog(
     var submitting by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var zoomFactor by remember { mutableIntStateOf(1) } // 1 | 2 | 4 | 8
+    var splitterControls by remember(session.sessionId) { mutableStateOf(controls) }
 
     // Manual time edit modal state: (segIdx, isStart, currentText)
     var editTimeTarget by remember { mutableStateOf<Triple<Int, Boolean, String>?>(null) }
@@ -174,7 +176,11 @@ fun RecordingSplitterDialog(
 
                 // Zoomable Symmetric Energy Waveform & Draggable Cut Timeline Card
                 RecordingWaveformTimeline(
+                    api = api,
+                    base = base,
+                    sessionId = session.sessionId,
                     energyBins = session.energyBins,
+                    initialRichBins = session.waveformBins,
                     segments = segments,
                     durationMs = durationMs,
                     playheadMs = playheadMs,
@@ -278,6 +284,11 @@ fun RecordingSplitterDialog(
                         label = { Text("Shared Artist (optional)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    TargetSoundSelector(
+                        selectedTarget = splitterControls.target,
+                        onSelect = { tgt -> splitterControls = splitterControls.copy(target = tgt) },
+                        title = "Chart Target Sound (for all tracks)",
                     )
                     segments.forEachIndexed { idx, seg ->
                         val segDur = seg.endMs - seg.startMs
@@ -406,7 +417,7 @@ fun RecordingSplitterDialog(
                                     sessionId = session.sessionId,
                                     segments = segments,
                                     artist = artist,
-                                    controls = controls,
+                                    controls = splitterControls,
                                 )
                                 onBatchStarted(jid, count)
                             } catch (e: CancellationException) {
@@ -526,7 +537,11 @@ private fun PrecisionCutRow(
 
 @Composable
 private fun RecordingWaveformTimeline(
+    api: SunoApi,
+    base: String,
+    sessionId: String,
     energyBins: List<Float>,
+    initialRichBins: List<WaveformBin>,
     segments: List<RecordingSegment>,
     durationMs: Long,
     playheadMs: State<Long>,
@@ -541,6 +556,30 @@ private fun RecordingWaveformTimeline(
     val winStartMs = if (zoomFactor <= 1) 0L else (now - winSpanMs / 2L).coerceIn(0L, max(0L, total - winSpanMs))
     val winEndMs = min(total, winStartMs + winSpanMs)
     val visibleSpan = max(1000L, winEndMs - winStartMs).toFloat()
+
+    var windowBins by remember(sessionId) { mutableStateOf(initialRichBins) }
+    var windowBinsStartMs by remember(sessionId) { mutableLongStateOf(0L) }
+    var windowBinsEndMs by remember(sessionId) { mutableLongStateOf(total) }
+
+    // Fetch high-res RGB Peak+RMS bins from server whenever zoom or pan window changes
+    val bucketKey = winStartMs / 1000L
+    LaunchedEffect(sessionId, zoomFactor, bucketKey, total) {
+        if (zoomFactor <= 1 && initialRichBins.isNotEmpty()) {
+            windowBins = initialRichBins
+            windowBinsStartMs = 0L
+            windowBinsEndMs = total
+            return@LaunchedEffect
+        }
+        delay(90)
+        val fetched = runCatching {
+            api.fetchSessionWaveform(base, sessionId, winStartMs, winEndMs, bins = 240)
+        }.getOrNull().orEmpty()
+        if (fetched.isNotEmpty()) {
+            windowBins = fetched
+            windowBinsStartMs = winStartMs
+            windowBinsEndMs = winEndMs
+        }
+    }
 
     var widthPx by remember { mutableFloatStateOf(1f) }
     var dragBoundaryIdx by remember { mutableIntStateOf(-1) }
@@ -659,8 +698,52 @@ private fun RecordingWaveformTimeline(
                 // Center axis line
                 drawLine(color = Color(0x3394A3B8), start = Offset(0f, midY), end = Offset(w, midY), strokeWidth = 1f)
 
-                // Symmetric high-contrast mirrored waveform for visible window
-                if (energyBins.isNotEmpty()) {
+                // 3-Band RGB Peak + RMS dual-layer mirrored waveform
+                val activeRich = windowBins
+                if (activeRich.isNotEmpty()) {
+                    val spanSrc = max(1000L, windowBinsEndMs - windowBinsStartMs).toDouble()
+                    val nBins = activeRich.size
+                    val bStart = (((winStartMs - windowBinsStartMs).toDouble() / spanSrc) * nBins).toInt().coerceIn(0, nBins - 1)
+                    val bEnd = (((winEndMs - windowBinsStartMs).toDouble() / spanSrc) * nBins).toInt().coerceIn(bStart + 1, nBins)
+                    val visCount = max(1, bEnd - bStart)
+                    val stepW = w / visCount.toFloat()
+                    val barW = max(1.4f, stepW - 0.6f)
+                    for (j in 0 until visCount) {
+                        val bIdx = (bStart + j).coerceIn(0, nBins - 1)
+                        val wb = activeRich[bIdx]
+                        val pk = wb.peak.coerceIn(0.03f, 1f)
+                        val rm = wb.rms.coerceIn(0.02f, pk)
+                        val halfPeak = max(2.2f, pk * maxHalfH)
+                        val halfRms = max(1.5f, rm * maxHalfH)
+
+                        // Blend 3 frequency bands: Low (Amber/Red), Mid (Emerald), High (Electric Blue)
+                        val l = wb.low.coerceIn(0f, 1f)
+                        val m = wb.mid.coerceIn(0f, 1f)
+                        val hi = wb.high.coerceIn(0f, 1f)
+                        val sum = (l + m + hi).coerceAtLeast(0.01f)
+                        val r = ((l * 1.0f + m * 0.18f + hi * 0.30f) / sum).coerceIn(0.15f, 1f)
+                        val g = ((l * 0.37f + m * 0.92f + hi * 0.66f) / sum).coerceIn(0.15f, 1f)
+                        val b = ((l * 0.22f + m * 0.62f + hi * 1.0f) / sum).coerceIn(0.15f, 1f)
+                        val binMs = windowBinsStartMs + ((bIdx + 0.5) / nBins.toDouble() * spanSrc).toLong()
+                        val playedBoost = if (binMs <= now) 1.0f else 0.78f
+                        val bandColor = Color(r, g, b, 1f)
+
+                        // Outer Peak transient envelope
+                        drawRoundRect(
+                            color = bandColor.copy(alpha = 0.34f * playedBoost),
+                            topLeft = Offset(j * stepW, midY - halfPeak),
+                            size = Size(barW, halfPeak * 2f),
+                            cornerRadius = CornerRadius(1.2f, 1.2f),
+                        )
+                        // Inner RMS sustained body
+                        drawRoundRect(
+                            color = bandColor.copy(alpha = 0.94f * playedBoost),
+                            topLeft = Offset(j * stepW, midY - halfRms),
+                            size = Size(barW, halfRms * 2f),
+                            cornerRadius = CornerRadius(1.2f, 1.2f),
+                        )
+                    }
+                } else if (energyBins.isNotEmpty()) {
                     val nBins = energyBins.size
                     val bStart = ((winStartMs.toDouble() / total.toDouble()) * nBins).toInt().coerceIn(0, nBins - 1)
                     val bEnd = ((winEndMs.toDouble() / total.toDouble()) * nBins).toInt().coerceIn(bStart + 1, nBins)
@@ -703,11 +786,20 @@ private fun RecordingWaveformTimeline(
                     drawCircle(color = Color.White, radius = 5f, center = Offset(px, h - 6f))
                 }
             }
-            Text(
-                "Zoom 2×–8× for beat detail · Use -.5 / +.5 / 📍 Playhead below for exact 0.5s cuts",
-                fontSize = 9.sp,
-                color = ChColors.Dim,
-            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("●", fontSize = 9.sp, color = Color(0xFFFF5E3A))
+                Text("Bass/Kick", fontSize = 9.sp, color = ChColors.Muted)
+                Text("●", fontSize = 9.sp, color = Color(0xFF2CE59B))
+                Text("Guitar/Vocal", fontSize = 9.sp, color = ChColors.Muted)
+                Text("●", fontSize = 9.sp, color = Color(0xFF4EA8FF))
+                Text("Hats/Lead", fontSize = 9.sp, color = ChColors.Muted)
+                Spacer(Modifier.weight(1f))
+                Text("Peak+RMS", fontSize = 9.sp, color = ChColors.Dim)
+            }
         }
     }
 }

@@ -13,12 +13,21 @@ data class RecordingSegment(
     val include: Boolean = true,
 )
 
+data class WaveformBin(
+    val rms: Float,
+    val peak: Float,
+    val low: Float,
+    val mid: Float,
+    val high: Float,
+)
+
 data class RecordingSessionInfo(
     val sessionId: String,
     val title: String,
     val durationMs: Long,
     val energyBins: List<Float>,
     val initialSegments: List<RecordingSegment>,
+    val waveformBins: List<WaveformBin> = emptyList(),
 )
 
 data class BatchItemProgress(

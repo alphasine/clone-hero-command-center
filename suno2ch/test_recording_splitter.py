@@ -124,6 +124,16 @@ def test_analyze_slice_and_routes():
             r_aud = client.get(f"/api/session/{sid}/audio")
             assert r_aud.status_code == 200
             assert len(r_aud.content) > 1000
+            assert len(data.get("waveform_bins") or []) == recording_splitter.DEFAULT_ENERGY_BINS
+            assert {"rms", "peak", "low", "mid", "high"}.issubset(data["waveform_bins"][0].keys())
+
+            # 2b. Zoomed waveform slice via GET /api/session/{sid}/waveform
+            r_wf = client.get(f"/api/session/{sid}/waveform?start_ms=10000&end_ms=30000&bins=120")
+            assert r_wf.status_code == 200, r_wf.text
+            wf_data = r_wf.json()
+            assert len(wf_data["waveform_bins"]) == 120
+            assert phone_server._parse_gen_options({"target": "lead_guitar"})["target"] == "lead_guitar"
+            assert phone_server._parse_gen_options({"target": "invalid_xyz"})["target"] == "auto"
 
             # 3. Chart selected segments via POST /api/session/{sid}/chart-segments
             with (

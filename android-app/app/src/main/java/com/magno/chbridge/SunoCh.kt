@@ -89,6 +89,7 @@ data class ChartStyleControls(
     val randomSeed: Boolean = true,
     val fixedSeed: String = "",
     val parts: Set<String> = setOf("guitar"),
+    val target: String = "auto",
 ) {
     fun summaryLabel(): String {
         val recLabel = CHART_RECIPES.firstOrNull { it.id == recipeId }?.shortLabel
@@ -96,7 +97,9 @@ data class ChartStyleControls(
         val npsLabel = if (nps == null) "Auto Density" else "${formatOneDec(nps)} NPS"
         val partLabel = parts.sortedBy { PART_ORDER.indexOf(it).takeIf { i -> i >= 0 } ?: 99 }
             .joinToString("+") { it.replaceFirstChar { c -> c.uppercase() } }
-        return "$recLabel · $npsLabel · $partLabel"
+        val tgtLabel = CHART_TARGET_OPTIONS.firstOrNull { it.id == target }?.label
+        val tgtSuffix = if (target != "auto" && tgtLabel != null) " · $tgtLabel" else ""
+        return "$recLabel · $npsLabel · $partLabel$tgtSuffix"
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -115,8 +118,26 @@ data class ChartStyleControls(
         put("seed_mode", if (randomSeed || fixedSeed.isBlank()) "random" else "fixed")
         put("seed", if (randomSeed) "" else fixedSeed.trim())
         put("parts", parts.joinToString(","))
+        put("target", target)
     }
 }
+
+data class ChartTargetOption(
+    val id: String,
+    val label: String,
+    val hint: String,
+)
+
+val CHART_TARGET_OPTIONS = listOf(
+    ChartTargetOption("auto", "Auto Lead", "Tracks guitar, keys, synth, or vocal lead automatically."),
+    ChartTargetOption("lead_guitar", "Lead Gtr", "Cuts low rhythm chugs (>320 Hz) to lock onto guitar leads & solos."),
+    ChartTargetOption("guitar", "Guitar", "Charts the isolated Demucs guitar stem cleanly."),
+    ChartTargetOption("keys", "Keys/Synth", "Charts piano, synth leads, and melodic pads."),
+    ChartTargetOption("vocals", "Vocals", "Charts the vocal melody (great for pop, R&B, or rap hooks)."),
+    ChartTargetOption("drums", "Beat/Drums", "Locks onto the drum groove & percussive beats."),
+    ChartTargetOption("bass", "Bass", "Charts the bassline groove onto 5-fret guitar."),
+    ChartTargetOption("full_mix", "Full Mix", "Charts straight from the unseparated full mix."),
+)
 
 data class ChartRecipe(
     val id: String,
@@ -416,6 +437,10 @@ class SunoApi {
 
     fun audioUrl(base: String, folder: String, nonce: Int = 0): String =
         "$base/api/songs/${encodeFolderSegment(folder)}/audio?v=$nonce"
+
+    fun stemAudioUrl(base: String, folder: String, stemName: String, nonce: Int = 0): String =
+        if (stemName == "mix" || stemName.isBlank()) audioUrl(base, folder, nonce)
+        else "$base/api/songs/${encodeFolderSegment(folder)}/stem/$stemName?v=$nonce"
 
     fun sessionAudioUrl(base: String, sessionId: String): String =
         "$base/api/session/$sessionId/audio"
@@ -804,6 +829,7 @@ class SunoApi {
             val j = JSONObject(txt)
             val binsArr = j.optJSONArray("energy_bins")
             val bins = if (binsArr != null) (0 until binsArr.length()).map { binsArr.optDouble(it, 0.0).toFloat() } else emptyList()
+            val wfBins = parseWaveformBins(j.optJSONArray("waveform_bins"))
             val segArr = j.optJSONArray("segments")
             val segs = if (segArr != null) {
                 (0 until segArr.length()).mapNotNull { i ->
@@ -822,10 +848,42 @@ class SunoApi {
                     durationMs = j.optLong("duration_ms", 0L),
                     energyBins = bins,
                     initialSegments = segs,
+                    waveformBins = wfBins,
                 )
             }
         } finally {
             prep.tempFile?.delete()
+        }
+    }
+
+    private fun parseWaveformBins(arr: JSONArray?): List<WaveformBin> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            WaveformBin(
+                rms = o.optDouble("rms", 0.0).toFloat(),
+                peak = o.optDouble("peak", 0.0).toFloat(),
+                low = o.optDouble("low", 0.4).toFloat(),
+                mid = o.optDouble("mid", 0.85).toFloat(),
+                high = o.optDouble("high", 0.5).toFloat(),
+            )
+        }
+    }
+
+    suspend fun fetchSessionWaveform(
+        base: String,
+        sessionId: String,
+        startMs: Long,
+        endMs: Long,
+        bins: Int = 240,
+    ): List<WaveformBin> = withContext(Dispatchers.IO) {
+        val s = startMs.coerceAtLeast(0L)
+        val e = endMs.coerceAtLeast(s + 100L)
+        val url = "$base/api/session/$sessionId/waveform?start_ms=$s&end_ms=$e&bins=$bins"
+        client.newCall(Request.Builder().url(url).get().build()).execute().use { r ->
+            if (!r.isSuccessful) return@withContext emptyList()
+            val j = JSONObject(r.body?.string().orEmpty())
+            parseWaveformBins(j.optJSONArray("waveform_bins"))
         }
     }
 
@@ -2324,6 +2382,32 @@ fun HealthBadge(text: String, accent: Color) {
     }
 }
 
+@Composable
+fun TargetSoundSelector(
+    selectedTarget: String,
+    onSelect: (String) -> Unit,
+    title: String = "Target Instrument / Sound",
+) {
+    val activeOpt = CHART_TARGET_OPTIONS.firstOrNull { it.id == selectedTarget } ?: CHART_TARGET_OPTIONS.first()
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            CHART_TARGET_OPTIONS.forEach { opt ->
+                val sel = opt.id == selectedTarget
+                FilterChip(
+                    selected = sel,
+                    onClick = { onSelect(opt.id) },
+                    label = { Text(opt.label, fontSize = 11.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium) },
+                )
+            }
+        }
+        Text(activeOpt.hint, fontSize = 10.sp, color = Color(0xFF94A3B8), lineHeight = 13.sp)
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChartStyleControlsEditor(
@@ -2400,6 +2484,11 @@ fun ChartStyleControlsEditor(
     val activeTagline = CHART_RECIPES.firstOrNull { it.id == controls.recipeId }?.tagline
         ?: "Custom settings — fine-tune below."
     Text(activeTagline, fontSize = 11.sp, color = Color(0xFF94A3B8), lineHeight = 14.sp)
+
+    TargetSoundSelector(
+        selectedTarget = controls.target,
+        onSelect = { tgt -> onChange(controls.copy(target = tgt)) },
+    )
 
     // 2. Collapsible Fine-Tune Drawer
     Surface(

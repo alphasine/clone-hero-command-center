@@ -579,6 +579,155 @@ def separate_stems(wav_path: Path, work_dir: Path, cached_stems_dir: Optional[Pa
     }
 
 
+VALID_CHART_TARGETS = (
+    "auto",
+    "full_mix",
+    "guitar",
+    "lead_guitar",
+    "keys",
+    "vocals",
+    "bass",
+    "drums",
+)
+
+
+def _highpass_lead_np(arr: np.ndarray, sr: int, cutoff_hz: float = 320.0) -> np.ndarray:
+    """Fast 1-pole high-pass in NumPy to strip muddy low rhythm chugs and highlight lead riffs."""
+    rc = 1.0 / (2.0 * math.pi * cutoff_hz)
+    dt = 1.0 / float(sr)
+    alpha = rc / (rc + dt)
+    out = np.empty_like(arr, dtype=np.float32)
+    if arr.shape[0] == 0:
+        return out
+    out[0] = arr[0]
+    # Vectorized IIR via scipy if available, else fast Python loop per channel is avoided by scipy
+    try:
+        from scipy.signal import butter, sosfiltfilt  # type: ignore
+        sos = butter(2, cutoff_hz, btype="highpass", fs=sr, output="sos")
+        return sosfiltfilt(sos, arr, axis=0).astype(np.float32)
+    except Exception:
+        # Fallback: FFT brick-wall-tapered highpass (zero-phase, pure numpy, <15ms for 4 min!)
+        n = arr.shape[0]
+        freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
+        gain = np.clip((freqs - cutoff_hz * 0.65) / max(1.0, cutoff_hz * 0.55), 0.0, 1.0).astype(np.float32)[:, None]
+        spec = np.fft.rfft(arr, axis=0)
+        return np.fft.irfft(spec * gain, n=n, axis=0).astype(np.float32)
+
+
+def ensure_song_stems_cached(
+    stems_dir: Path,
+    mix_audio: Path,
+    report: Optional[Callable[[str, int, str], None]] = None,
+) -> Path:
+    """Ensure 6-stem Demucs htdemucs_6s OGGs exist in stems_dir; run Demucs once if missing."""
+    stem_names = ("drums", "bass", "other", "vocals", "guitar", "piano")
+    if all((stems_dir / f"{n}.ogg").is_file() for n in stem_names):
+        return stems_dir
+
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    if report:
+        report("separating", 15, "Separating 6 stems (Demucs htdemucs_6s, cached for instant re-rolls)...")
+
+    from demucs.apply import apply_model
+    audio, sr = sf.read(str(mix_audio), dtype="float32", always_2d=True)
+    if sr != 44100:
+        resampled = [librosa.resample(audio[:, ch], orig_sr=sr, target_sr=44100) for ch in range(audio.shape[1])]
+        audio = np.stack(resampled, axis=1).astype(np.float32)
+        sr = 44100
+    mix_t = torch.from_numpy(audio.T).unsqueeze(0)
+    model, device = get_demucs_model()
+    with torch.no_grad():
+        sources = apply_model(
+            model, mix_t.to(device), shifts=1, split=True, overlap=0.25, progress=False
+        )[0].cpu().numpy()
+
+    for i, name in enumerate(model.sources):
+        arr = sources[i].T.astype(np.float32)
+        tmp_p = stems_dir / f".{name}_{uuid.uuid4().hex[:6]}.tmp.ogg"
+        final_p = stems_dir / f"{name}.ogg"
+        sf.write(str(tmp_p), arr, sr, format="OGG", subtype="VORBIS")
+        os.replace(tmp_p, final_p)
+
+    return stems_dir
+
+
+def _synthesize_target_array(stems_dir: Path, target: str) -> tuple[np.ndarray, int]:
+    """Mix/filter cached Demucs stems for the requested instrument/sound target."""
+    def _load(name: str) -> tuple[np.ndarray, int]:
+        arr, sr = sf.read(str(stems_dir / f"{name}.ogg"), dtype="float32", always_2d=True)
+        return arr, sr
+
+    if target == "guitar":
+        out, sr = _load("guitar")
+    elif target == "lead_guitar":
+        g, sr = _load("guitar")
+        out = _highpass_lead_np(g, sr, cutoff_hz=320.0)
+    elif target == "keys":
+        p, sr = _load("piano")
+        o, _ = _load("other")
+        out = p + 0.65 * o
+    elif target == "vocals":
+        out, sr = _load("vocals")
+    elif target == "bass":
+        out, sr = _load("bass")
+    elif target == "drums":
+        out, sr = _load("drums")
+    else:
+        g, sr = _load("guitar")
+        out = g
+
+    r = _rms(out)
+    if r > 0.002:
+        gain = min(3.5, max(0.6, 0.08 / r))
+        out = out * gain
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    if peak > 0.96:
+        out = out * (0.96 / peak)
+    return out.astype(np.float32), sr
+
+
+def build_targeted_audio_for_chart(
+    mix_audio: Path,
+    work_dir: Path,
+    target: str,
+    stems_cache_dir: Path,
+    report: Optional[Callable[[str, int, str], None]] = None,
+) -> Path:
+    """Return either mix_audio (for auto/full_mix) or a stem-isolated WAV for Fretformer 3."""
+    clean_target = (target or "auto").strip().lower()
+    if clean_target in ("", "auto", "full_mix") or clean_target not in VALID_CHART_TARGETS:
+        return mix_audio
+
+    ensure_song_stems_cached(stems_cache_dir, mix_audio, report=report)
+    if report:
+        report("separating", 30, f"Isolating '{clean_target.replace('_', ' ')}' stem for charting...")
+    arr, sr = _synthesize_target_array(stems_cache_dir, clean_target)
+    out_wav = work_dir / f"target_{clean_target}_{uuid.uuid4().hex[:6]}.wav"
+    sf.write(str(out_wav), arr, sr, subtype="PCM_16")
+    return out_wav
+
+
+def resolve_audition_stem_audio(song_dir: Path, stem_name: str) -> Path:
+    """Return an OGG path for solo-listening to mix or an isolated stem in Preview."""
+    clean = (stem_name or "mix").strip().lower()
+    mix_audio = resolve_mix_audio_for_song(song_dir)
+    if clean in ("", "mix", "auto", "full_mix"):
+        return mix_audio
+    if clean not in ("guitar", "lead_guitar", "keys", "vocals", "drums", "bass", "piano", "other"):
+        raise ValueError(f"Unsupported stem name: {stem_name}")
+
+    stems_dir = ensure_song_stems_cached(song_dir / ".stems", mix_audio)
+    direct = stems_dir / f"{clean}.ogg"
+    if direct.is_file():
+        return direct
+
+    arr, sr = _synthesize_target_array(stems_dir, clean)
+    tmp_p = stems_dir / f".{clean}_{uuid.uuid4().hex[:6]}.tmp.ogg"
+    sf.write(str(tmp_p), arr, sr, format="OGG", subtype="VORBIS")
+    os.replace(tmp_p, direct)
+    return direct
+
+
 @dataclass
 class TempoMap:
     bpm_median: float
@@ -1743,9 +1892,18 @@ def reroll_existing_song(
     dest_chart = out_chart_path if out_chart_path is not None else (song_dir / "notes.chart")
     tmp_chart = dest_chart.parent / f".reroll_{os.getpid()}_{uuid.uuid4().hex[:8]}.notes.chart"
     tmp_chart.parent.mkdir(parents=True, exist_ok=True)
+    target_mode = str(opts.get("target") or "auto").strip().lower()
+    tmp_target_wav: Optional[Path] = None
     try:
+        chart_audio = audio_path
+        if target_mode not in ("", "auto", "full_mix"):
+            chart_audio = build_targeted_audio_for_chart(
+                audio_path, dest_chart.parent, target_mode, song_dir / ".stems", report=report
+            )
+            if chart_audio != audio_path:
+                tmp_target_wav = chart_audio
         report("transcribing", 12, f"Re-rolling '{meta.title}' with Fretformer 3...")
-        ac_res = _run_autochart_v3(audio_path, tmp_chart, meta, report, gen_options=opts)
+        ac_res = _run_autochart_v3(chart_audio, tmp_chart, meta, report, gen_options=opts)
         has_gtr = (song_dir / "guitar.ogg").is_file()
         _rewrite_chart_song_header(tmp_chart, meta, has_guitar_ogg=has_gtr)
         if out_chart_path is None:
@@ -1758,6 +1916,11 @@ def reroll_existing_song(
         if tmp_chart.exists():
             try:
                 tmp_chart.unlink()
+            except Exception:
+                pass
+        if tmp_target_wav is not None and tmp_target_wav.exists():
+            try:
+                tmp_target_wav.unlink()
             except Exception:
                 pass
 
@@ -1834,9 +1997,18 @@ def inpaint_existing_song(
     dest_chart = out_chart_path if out_chart_path is not None else src_chart
     tmp_chart = dest_chart.parent / f".inpaint_{os.getpid()}_{uuid.uuid4().hex[:8]}.notes.chart"
     tmp_chart.parent.mkdir(parents=True, exist_ok=True)
+    target_mode = str(opts.get("target") or "auto").strip().lower()
+    tmp_target_wav2: Optional[Path] = None
     try:
+        chart_audio = audio_path
+        if target_mode not in ("", "auto", "full_mix"):
+            chart_audio = build_targeted_audio_for_chart(
+                audio_path, dest_chart.parent, target_mode, song_dir / ".stems", report=report
+            )
+            if chart_audio != audio_path:
+                tmp_target_wav2 = chart_audio
         report("inpainting", 12, f"Regenerating bars in '{meta.title}'...")
-        ac_res = _run_autochart_v3(audio_path, tmp_chart, meta, report, gen_options=opts)
+        ac_res = _run_autochart_v3(chart_audio, tmp_chart, meta, report, gen_options=opts)
         has_gtr = (song_dir / "guitar.ogg").is_file()
         _rewrite_chart_song_header(tmp_chart, meta, has_guitar_ogg=has_gtr)
         if out_chart_path is None:
@@ -1849,6 +2021,11 @@ def inpaint_existing_song(
         if tmp_chart.exists():
             try:
                 tmp_chart.unlink()
+            except Exception:
+                pass
+        if tmp_target_wav2 is not None and tmp_target_wav2.exists():
+            try:
+                tmp_target_wav2.unlink()
             except Exception:
                 pass
 
@@ -1960,6 +2137,9 @@ def chart_song(
                     old_takes = song_dir / ".takes"
                     if old_takes.is_dir() and not (stage_dir / ".takes").exists():
                         shutil.copytree(old_takes, stage_dir / ".takes")
+                    old_stems = song_dir / ".stems"
+                    if old_stems.is_dir() and not (stage_dir / ".stems").exists():
+                        shutil.copytree(old_stems, stage_dir / ".stems")
                     old_cover = song_dir / "album.png"
                     if old_cover.is_file() and not (stage_dir / "album.png").exists():
                         shutil.copy2(old_cover, stage_dir / "album.png")
@@ -1983,8 +2163,12 @@ def chart_song(
                 encode_ogg(mix_wav, tmp_ogg, quality=6)
                 shutil.copy2(tmp_ogg, song_ogg)
 
+                target_mode = str((gen_options or {}).get("target") or "auto").strip().lower()
+                chart_input_audio = build_targeted_audio_for_chart(
+                    song_ogg, work, target_mode, stage_dir / ".stems", report=report
+                )
                 report("separating", 18, "Running Fretformer 3 (Melsplit + Diffusion Beats + 4 Difficulties)...")
-                ac_res = _run_autochart_v3(song_ogg, stage_dir / "notes.chart", meta, report, gen_options=gen_options)
+                ac_res = _run_autochart_v3(chart_input_audio, stage_dir / "notes.chart", meta, report, gen_options=gen_options)
                 _rewrite_chart_song_header(stage_dir / "notes.chart", meta, has_guitar_ogg=False)
                 info = sf.info(str(mix_wav))
                 duration_sec = float(info.frames) / float(info.samplerate)

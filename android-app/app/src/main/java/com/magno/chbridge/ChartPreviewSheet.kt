@@ -224,6 +224,8 @@ fun ChartPreviewDialog(
 
     var selectedPart by remember { mutableStateOf("guitar") }
     var selectedDiff by remember { mutableStateOf("expert") }
+    var auditionStem by remember(song.folder) { mutableStateOf("mix") }
+    var auditionLoadedStem by remember(song.folder) { mutableStateOf("mix") }
     var playbackSpeed by remember { mutableFloatStateOf(1f) }
     var isPlaying by remember { mutableStateOf(false) }
     var durationMs by remember { mutableLongStateOf(max(1000L, song.lengthMs)) }
@@ -403,10 +405,11 @@ fun ChartPreviewDialog(
                 }
             }
             if (reloadNonce == 0) {
-                val mediaItem = MediaItem.fromUri(api.audioUrl(targetBase, song.folder, reloadNonce))
+                val mediaItem = MediaItem.fromUri(api.stemAudioUrl(targetBase, song.folder, auditionStem, reloadNonce))
                 player.setMediaItem(mediaItem)
                 player.prepare()
                 player.playbackParameters = PlaybackParameters(playbackSpeed)
+                auditionLoadedStem = auditionStem
             }
         } catch (e: CancellationException) {
             throw e
@@ -420,6 +423,20 @@ fun ChartPreviewDialog(
         } finally {
             loading = false
         }
+    }
+
+    // Switch audition stem seamlessly while keeping current playhead
+    LaunchedEffect(auditionStem, activeBase) {
+        if (loading || auditionStem == auditionLoadedStem) return@LaunchedEffect
+        val resumePos = player.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = player.isPlaying
+        val mediaItem = MediaItem.fromUri(api.stemAudioUrl(activeBase, song.folder, auditionStem, reloadNonce))
+        player.setMediaItem(mediaItem)
+        player.prepare()
+        player.seekTo(resumePos)
+        player.playbackParameters = PlaybackParameters(playbackSpeed)
+        if (wasPlaying) player.play()
+        auditionLoadedStem = auditionStem
     }
 
     // Smooth 60/120fps playhead sync + automatic section looping
@@ -1538,6 +1555,36 @@ fun ChartPreviewDialog(
             "listen" -> {
                 Surface(color = Color(0xFF181C26), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                        SectionHeaderRow(icon = Icons.Rounded.GraphicEq, title = "Audition Stem (Solo Listen)", accent = ChColors.Green)
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(
+                                "mix" to "Full Mix",
+                                "lead_guitar" to "Lead Gtr",
+                                "guitar" to "Guitar",
+                                "keys" to "Keys/Synth",
+                                "vocals" to "Vocals",
+                                "drums" to "Drums",
+                                "bass" to "Bass",
+                            ).forEach { (sid, label) ->
+                                val sel = auditionStem == sid
+                                FilterChip(
+                                    selected = sel,
+                                    onClick = { auditionStem = sid },
+                                    label = { Text(label, fontSize = 11.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium) },
+                                )
+                            }
+                        }
+                        if (auditionStem != "mix") {
+                            Text(
+                                "Soloing '$auditionStem' — first load runs 6-stem separation once & caches it for instant switches.",
+                                fontSize = 10.sp,
+                                color = Color(0xFF94A3B8),
+                            )
+                        }
+                        HorizontalDivider(color = Color(0xFF262D40))
                         SectionHeaderRow(icon = Icons.Rounded.Headphones, title = "Jump to Section", accent = ChColors.Cyan)
                         Row(
                             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

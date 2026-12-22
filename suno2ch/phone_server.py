@@ -479,6 +479,10 @@ def _parse_gen_options(raw: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             return "auto"
 
+    target_raw = str(raw.get("target") or raw.get("stemTarget") or "auto").strip().lower()
+    if target_raw not in getattr(suno2ch, "VALID_CHART_TARGETS", ("auto",)):
+        target_raw = "auto"
+
     return {
         "presetId": preset,
         "nps": _nps(raw.get("nps")),
@@ -494,6 +498,7 @@ def _parse_gen_options(raw: dict[str, Any]) -> dict[str, Any]:
         "seedMode": seed_mode,
         "seed": seed_val,
         "parts": valid_parts,
+        "target": target_raw,
     }
 
 
@@ -826,6 +831,23 @@ async def api_song_audio(folder: str):
         raise HTTPException(status_code=404, detail="Audio not found")
     if not _is_within_dir(target, SONGS_DIR):
         raise HTTPException(status_code=400, detail="Invalid audio path")
+    return FileResponse(target, media_type="audio/ogg")
+
+
+@app.get("/api/songs/{folder}/stem/{stem_name}")
+async def api_song_stem_audio(folder: str, stem_name: str):
+    from starlette.concurrency import run_in_threadpool
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    try:
+        target = await run_in_threadpool(suno2ch.resolve_audition_stem_audio, song_dir, stem_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Audio not found")
+    if not _is_within_dir(target, SONGS_DIR):
+        raise HTTPException(status_code=400, detail="Invalid stem path")
     return FileResponse(target, media_type="audio/ogg")
 
 
@@ -1492,11 +1514,29 @@ async def api_session_analyze(
             "title": title_hint or "Long Recording",
             "duration_ms": info["duration_ms"],
             "energy_bins": info["energy_bins"],
+            "waveform_bins": info.get("waveform_bins", []),
             "segments": info["segments"],
         })
     except Exception as exc:
         shutil.rmtree(sdir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/session/{session_id}/waveform")
+def api_session_waveform(
+    session_id: str,
+    start_ms: int = 0,
+    end_ms: Optional[int] = None,
+    bins: int = 240,
+) -> JSONResponse:
+    sdir = _resolve_session_dir(session_id)
+    data = recording_splitter.query_session_waveform(
+        sdir,
+        start_ms=max(0, start_ms),
+        end_ms=end_ms,
+        num_bins=bins,
+    )
+    return JSONResponse({"ok": True, **data})
 
 
 @app.get("/api/session/{session_id}/audio")
