@@ -697,6 +697,7 @@ def _run_batch_job(
                         suno_url_for_meta=item.get("meta_url"),
                         progress_cb=sub_cb,
                         gen_options=gen_options,
+                        cover_override=item.get("cover_override"),
                     )
                     val = validate_chart.validate_package(Path(res["song_dir"]))
                     res["validation"] = val
@@ -1495,6 +1496,8 @@ def _resolve_session_dir(session_id: str) -> Path:
 async def api_session_analyze(
     file: Optional[UploadFile] = File(default=None),
     title: str = Form(default=""),
+    hints_json: str = Form(default="[]"),
+    covers: list[UploadFile] = File(default=[]),
 ) -> JSONResponse:
     if file is None or not file.filename:
         raise HTTPException(status_code=400, detail="Please pick a recording file to analyze.")
@@ -1504,7 +1507,22 @@ async def api_session_analyze(
     saved, _ = _save_upload_bounded(file, sdir, MAX_UPLOAD_BYTES)
     title_hint = title.strip() or Path(file.filename).stem.replace("_", " ").strip()
     try:
-        info = recording_splitter.analyze_recording(saved, sdir, title_hint=title_hint)
+        parsed_hints = json.loads(hints_json or "[]")
+        if not isinstance(parsed_hints, list):
+            parsed_hints = []
+    except Exception:
+        parsed_hints = []
+    covers_dir = sdir / "covers"
+    for idx, cov in enumerate(covers):
+        if cov and cov.filename:
+            try:
+                cov_saved, _ = _save_upload_bounded(cov, covers_dir, 4 * 1024 * 1024)
+                target_cov = covers_dir / f"{idx}.jpg"
+                os.replace(cov_saved, target_cov)
+            except Exception:
+                pass
+    try:
+        info = recording_splitter.analyze_recording(saved, sdir, title_hint=title_hint, hints=parsed_hints)
         # Keep preview.mp3 for playback & slicing; remove large original video if preview exists
         if Path(info["preview_path"]).is_file() and saved.suffix.lower() not in (".wav", ".flac"):
             try:
@@ -1592,12 +1610,19 @@ async def api_session_chart_segments(session_id: str, request: Request) -> JSONR
         cleanup_paths.append(out_wav)
         seg_title = str(seg.get("title") or "").strip() or f"Track {idx}"
         seg_artist = str(seg.get("artist") or "").strip() or default_artist
+        cov_idx = seg.get("cover_index", -1)
+        cov_override: Optional[str] = None
+        if isinstance(cov_idx, int) and cov_idx >= 0:
+            cand_cov = sdir / "covers" / f"{cov_idx}.jpg"
+            if cand_cov.is_file():
+                cov_override = str(cand_cov)
         batch_items.append({
             "source": str(out_wav),
             "title": seg_title,
             "artist": seg_artist,
             "album": default_album,
             "meta_url": None,
+            "cover_override": cov_override,
         })
 
     batch_id = _create_job(f"Queued {len(batch_items)} sliced track(s)...")

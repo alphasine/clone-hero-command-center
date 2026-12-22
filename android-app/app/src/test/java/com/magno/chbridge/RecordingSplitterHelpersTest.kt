@@ -73,4 +73,21 @@ class RecordingSplitterHelpersTest {
         assertEquals(29_500L, nudgedStart[0].endMs)
         assertEquals(29_500L, nudgedStart[1].startMs)
     }
+
+    @Test
+    fun parseSunoPlayerOcrExtractsTitleArtistAndTimes() {
+        val boxes = listOf(
+            OcrLineBox("Grand Curtain Call (Polychor...", top = 20, bottom = 54, left = 30, right = 680),
+            OcrLineBox("Alphasine", top = 66, bottom = 92, left = 30, right = 210),
+            OcrLineBox("Spin", top = 120, bottom = 148, left = 240, right = 330),
+            OcrLineBox("Create again", top = 120, bottom = 148, left = 420, right = 640),
+            OcrLineBox("00:42", top = 185, bottom = 205, left = 25, right = 95),
+            OcrLineBox("02:33", top = 185, bottom = 205, left = 610, right = 680),
+        )
+        val parsed = parseSunoPlayerOcr(boxes, stripHeight = 250)
+        assertEquals("Grand Curtain Call", parsed.title)
+        assertEquals("Alphasine", parsed.artist)
+        assertEquals(42_000L, parsed.elapsedMs)
+        assertEquals(153_000L, parsed.totalMs)
+    }
 }

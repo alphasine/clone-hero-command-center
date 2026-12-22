@@ -10,6 +10,7 @@ data class RecordingSegment(
     val endMs: Long,
     val title: String,
     val artist: String = "",
+    val coverIndex: Int = -1,
     val include: Boolean = true,
 )
 

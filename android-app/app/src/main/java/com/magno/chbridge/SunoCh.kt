@@ -807,6 +807,7 @@ class SunoApi {
         fileName: String,
         title: String,
     ): RecordingSessionInfo = withContext(Dispatchers.IO) {
+        val videoHints = VideoTrackDetector.detectTracks(context, fileUri, fileName)
         val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
         val prep = prepareMediaForUpload(context, fileUri, fileName, alwaysStripVideo = true)
         if (prep.originalBytes > 0L) {
@@ -821,6 +822,27 @@ class SunoApi {
         val rawBody = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, fileUri)
         mb.addFormDataPart("file", prep.fileName, countingBody(rawBody))
         mb.addFormDataPart("title", title.trim())
+        if (videoHints.isNotEmpty()) {
+            val hintsArr = JSONArray()
+            var covIdx = 0
+            for (h in videoHints) {
+                var assignedCov = -1
+                val cf = h.coverFile
+                if (cf != null && cf.isFile) {
+                    assignedCov = covIdx++
+                    mb.addFormDataPart("covers", "cover_${assignedCov}.jpg", cf.asRequestBody("image/jpeg".toMediaType()))
+                }
+                hintsArr.put(
+                    JSONObject()
+                        .put("start_ms", h.startMs)
+                        .put("end_ms", h.endMs)
+                        .put("title", h.title)
+                        .put("artist", h.artist)
+                        .put("cover_index", assignedCov)
+                )
+            }
+            mb.addFormDataPart("hints_json", hintsArr.toString())
+        }
         try {
             client.newCall(Request.Builder().url("$base/api/session/analyze").post(mb.build()).build()).execute().use { r ->
             val txt = r.body?.string().orEmpty()
@@ -840,6 +862,8 @@ class SunoApi {
                         startMs = o.optLong("start_ms", 0L),
                         endMs = o.optLong("end_ms", 0L),
                         title = o.optString("title", "Track ${i + 1}"),
+                        artist = o.optString("artist", ""),
+                        coverIndex = o.optInt("cover_index", -1),
                         include = o.optBoolean("include", true),
                     )
                 }
@@ -855,6 +879,7 @@ class SunoApi {
             }
         } finally {
             prep.tempFile?.delete()
+            videoHints.forEach { it.coverFile?.delete() }
         }
     }
 
@@ -904,6 +929,7 @@ class SunoApi {
                     .put("end_ms", s.endMs)
                     .put("title", s.title.trim())
                     .put("artist", s.artist.trim())
+                    .put("cover_index", s.coverIndex)
                     .put("include", s.include)
             )
         }

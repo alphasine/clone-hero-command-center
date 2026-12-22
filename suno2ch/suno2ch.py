@@ -2060,6 +2060,7 @@ def chart_song(
     cached_stems_dir: Optional[Path] = None,
     engine: str = "auto",
     gen_options: Optional[dict] = None,
+    cover_override: Optional[str | Path] = None,
 ) -> dict:
     t_start = time.time()
 
@@ -2098,6 +2099,10 @@ def chart_song(
             meta.artist = artist_override.strip()
         if album_override and album_override.strip():
             meta.album = album_override.strip()
+        if cover_override:
+            cov_p = Path(cover_override)
+            if cov_p.is_file() and cov_p.stat().st_size > 500:
+                cover_src = cov_p
 
         report("decoding", 15, "Decoding audio to 44.1 kHz studio WAV...")
         mix_wav = decode_to_wav_44k_stereo(audio_src, work / "mix.wav")

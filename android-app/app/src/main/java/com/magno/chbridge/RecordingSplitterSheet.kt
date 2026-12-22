@@ -312,7 +312,10 @@ fun RecordingSplitterDialog(
                                         modifier = Modifier.size(28.dp),
                                     )
                                     Text(
-                                        "Track ${idx + 1} · ${fmtRecordingTime(segDur)}",
+                                        buildString {
+                                            append("Track ${idx + 1} · ${fmtRecordingTime(segDur)}")
+                                            if (seg.coverIndex >= 0) append(" · Art")
+                                        },
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = if (seg.include) ChColors.Cyan else ChColors.Dim,
@@ -368,6 +371,18 @@ fun RecordingSplitterDialog(
                                     enabled = seg.include,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
+                                if (seg.artist.isNotBlank()) {
+                                    OutlinedTextField(
+                                        value = seg.artist,
+                                        onValueChange = { txt ->
+                                            segments = segments.mapIndexed { i, it -> if (i == idx) it.copy(artist = txt) else it }
+                                        },
+                                        label = { Text("Artist (OCR)") },
+                                        singleLine = true,
+                                        enabled = seg.include,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
 
                                 // Precision Start & End rows (-1s, -0.5s, tap to type M:SS.d, +0.5s, +1s, @ Playhead)
                                 PrecisionCutRow(

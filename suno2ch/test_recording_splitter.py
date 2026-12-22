@@ -63,6 +63,22 @@ def test_compute_energy_and_cuts_detects_three_songs():
         assert 46_200 <= segs[1]["end_ms"] <= 48_400
         assert segs[2]["end_ms"] == dur_ms
 
+        # Visual hints slightly off from silence gaps should snap cleanly into the silence gaps
+        snapped = recording_splitter.snap_hints_to_audio_gaps(
+            pcm,
+            [
+                {"start_ms": 0, "end_ms": 23_900, "title": "Grand Curtain Call", "artist": "Alphasine", "cover_index": 0},
+                {"start_ms": 23_900, "end_ms": 47_900, "title": "Second Song", "artist": "Alphasine", "cover_index": 1},
+                {"start_ms": 47_900, "end_ms": dur_ms, "title": "Third Song", "artist": "Alphasine", "cover_index": 2},
+            ],
+            duration_ms=dur_ms,
+        )
+        assert snapped[0]["title"] == "Grand Curtain Call"
+        assert snapped[0]["artist"] == "Alphasine"
+        assert snapped[0]["cover_index"] == 0
+        assert 22_000 <= snapped[0]["end_ms"] <= 24_200
+        assert 46_200 <= snapped[1]["end_ms"] <= 48_400
+
 
 def test_analyze_slice_and_routes():
     with tempfile.TemporaryDirectory() as td:

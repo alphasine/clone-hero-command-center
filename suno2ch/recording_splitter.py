@@ -314,11 +314,66 @@ def query_session_waveform(
     }
 
 
+def snap_hints_to_audio_gaps(
+    pcm_s16le: bytes,
+    hints: list[dict[str, Any]],
+    duration_ms: int,
+    sample_rate: int = 8000,
+    search_window_ms: int = 1500,
+) -> list[dict[str, Any]]:
+    """Refine visual OCR/cover segment boundaries to the quietest audio dip within +-search_window_ms."""
+    if not hints or duration_ms <= 0:
+        return []
+    total_samples = len(pcm_s16le) // 2
+    frame_samples = max(1, sample_rate // 10)  # 100ms frames
+    frame_rms: list[float] = []
+    if total_samples > 0:
+        samples = struct.unpack(f"<{total_samples}h", pcm_s16le[: total_samples * 2])
+        for start in range(0, total_samples, frame_samples):
+            chunk = samples[start : start + frame_samples]
+            if chunk:
+                frame_rms.append(math.sqrt(sum(s * s for s in chunk) / len(chunk)))
+
+    cleaned: list[dict[str, Any]] = []
+    for idx, h in enumerate(hints):
+        s_ms = max(0, min(duration_ms - 1000, int(h.get("start_ms", 0))))
+        e_ms = max(s_ms + 1000, min(duration_ms, int(h.get("end_ms", duration_ms))))
+        cleaned.append({
+            "start_ms": s_ms,
+            "end_ms": e_ms,
+            "title": str(h.get("title") or f"Track {idx + 1}").strip() or f"Track {idx + 1}",
+            "artist": str(h.get("artist") or "").strip(),
+            "cover_index": int(h.get("cover_index", idx if h.get("has_cover") else -1)),
+            "include": bool(h.get("include", True)),
+        })
+
+    if not cleaned:
+        return []
+    cleaned[0]["start_ms"] = 0
+    cleaned[-1]["end_ms"] = duration_ms
+
+    if frame_rms:
+        for i in range(len(cleaned) - 1):
+            approx_ms = cleaned[i]["end_ms"]
+            lo_ms = max(cleaned[i]["start_ms"] + 5000, approx_ms - search_window_ms)
+            hi_ms = min(cleaned[i + 1]["end_ms"] - 5000, approx_ms + search_window_ms)
+            if hi_ms > lo_ms:
+                f0 = max(0, min(len(frame_rms) - 1, lo_ms // 100))
+                f1 = max(f0 + 1, min(len(frame_rms), (hi_ms // 100) + 1))
+                best_f = min(range(f0, f1), key=lambda fi: frame_rms[fi])
+                snapped = max(lo_ms, min(hi_ms, best_f * 100 + 50))
+                cleaned[i]["end_ms"] = snapped
+                cleaned[i + 1]["start_ms"] = snapped
+
+    return cleaned
+
+
 def analyze_recording(
     src_path: Path,
     session_dir: Path,
     title_hint: str = "",
     num_bins: int = DEFAULT_ENERGY_BINS,
+    hints: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Extract seekable MP3 preview, compute RMS energy bins, and auto-detect song boundaries."""
     ffmpeg = _find_ffmpeg()
@@ -348,6 +403,12 @@ def analyze_recording(
         raise RuntimeError("Failed to analyze recording audio waveform")
 
     duration_ms, energy_bins, segments = _compute_energy_and_cuts(res_pcm.stdout, sample_rate=8000, num_bins=num_bins)
+    used_hints = False
+    if hints:
+        snapped = snap_hints_to_audio_gaps(res_pcm.stdout, hints, duration_ms, sample_rate=8000)
+        if snapped:
+            segments = snapped
+            used_hints = True
     frame_ms = 50
     _, rich_bytes = _compute_rich_waveform_bytes(res_pcm.stdout, sample_rate=8000, frame_ms=frame_ms)
     if rich_bytes:
@@ -361,11 +422,12 @@ def analyze_recording(
     )
 
     clean_hint = title_hint.strip()
-    if clean_hint and len(segments) > 1:
-        for i, seg in enumerate(segments, 1):
-            seg["title"] = f"{clean_hint} Pt {i}"
-    elif clean_hint and len(segments) == 1:
-        segments[0]["title"] = clean_hint
+    if not used_hints:
+        if clean_hint and len(segments) > 1:
+            for i, seg in enumerate(segments, 1):
+                seg["title"] = f"{clean_hint} Pt {i}"
+        elif clean_hint and len(segments) == 1:
+            segments[0]["title"] = clean_hint
 
     return {
         "duration_ms": duration_ms,
