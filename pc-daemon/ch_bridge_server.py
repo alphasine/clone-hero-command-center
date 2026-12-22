@@ -54,7 +54,7 @@ REMOTE_SETTINGS_PATH = f"{REMOTE_CH_DIR}/settings.ini"
 # Phone adb address (IP:port or serial). Configure via CH_BRIDGE_PHONE env var or the saved daemon state.
 DEFAULT_PHONE = os.environ.get("CH_BRIDGE_PHONE", "").strip()
 PORT = 18770
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 MAX_BUNDLE_BYTES = 50 * 1024 * 1024  # 50 MB safety cap
 MAX_UNZIPPED_BUNDLE_BYTES = 100 * 1024 * 1024  # 100 MB extracted safety cap
 MAX_ZIP_ENTRIES = 500

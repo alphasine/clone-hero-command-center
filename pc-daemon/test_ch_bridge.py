@@ -93,7 +93,7 @@ try:
         info = json.loads(resp.read().decode("utf-8"))
         assert info["ok"] is True
         assert info["port"] == port
-        assert info["version"] == "2.7.0"
+        assert info["version"] == "2.8.0"
         assert info["apk_available"] is False
         assert info["pair_url"].endswith(f":{port}/pair?from=qr")
         assert info["deep_link"].startswith("chbridge://pair?host=")

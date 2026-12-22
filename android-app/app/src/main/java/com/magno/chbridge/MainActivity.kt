@@ -472,7 +472,7 @@ fun CloneHeroBridgeScreen() {
                     }
                     Text(
                         text = when (currentTab) {
-                            AppNavTab.PLAY -> "${selectedDevice.shortLabel} · v2.7.0"
+                            AppNavTab.PLAY -> "${selectedDevice.shortLabel} · v2.8.0"
                             AppNavTab.STUDIO -> "Suno → Clone Hero"
                             AppNavTab.LIBRARY -> if (sunoSongCount > 0) "$sunoSongCount songs" else "Song Library"
                         },

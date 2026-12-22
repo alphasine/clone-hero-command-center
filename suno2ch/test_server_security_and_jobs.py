@@ -120,7 +120,7 @@ def test_auth_cors_limits_and_zip_safety() -> None:
 
             r_health = client.get("/api/health", headers=auth)
             assert r_health.status_code == 200
-            assert r_health.json()["version"] == "2.7.0"
+            assert r_health.json()["version"] == "2.8.0"
             assert r_health.headers.get("access-control-allow-origin") != "*"
 
             # Hidden .staging_* folder omitted from /api/songs
