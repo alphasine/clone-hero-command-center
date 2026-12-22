@@ -1,0 +1,126 @@
+package com.magno.chbridge
+
+import kotlin.math.max
+import kotlin.math.min
+
+const val MIN_SPLIT_GAP_MS = 3_000L
+
+data class RecordingSegment(
+    val startMs: Long,
+    val endMs: Long,
+    val title: String,
+    val artist: String = "",
+    val include: Boolean = true,
+)
+
+data class RecordingSessionInfo(
+    val sessionId: String,
+    val title: String,
+    val durationMs: Long,
+    val energyBins: List<Float>,
+    val initialSegments: List<RecordingSegment>,
+)
+
+data class BatchItemProgress(
+    val index: Int,
+    val title: String,
+    val status: String,
+    val pct: Int,
+    val message: String,
+    val folderName: String?,
+)
+
+fun fmtRecordingTime(ms: Long): String {
+    val sec = (ms.coerceAtLeast(0L) / 1000L).toInt()
+    val m = sec / 60
+    val s = sec % 60
+    return "$m:${s.toString().padStart(2, '0')}"
+}
+
+/**
+ * Splits whichever segment contains [cutMs] into two segments at [cutMs],
+ * enforcing [MIN_SPLIT_GAP_MS] on both halves.
+ */
+fun splitSegmentsAtMs(
+    segments: List<RecordingSegment>,
+    cutMs: Long,
+    durationMs: Long,
+): List<RecordingSegment> {
+    if (segments.isEmpty()) {
+        if (durationMs <= MIN_SPLIT_GAP_MS * 2) return emptyList()
+        val c = cutMs.coerceIn(MIN_SPLIT_GAP_MS, durationMs - MIN_SPLIT_GAP_MS)
+        return listOf(
+            RecordingSegment(0L, c, "Track 1"),
+            RecordingSegment(c, durationMs, "Track 2"),
+        )
+    }
+    val out = ArrayList<RecordingSegment>(segments.size + 1)
+    var didSplit = false
+    for (seg in segments) {
+        if (!didSplit && cutMs > seg.startMs + MIN_SPLIT_GAP_MS && cutMs < seg.endMs - MIN_SPLIT_GAP_MS) {
+            out.add(seg.copy(endMs = cutMs))
+            out.add(
+                RecordingSegment(
+                    startMs = cutMs,
+                    endMs = seg.endMs,
+                    title = "Track ${out.size + 1}",
+                    artist = seg.artist,
+                    include = seg.include,
+                )
+            )
+            didSplit = true
+        } else {
+            out.add(seg)
+        }
+    }
+    return out
+}
+
+/**
+ * Moves the boundary between segment [boundaryIdx] and [boundaryIdx + 1] to [newCutMs],
+ * clamped within [MIN_SPLIT_GAP_MS] of neighboring boundaries.
+ */
+fun moveSegmentBoundary(
+    segments: List<RecordingSegment>,
+    boundaryIdx: Int,
+    newCutMs: Long,
+): List<RecordingSegment> {
+    if (boundaryIdx < 0 || boundaryIdx >= segments.size - 1) return segments
+    val left = segments[boundaryIdx]
+    val right = segments[boundaryIdx + 1]
+    val lo = left.startMs + MIN_SPLIT_GAP_MS
+    val hi = right.endMs - MIN_SPLIT_GAP_MS
+    if (hi <= lo) return segments
+    val clamped = newCutMs.coerceIn(lo, hi)
+    return segments.mapIndexed { idx, seg ->
+        when (idx) {
+            boundaryIdx -> seg.copy(endMs = clamped)
+            boundaryIdx + 1 -> seg.copy(startMs = clamped)
+            else -> seg
+        }
+    }
+}
+
+/**
+ * Merges segment [boundaryIdx] and [boundaryIdx + 1] back into one segment.
+ */
+fun mergeSegmentsAtBoundary(
+    segments: List<RecordingSegment>,
+    boundaryIdx: Int,
+): List<RecordingSegment> {
+    if (boundaryIdx < 0 || boundaryIdx >= segments.size - 1) return segments
+    val out = ArrayList<RecordingSegment>(segments.size - 1)
+    var i = 0
+    while (i < segments.size) {
+        if (i == boundaryIdx) {
+            val left = segments[i]
+            val right = segments[i + 1]
+            out.add(left.copy(endMs = right.endMs, include = left.include || right.include))
+            i += 2
+        } else {
+            out.add(segments[i])
+            i += 1
+        }
+    }
+    return out
+}

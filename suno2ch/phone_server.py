@@ -32,6 +32,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import chart_inspector
+import recording_splitter
 import suno2ch
 import takes_store
 import validate_chart
@@ -50,6 +51,7 @@ PORT = int(os.environ.get("SUNO2CH_PORT", "18771"))
 DEFAULT_SONGS_DIR = Path.home() / "CloneHeroBridge" / "Songs" / "Suno Originals"
 SONGS_DIR = Path(os.environ.get("SUNO2CH_SONGS_DIR", str(DEFAULT_SONGS_DIR)))
 UPLOAD_CACHE_DIR = Path(os.environ.get("SUNO2CH_UPLOAD_DIR", str(Path(__file__).parent / "uploads")))
+SESSIONS_DIR = UPLOAD_CACHE_DIR / "sessions"
 BRIDGE_STATUS_URL = os.environ.get("CH_BRIDGE_URL", "http://127.0.0.1:18770/status")
 UI_HTML_PATH = Path(__file__).parent / "mobile_ui.html"
 
@@ -216,7 +218,7 @@ class _BodySizeLimitMiddleware:
         path = (scope.get("path") or "").rstrip("/")
         if path == "/api/songs/import":
             limit = MAX_UPLOAD_BYTES
-        elif path == "/api/chart":
+        elif path in ("/api/chart", "/api/batch", "/api/session/analyze"):
             limit = MAX_UPLOAD_BYTES + (64 * 1024)
         else:
             limit = MAX_SMALL_BODY_BYTES
@@ -601,6 +603,127 @@ def _run_chart_job(
         if cleanup_file and cleanup_file.exists():
             try:
                 cleanup_file.unlink()
+            except Exception:
+                pass
+
+
+def _run_batch_job(
+    batch_id: str,
+    batch_items: list[dict[str, Any]],
+    density: str,
+    gen_options: Optional[dict[str, Any]] = None,
+    cleanup_files: Optional[list[Path]] = None,
+) -> None:
+    total = max(1, len(batch_items))
+    item_states = [
+        {
+            "index": i,
+            "title": str(it.get("title") or f"Track {i + 1}"),
+            "status": "queued",
+            "pct": 0,
+            "message": "Queued",
+            "folder_name": None,
+        }
+        for i, it in enumerate(batch_items)
+    ]
+
+    def publish_batch(status: str, pct: int, message: str, **extra: Any) -> None:
+        _update_job(
+            batch_id,
+            status=status,
+            stage=status,
+            pct=pct,
+            message=message,
+            batch_total=total,
+            batch_items=[dict(x) for x in item_states],
+            **extra,
+        )
+
+    try:
+        publish_batch("queued", 2, f"Queued {total} song(s)...")
+        with _worker_lock:
+            succeeded = 0
+            failed = 0
+            any_partial = False
+            last_res: Optional[dict[str, Any]] = None
+
+            for idx, item in enumerate(batch_items):
+                label = item_states[idx]["title"]
+                item_states[idx]["status"] = "running"
+                item_states[idx]["message"] = "Starting..."
+
+                def sub_cb(st: str, p: int, m: str, i: int = idx, lbl: str = label) -> None:
+                    item_states[i]["pct"] = int(p)
+                    item_states[i]["message"] = m
+                    overall = int(((i + (p / 100.0)) / total) * 100.0)
+                    publish_batch("running", max(3, min(99, overall)), f"[{i + 1}/{total}] {lbl}: {m}")
+
+                try:
+                    res = suno2ch.chart_song(
+                        str(item["source"]),
+                        SONGS_DIR,
+                        title_override=item.get("title") or None,
+                        artist_override=item.get("artist") or None,
+                        album_override=item.get("album") or None,
+                        density=density,
+                        suno_url_for_meta=item.get("meta_url"),
+                        progress_cb=sub_cb,
+                        gen_options=gen_options,
+                    )
+                    val = validate_chart.validate_package(Path(res["song_dir"]))
+                    res["validation"] = val
+                    if not val.get("ok"):
+                        errs = "; ".join(val.get("errors") or ["validation failed"])
+                        raise RuntimeError(f"Validation failed: {errs}")
+                    _clear_song_tombstone(res["folder_name"])
+                    try:
+                        res["sync"] = sync_song(res["folder_name"])
+                    except Exception as sync_exc:
+                        res["sync"] = {"error": str(sync_exc)}
+                    smeta = _summarize_sync(res.get("sync"))
+                    res["sync_state"] = smeta["sync_state"]
+                    res["partial"] = smeta["partial"]
+                    if smeta["partial"]:
+                        any_partial = True
+                    succeeded += 1
+                    last_res = res
+                    item_states[idx]["status"] = "done"
+                    item_states[idx]["pct"] = 100
+                    item_states[idx]["folder_name"] = res["folder_name"]
+                    item_states[idx]["message"] = f"Ready ({res['bpm']} BPM)"
+                except Exception as item_exc:
+                    failed += 1
+                    item_states[idx]["status"] = "error"
+                    item_states[idx]["pct"] = 0
+                    item_states[idx]["message"] = str(item_exc)[:160]
+
+            if succeeded == 0:
+                first_err = next((x["message"] for x in item_states if x["status"] == "error"), "All batch items failed")
+                publish_batch("error", 0, f"Batch failed: {first_err}", error=first_err)
+                return
+
+            msg_parts = [f"Charted {succeeded}/{total} song(s)"]
+            if failed:
+                msg_parts.append(f"{failed} failed")
+            if any_partial:
+                msg_parts.append("some sync targets offline")
+            final_msg = " · ".join(msg_parts)
+            publish_batch(
+                "done",
+                100,
+                final_msg,
+                result=last_res,
+                sync=last_res.get("sync") if last_res else None,
+                sync_state="partial" if (any_partial or failed) else "full",
+                partial=bool(any_partial or failed),
+            )
+    except Exception as exc:
+        publish_batch("error", 0, str(exc), error=str(exc))
+    finally:
+        for cf in cleanup_files or []:
+            try:
+                if cf.exists():
+                    cf.unlink()
             except Exception:
                 pass
 
@@ -1201,6 +1324,224 @@ async def api_chart(
     )
     t.start()
     return JSONResponse({"ok": True, "job_id": job_id})
+
+
+def _save_upload_bounded(up: UploadFile, dest_dir: Path, max_bytes_left: int) -> tuple[Path, int]:
+    ext = Path(up.filename or "audio.mp3").suffix.lower()
+    if not ext:
+        ctype = (up.content_type or "").split(";")[0].strip().lower()
+        ext = _MIME_TO_EXT.get(ctype, ".mp3")
+    if ext not in ALLOWED_MEDIA_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported media format: {ext}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    saved = dest_dir / f"{uuid.uuid4().hex}{ext}"
+    written = 0
+    try:
+        with open(saved, "wb") as out:
+            while True:
+                chunk = up.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes_left:
+                    raise HTTPException(status_code=413, detail="Upload too large (max 500 MB)")
+                out.write(chunk)
+    except Exception:
+        saved.unlink(missing_ok=True)
+        raise
+    return saved, written
+
+
+@app.post("/api/batch")
+async def api_batch(
+    files: list[UploadFile] = File(default=[]),
+    urls_json: str = Form(default="[]"),
+    items_json: str = Form(default="[]"),
+    artist: str = Form(default=""),
+    album: str = Form(default=""),
+    density: str = Form(default="auto"),
+    preset: str = Form(default="standard"),
+    nps: str = Form(default="auto"),
+    chords: str = Form(default="auto"),
+    hopos: str = Form(default="auto"),
+    taps: str = Form(default="auto"),
+    movement: str = Form(default="auto"),
+    guidance_scale: str = Form(default="auto"),
+    force_solo: str = Form(default="false"),
+    cascade_hopo: str = Form(default="false"),
+    audio_enhance: str = Form(default="true"),
+    solos: str = Form(default="true"),
+    seed_mode: str = Form(default="random"),
+    seed: str = Form(default=""),
+    parts: str = Form(default="guitar"),
+) -> JSONResponse:
+    density = density if density in ("auto", "chill", "balanced", "shred") else "auto"
+    gen_options = _parse_gen_options({
+        "preset": preset, "nps": nps, "chords": chords, "hopos": hopos,
+        "taps": taps, "movement": movement, "guidance_scale": guidance_scale,
+        "force_solo": force_solo, "cascade_hopo": cascade_hopo,
+        "audio_enhance": audio_enhance, "solos": solos,
+        "seed_mode": seed_mode, "seed": seed, "parts": parts,
+    })
+    try:
+        raw_urls = json.loads(urls_json or "[]")
+        urls = [str(u).strip() for u in (raw_urls if isinstance(raw_urls, list) else []) if str(u).strip()]
+    except Exception:
+        urls = [u.strip() for u in (urls_json or "").splitlines() if u.strip()]
+    try:
+        raw_meta = json.loads(items_json or "[]")
+        meta_list = raw_meta if isinstance(raw_meta, list) else []
+    except Exception:
+        meta_list = []
+
+    UPLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cleanup_paths: list[Path] = []
+    batch_items: list[dict[str, Any]] = []
+    remaining_bytes = MAX_UPLOAD_BYTES
+    artist_def = artist.strip() or None
+    album_def = album.strip() or None
+
+    idx = 0
+    for f in files:
+        if not f or not f.filename:
+            continue
+        saved, used = _save_upload_bounded(f, UPLOAD_CACHE_DIR, remaining_bytes)
+        remaining_bytes -= used
+        cleanup_paths.append(saved)
+        m = meta_list[idx] if idx < len(meta_list) and isinstance(meta_list[idx], dict) else {}
+        t_val = str(m.get("title") or "").strip() or (Path(f.filename).stem.replace("_", " ").strip() or f"Track {idx + 1}")
+        a_val = str(m.get("artist") or "").strip() or artist_def
+        batch_items.append({"source": str(saved), "title": t_val, "artist": a_val, "album": album_def, "meta_url": None})
+        idx += 1
+
+    for u in urls:
+        m = meta_list[idx] if idx < len(meta_list) and isinstance(meta_list[idx], dict) else {}
+        t_val = str(m.get("title") or "").strip() or f"Link {idx + 1}"
+        a_val = str(m.get("artist") or "").strip() or artist_def
+        batch_items.append({"source": u, "title": t_val, "artist": a_val, "album": album_def, "meta_url": u})
+        idx += 1
+
+    if not batch_items:
+        raise HTTPException(status_code=400, detail="Add at least one file or link for batch charting.")
+
+    batch_id = _create_job(f"Queued {len(batch_items)} song(s)...")
+    t = threading.Thread(
+        target=_run_batch_job,
+        args=(batch_id, batch_items, density, gen_options, cleanup_paths),
+        daemon=True,
+    )
+    t.start()
+    return JSONResponse({"ok": True, "job_id": batch_id, "count": len(batch_items)})
+
+
+def _resolve_session_dir(session_id: str) -> Path:
+    if not session_id or not all(ch in "0123456789abcdefABCDEF_-" for ch in session_id):
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+    sdir = (SESSIONS_DIR / session_id).resolve()
+    if sdir.parent != SESSIONS_DIR.resolve() or not sdir.is_dir():
+        raise HTTPException(status_code=404, detail="Recording session not found")
+    return sdir
+
+
+@app.post("/api/session/analyze")
+async def api_session_analyze(
+    file: Optional[UploadFile] = File(default=None),
+    title: str = Form(default=""),
+) -> JSONResponse:
+    if file is None or not file.filename:
+        raise HTTPException(status_code=400, detail="Please pick a recording file to analyze.")
+    recording_splitter.prune_old_sessions(SESSIONS_DIR)
+    session_id = uuid.uuid4().hex[:16]
+    sdir = SESSIONS_DIR / session_id
+    saved, _ = _save_upload_bounded(file, sdir, MAX_UPLOAD_BYTES)
+    title_hint = title.strip() or Path(file.filename).stem.replace("_", " ").strip()
+    try:
+        info = recording_splitter.analyze_recording(saved, sdir, title_hint=title_hint)
+        # Keep preview.mp3 for playback & slicing; remove large original video if preview exists
+        if Path(info["preview_path"]).is_file() and saved.suffix.lower() not in (".wav", ".flac"):
+            try:
+                saved.unlink()
+            except OSError:
+                pass
+        return JSONResponse({
+            "ok": True,
+            "session_id": session_id,
+            "title": title_hint or "Long Recording",
+            "duration_ms": info["duration_ms"],
+            "energy_bins": info["energy_bins"],
+            "segments": info["segments"],
+        })
+    except Exception as exc:
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/session/{session_id}/audio")
+def api_session_audio(session_id: str) -> FileResponse:
+    sdir = _resolve_session_dir(session_id)
+    prev = sdir / "preview.mp3"
+    if not prev.is_file():
+        raise HTTPException(status_code=404, detail="Session preview audio not found")
+    return FileResponse(prev, media_type="audio/mpeg", filename="preview.mp3")
+
+
+@app.post("/api/session/{session_id}/chart-segments")
+async def api_session_chart_segments(session_id: str, request: Request) -> JSONResponse:
+    sdir = _resolve_session_dir(session_id)
+    preview_mp3 = sdir / "preview.mp3"
+    if not preview_mp3.is_file():
+        raise HTTPException(status_code=404, detail="Session audio not found")
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    segs = payload.get("segments") if isinstance(payload, dict) else None
+    if not isinstance(segs, list) or not segs:
+        raise HTTPException(status_code=400, detail="No segments selected")
+
+    chosen = [s for s in segs if isinstance(s, dict) and s.get("include", True)]
+    if not chosen:
+        raise HTTPException(status_code=400, detail="Enable at least one track segment")
+
+    controls = payload.get("controls") if isinstance(payload.get("controls"), dict) else {}
+    gen_options = _parse_gen_options(controls)
+    density = str(controls.get("density") or "auto")
+    if density not in ("auto", "chill", "balanced", "shred"):
+        density = "auto"
+    default_artist = str(payload.get("artist") or "").strip() or None
+    default_album = str(payload.get("album") or "").strip() or None
+
+    slices_dir = sdir / "slices"
+    batch_items: list[dict[str, Any]] = []
+    cleanup_paths: list[Path] = []
+    for idx, seg in enumerate(chosen, 1):
+        try:
+            start_ms = int(seg["start_ms"])
+            end_ms = int(seg["end_ms"])
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Invalid segment timestamps at index {idx}")
+        out_wav = slices_dir / f"slice_{idx}_{uuid.uuid4().hex[:6]}.wav"
+        recording_splitter.slice_recording_segment(preview_mp3, out_wav, start_ms, end_ms)
+        cleanup_paths.append(out_wav)
+        seg_title = str(seg.get("title") or "").strip() or f"Track {idx}"
+        seg_artist = str(seg.get("artist") or "").strip() or default_artist
+        batch_items.append({
+            "source": str(out_wav),
+            "title": seg_title,
+            "artist": seg_artist,
+            "album": default_album,
+            "meta_url": None,
+        })
+
+    batch_id = _create_job(f"Queued {len(batch_items)} sliced track(s)...")
+    t = threading.Thread(
+        target=_run_batch_job,
+        args=(batch_id, batch_items, density, gen_options, cleanup_paths),
+        daemon=True,
+    )
+    t.start()
+    return JSONResponse({"ok": True, "job_id": batch_id, "count": len(batch_items)})
 
 
 @app.get("/api/jobs/{job_id}")

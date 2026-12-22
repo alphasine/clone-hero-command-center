@@ -1,0 +1,53 @@
+package com.magno.chbridge
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class RecordingSplitterHelpersTest {
+
+    @Test
+    fun splitSegmentsAtMsSplitsMiddleTrack() {
+        val segs = listOf(
+            RecordingSegment(0L, 30_000L, "Track 1"),
+            RecordingSegment(30_000L, 90_000L, "Track 2"),
+        )
+        val res = splitSegmentsAtMs(segs, 60_000L, 90_000L)
+        assertEquals(3, res.size)
+        assertEquals(30_000L, res[1].startMs)
+        assertEquals(60_000L, res[1].endMs)
+        assertEquals(60_000L, res[2].startMs)
+        assertEquals(90_000L, res[2].endMs)
+    }
+
+    @Test
+    fun splitIgnoresCutTooCloseToBoundary() {
+        val segs = listOf(RecordingSegment(0L, 20_000L, "Track 1"))
+        val res = splitSegmentsAtMs(segs, 1_500L, 20_000L)
+        assertEquals(1, res.size)
+    }
+
+    @Test
+    fun moveSegmentBoundaryClampsSafely() {
+        val segs = listOf(
+            RecordingSegment(0L, 30_000L, "Track 1"),
+            RecordingSegment(30_000L, 60_000L, "Track 2"),
+        )
+        val moved = moveSegmentBoundary(segs, 0, 59_000L)
+        assertEquals(60_000L - MIN_SPLIT_GAP_MS, moved[0].endMs)
+        assertEquals(60_000L - MIN_SPLIT_GAP_MS, moved[1].startMs)
+    }
+
+    @Test
+    fun mergeSegmentsAtBoundaryCombinesTwoTracks() {
+        val segs = listOf(
+            RecordingSegment(0L, 25_000L, "Track 1"),
+            RecordingSegment(25_000L, 55_000L, "Track 2"),
+            RecordingSegment(55_000L, 80_000L, "Track 3"),
+        )
+        val merged = mergeSegmentsAtBoundary(segs, 0)
+        assertEquals(2, merged.size)
+        assertEquals(0L, merged[0].startMs)
+        assertEquals(55_000L, merged[0].endMs)
+        assertEquals("Track 1", merged[0].title)
+    }
+}

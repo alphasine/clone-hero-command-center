@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -310,6 +311,12 @@ data class JobResultSummary(
     val availableParts: List<String>,
 )
 
+data class BatchDraftFile(
+    val uri: Uri,
+    val fileName: String,
+    val title: String,
+)
+
 data class JobState(
     val status: String,
     val pct: Int,
@@ -320,6 +327,7 @@ data class JobState(
     val draftTake: TakeInfo? = null,
     val syncState: String = "",
     val partial: Boolean = false,
+    val batchItems: List<BatchItemProgress> = emptyList(),
 )
 
 // Parsed chart models for ChartPreviewDialog
@@ -403,6 +411,26 @@ class SunoApi {
 
     fun audioUrl(base: String, folder: String, nonce: Int = 0): String =
         "$base/api/songs/${encodeFolderSegment(folder)}/audio?v=$nonce"
+
+    fun sessionAudioUrl(base: String, sessionId: String): String =
+        "$base/api/session/$sessionId/audio"
+
+    private fun uriRequestBody(context: Context, uri: Uri): RequestBody {
+        val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+        return object : RequestBody() {
+            override fun contentType() = mime.toMediaType()
+            override fun contentLength(): Long = try {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            } catch (_: Exception) {
+                -1L
+            }
+            override fun writeTo(sink: BufferedSink) {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    sink.writeAll(input.source())
+                } ?: throw IllegalStateException("Could not read the selected file")
+            }
+        }
+    }
 
     suspend fun health(base: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         try {
@@ -605,21 +633,7 @@ class SunoApi {
     ): String = withContext(Dispatchers.IO) {
         val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
         if (fileUri != null) {
-            val mime = context.contentResolver.getType(fileUri) ?: "application/octet-stream"
-            val body = object : RequestBody() {
-                override fun contentType() = mime.toMediaType()
-                override fun contentLength(): Long = try {
-                    context.contentResolver.openAssetFileDescriptor(fileUri, "r")?.use { it.length } ?: -1L
-                } catch (e: Exception) {
-                    -1L
-                }
-                override fun writeTo(sink: BufferedSink) {
-                    context.contentResolver.openInputStream(fileUri)?.use { input ->
-                        sink.writeAll(input.source())
-                    } ?: throw IllegalStateException("Could not read the selected audio file")
-                }
-            }
-            mb.addFormDataPart("file", fileName ?: "suno_song.mp3", body)
+            mb.addFormDataPart("file", fileName ?: "suno_song.mp3", uriRequestBody(context, fileUri))
         }
         mb.addFormDataPart("suno_url", sunoUrl.trim())
         mb.addFormDataPart("title", title.trim())
@@ -647,6 +661,132 @@ class SunoApi {
                 throw IllegalStateException(detail?.ifBlank { null } ?: "Upload failed (HTTP ${r.code})")
             }
             JSONObject(txt).getString("job_id")
+        }
+    }
+
+    suspend fun submitBatch(
+        base: String,
+        context: Context,
+        files: List<BatchDraftFile>,
+        urls: List<String>,
+        artist: String,
+        controls: ChartStyleControls,
+    ): String = withContext(Dispatchers.IO) {
+        val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+        val itemsMeta = JSONArray()
+        for (f in files) {
+            mb.addFormDataPart("files", f.fileName, uriRequestBody(context, f.uri))
+            itemsMeta.put(JSONObject().put("title", f.title.trim()).put("artist", artist.trim()))
+        }
+        val urlsArr = JSONArray()
+        for (u in urls) {
+            val clean = u.trim()
+            if (clean.isNotBlank()) {
+                urlsArr.put(clean)
+                itemsMeta.put(JSONObject().put("title", "").put("artist", artist.trim()))
+            }
+        }
+        mb.addFormDataPart("urls_json", urlsArr.toString())
+        mb.addFormDataPart("items_json", itemsMeta.toString())
+        mb.addFormDataPart("artist", artist.trim())
+        mb.addFormDataPart("density", "auto")
+        mb.addFormDataPart("preset", controls.preset)
+        mb.addFormDataPart("nps", if (controls.nps == null) "auto" else formatOneDec(controls.nps))
+        mb.addFormDataPart("chords", controls.chords?.toString() ?: "auto")
+        mb.addFormDataPart("hopos", controls.hopos?.toString() ?: "auto")
+        mb.addFormDataPart("taps", controls.taps?.toString() ?: "auto")
+        mb.addFormDataPart("movement", controls.movement?.toString() ?: "auto")
+        mb.addFormDataPart("guidance_scale", if (controls.guidanceScale == null) "auto" else formatOneDec(controls.guidanceScale))
+        mb.addFormDataPart("force_solo", if (controls.forceSolo) "true" else "false")
+        mb.addFormDataPart("cascade_hopo", if (controls.cascadeHopo) "true" else "false")
+        mb.addFormDataPart("audio_enhance", if (controls.audioEnhance) "true" else "false")
+        mb.addFormDataPart("solos", "true")
+        mb.addFormDataPart("seed_mode", if (controls.randomSeed || controls.fixedSeed.isBlank()) "random" else "fixed")
+        mb.addFormDataPart("seed", if (controls.randomSeed) "" else controls.fixedSeed.trim())
+        mb.addFormDataPart("parts", controls.parts.joinToString(","))
+
+        client.newCall(Request.Builder().url("$base/api/batch").post(mb.build()).build()).execute().use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                throw IllegalStateException(detail?.ifBlank { null } ?: "Batch submit failed (HTTP ${r.code})")
+            }
+            JSONObject(txt).getString("job_id")
+        }
+    }
+
+    suspend fun analyzeRecording(
+        base: String,
+        context: Context,
+        fileUri: Uri,
+        fileName: String,
+        title: String,
+    ): RecordingSessionInfo = withContext(Dispatchers.IO) {
+        val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+        mb.addFormDataPart("file", fileName, uriRequestBody(context, fileUri))
+        mb.addFormDataPart("title", title.trim())
+        client.newCall(Request.Builder().url("$base/api/session/analyze").post(mb.build()).build()).execute().use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                throw IllegalStateException(detail?.ifBlank { null } ?: "Analyze failed (HTTP ${r.code})")
+            }
+            val j = JSONObject(txt)
+            val binsArr = j.optJSONArray("energy_bins")
+            val bins = if (binsArr != null) (0 until binsArr.length()).map { binsArr.optDouble(it, 0.0).toFloat() } else emptyList()
+            val segArr = j.optJSONArray("segments")
+            val segs = if (segArr != null) {
+                (0 until segArr.length()).mapNotNull { i ->
+                    val o = segArr.optJSONObject(i) ?: return@mapNotNull null
+                    RecordingSegment(
+                        startMs = o.optLong("start_ms", 0L),
+                        endMs = o.optLong("end_ms", 0L),
+                        title = o.optString("title", "Track ${i + 1}"),
+                        include = o.optBoolean("include", true),
+                    )
+                }
+            } else emptyList()
+            RecordingSessionInfo(
+                sessionId = j.getString("session_id"),
+                title = j.optString("title", "Long Recording"),
+                durationMs = j.optLong("duration_ms", 0L),
+                energyBins = bins,
+                initialSegments = segs,
+            )
+        }
+    }
+
+    suspend fun chartSessionSegments(
+        base: String,
+        sessionId: String,
+        segments: List<RecordingSegment>,
+        artist: String,
+        controls: ChartStyleControls,
+    ): Pair<String, Int> = withContext(Dispatchers.IO) {
+        val segArr = JSONArray()
+        for (s in segments) {
+            segArr.put(
+                JSONObject()
+                    .put("start_ms", s.startMs)
+                    .put("end_ms", s.endMs)
+                    .put("title", s.title.trim())
+                    .put("artist", s.artist.trim())
+                    .put("include", s.include)
+            )
+        }
+        val payload = JSONObject()
+            .put("segments", segArr)
+            .put("artist", artist.trim())
+            .put("controls", controls.toJson())
+        val body = payload.toString().toRequestBody("application/json".toMediaType())
+        client.newCall(Request.Builder().url("$base/api/session/$sessionId/chart-segments").post(body).build()).execute().use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                throw IllegalStateException(detail?.ifBlank { null } ?: "Slice failed (HTTP ${r.code})")
+            }
+            val j = JSONObject(txt)
+            j.getString("job_id") to j.optInt("count", segments.count { it.include })
         }
     }
 
@@ -763,6 +903,20 @@ class SunoApi {
             } else null
             val draftTakeId = resObj?.optString("take_id", "")?.ifBlank { null }
             val draftTake = parseTakeInfo(resObj?.optJSONObject("take"))
+            val batchArr = j.optJSONArray("batch_items")
+            val bItems = if (batchArr != null) {
+                (0 until batchArr.length()).mapNotNull { bi ->
+                    val bo = batchArr.optJSONObject(bi) ?: return@mapNotNull null
+                    BatchItemProgress(
+                        index = bo.optInt("index", bi),
+                        title = bo.optString("title", "Track ${bi + 1}"),
+                        status = bo.optString("status", "queued"),
+                        pct = bo.optInt("pct", 0),
+                        message = bo.optString("message", ""),
+                        folderName = bo.optString("folder_name", "").ifBlank { null },
+                    )
+                }
+            } else emptyList()
             JobState(
                 status = j.optString("status"),
                 pct = j.optInt("pct"),
@@ -773,6 +927,7 @@ class SunoApi {
                 draftTake = draftTake,
                 syncState = j.optString("sync_state", ""),
                 partial = j.optBoolean("partial", false),
+                batchItems = bItems,
             )
         }
     }
@@ -1057,6 +1212,16 @@ fun SunoChSection(
     val base = remember(bridgeUrl) { api.sunoBase(bridgeUrl) }
     var syncBadges by remember { mutableStateOf("") }
 
+    var studioCreateMode by remember { mutableStateOf("single") } // "single" | "batch" | "split"
+    var batchFiles by remember { mutableStateOf<List<BatchDraftFile>>(emptyList()) }
+    var batchLinksText by remember { mutableStateOf("") }
+    var batchItemsProgress by remember { mutableStateOf<List<BatchItemProgress>>(emptyList()) }
+    var splitFileUri by remember { mutableStateOf<Uri?>(null) }
+    var splitFileName by remember { mutableStateOf<String?>(null) }
+    var splitTitle by remember { mutableStateOf("") }
+    var activeSplitSession by remember { mutableStateOf<RecordingSessionInfo?>(null) }
+    var analyzingRecording by remember { mutableStateOf(false) }
+
     var fileUri by remember { mutableStateOf<Uri?>(null) }
     var fileName by remember { mutableStateOf<String?>(null) }
     var sunoUrl by remember { mutableStateOf("") }
@@ -1084,8 +1249,24 @@ fun SunoChSection(
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            fileUri = uri
-            fileName = queryDisplayName(context, uri) ?: "Selected media"
+            if (studioCreateMode == "split") {
+                splitFileUri = uri
+                splitFileName = queryDisplayName(context, uri) ?: "Selected recording"
+            } else {
+                fileUri = uri
+                fileName = queryDisplayName(context, uri) ?: "Selected media"
+            }
+        }
+    }
+
+    val batchPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            val added = uris.map { uri ->
+                val rawName = queryDisplayName(context, uri) ?: "Track"
+                val cleanTitle = rawName.substringBeforeLast('.').replace('_', ' ').trim().ifBlank { rawName }
+                BatchDraftFile(uri = uri, fileName = rawName, title = cleanTitle)
+            }
+            batchFiles = batchFiles + added
         }
     }
 
@@ -1183,67 +1364,210 @@ fun SunoChSection(
                 },
             )
 
-            // Visual Audio Dropzone Card
-            Surface(
-                color = if (fileName != null) ChColors.Green.copy(alpha = 0.14f) else ChColors.SurfaceHigh.copy(alpha = 0.65f),
-                border = BorderStroke(1.dp, if (fileName != null) ChColors.Green.copy(alpha = 0.55f) else ChColors.Border),
-                shape = RoundedCornerShape(14.dp),
-                onClick = { picker.launch(arrayOf("audio/*", "video/*", "application/ogg")) },
-                modifier = Modifier.fillMaxWidth(),
+            // 3-mode Create switcher: Single | Batch | Split Recording
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).background(Color(0xFF0E121B)).padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    GlowingIconTile(
-                        icon = if (fileName != null) Icons.Rounded.CheckCircle else Icons.Rounded.AudioFile,
-                        accent = if (fileName != null) ChColors.Green else ChColors.Cyan,
-                        size = 44.dp,
-                        iconSize = 24.dp,
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = fileName ?: "Pick Audio or Video",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = ChColors.Text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = if (fileName != null) "Tap to change" else "MP3 · WAV · MP4 · MOV · MKV · FLAC",
-                            fontSize = 11.sp,
-                            color = ChColors.Muted,
-                        )
-                    }
-                    if (fileName != null) {
-                        IconButton(
-                            onClick = { fileUri = null; fileName = null },
-                            modifier = Modifier.size(32.dp).clip(CircleShape).background(ChColors.Surface),
+                listOf(
+                    Triple("single", "Single", Icons.Rounded.MusicNote),
+                    Triple("batch", "Batch", Icons.AutoMirrored.Rounded.QueueMusic),
+                    Triple("split", "Split Set", Icons.Rounded.ContentCut),
+                ).forEach { (id, lbl, ic) ->
+                    val sel = studioCreateMode == id
+                    Surface(
+                        color = if (sel) ChColors.Purple else Color.Transparent,
+                        shape = RoundedCornerShape(9.dp),
+                        onClick = { if (!running && !analyzingRecording) studioCreateMode = id },
+                        modifier = Modifier.weight(1f).height(34.dp),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = ChColors.Muted, modifier = Modifier.size(16.dp))
+                            Icon(ic, contentDescription = null, tint = if (sel) Color.White else ChColors.Muted, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(lbl, fontSize = 11.5.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, color = if (sel) Color.White else ChColors.Muted, maxLines = 1)
                         }
-                    } else {
-                        Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(20.dp))
                     }
                 }
             }
 
-            OutlinedTextField(
-                value = sunoUrl,
-                onValueChange = { sunoUrl = it },
-                label = { Text("Suno or video link (optional)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                trailingIcon = if (sunoUrl.isNotBlank()) {
-                    { IconButton(onClick = { sunoUrl = "" }) { Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp)) } }
-                } else null,
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") }, singleLine = true, modifier = Modifier.weight(1f))
-                OutlinedTextField(value = artist, onValueChange = { artist = it }, label = { Text("Artist") }, singleLine = true, modifier = Modifier.weight(1f))
+            if (studioCreateMode == "single") {
+                // Visual Audio Dropzone Card
+                Surface(
+                    color = if (fileName != null) ChColors.Green.copy(alpha = 0.14f) else ChColors.SurfaceHigh.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, if (fileName != null) ChColors.Green.copy(alpha = 0.55f) else ChColors.Border),
+                    shape = RoundedCornerShape(14.dp),
+                    onClick = { picker.launch(arrayOf("audio/*", "video/*", "application/ogg")) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        GlowingIconTile(
+                            icon = if (fileName != null) Icons.Rounded.CheckCircle else Icons.Rounded.AudioFile,
+                            accent = if (fileName != null) ChColors.Green else ChColors.Cyan,
+                            size = 44.dp,
+                            iconSize = 24.dp,
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = fileName ?: "Pick Audio or Video",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ChColors.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = if (fileName != null) "Tap to change" else "MP3 · WAV · MP4 · MOV · MKV · FLAC",
+                                fontSize = 11.sp,
+                                color = ChColors.Muted,
+                            )
+                        }
+                        if (fileName != null) {
+                            IconButton(
+                                onClick = { fileUri = null; fileName = null },
+                                modifier = Modifier.size(32.dp).clip(CircleShape).background(ChColors.Surface),
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = ChColors.Muted, modifier = Modifier.size(16.dp))
+                            }
+                        } else {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = sunoUrl,
+                    onValueChange = { sunoUrl = it },
+                    label = { Text("Suno or video link (optional)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = if (sunoUrl.isNotBlank()) {
+                        { IconButton(onClick = { sunoUrl = "" }) { Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp)) } }
+                    } else null,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") }, singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = artist, onValueChange = { artist = it }, label = { Text("Artist") }, singleLine = true, modifier = Modifier.weight(1f))
+                }
+            } else if (studioCreateMode == "batch") {
+                Surface(
+                    color = ChColors.SurfaceHigh.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(14.dp),
+                    onClick = { batchPicker.launch(arrayOf("audio/*", "video/*", "application/ogg")) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        GlowingIconTile(Icons.AutoMirrored.Rounded.QueueMusic, ChColors.Cyan, size = 40.dp, iconSize = 22.dp)
+                        Column(Modifier.weight(1f)) {
+                            Text("Add Multiple Files", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = ChColors.Text)
+                            Text("${batchFiles.size} file(s) queued · Tap to pick more", fontSize = 11.sp, color = ChColors.Muted)
+                        }
+                        Icon(Icons.Rounded.AddCircleOutline, contentDescription = null, tint = ChColors.Cyan, modifier = Modifier.size(22.dp))
+                    }
+                }
+                if (batchFiles.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        batchFiles.forEachIndexed { idx, bf ->
+                            Surface(
+                                color = Color(0xFF101520),
+                                border = BorderStroke(1.dp, ChColors.BorderSoft),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = bf.title,
+                                        onValueChange = { txt ->
+                                            batchFiles = batchFiles.mapIndexed { i, it -> if (i == idx) it.copy(title = txt) else it }
+                                        },
+                                        label = { Text("Song ${idx + 1}", fontSize = 10.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(
+                                        onClick = { batchFiles = batchFiles.filterIndexed { i, _ -> i != idx } },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = Color(0xFFFCA5A5), modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = batchLinksText,
+                    onValueChange = { batchLinksText = it },
+                    label = { Text("Links (1 per line, optional)") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = artist,
+                    onValueChange = { artist = it },
+                    label = { Text("Shared Artist (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                // Split Recording mode
+                Surface(
+                    color = if (splitFileName != null) ChColors.Amber.copy(alpha = 0.14f) else ChColors.SurfaceHigh.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, if (splitFileName != null) ChColors.Amber.copy(alpha = 0.60f) else ChColors.Border),
+                    shape = RoundedCornerShape(14.dp),
+                    onClick = { picker.launch(arrayOf("audio/*", "video/*", "application/ogg")) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        GlowingIconTile(
+                            icon = if (splitFileName != null) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCut,
+                            accent = ChColors.Amber,
+                            size = 44.dp,
+                            iconSize = 24.dp,
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = splitFileName ?: "Pick Long Recording",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ChColors.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Detects songs & gaps on an interactive timeline",
+                                fontSize = 11.sp,
+                                color = ChColors.Muted,
+                            )
+                        }
+                        Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = ChColors.Amber, modifier = Modifier.size(20.dp))
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(value = splitTitle, onValueChange = { splitTitle = it }, label = { Text("Set Name (opt)") }, singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = artist, onValueChange = { artist = it }, label = { Text("Artist (opt)") }, singleLine = true, modifier = Modifier.weight(1f))
+                }
             }
 
             // Collapsible Musical Style & Instruments Drawer
@@ -1338,61 +1662,114 @@ fun SunoChSection(
                 }
             }
 
-            HeroGradientButton(
-                icon = if (running) Icons.Rounded.HourglassTop else Icons.Rounded.GraphicEq,
-                text = if (running) "Charting..." else "Chart & Sync",
-                colors = listOf(Color(0xFF8B5CF6), Color(0xFF6366F1)),
-                contentColor = Color.White,
-                enabled = !running && (fileUri != null || sunoUrl.isNotBlank()),
-                onClick = {
-                    running = true
-                    isError = false
-                    pct = 3
-                    syncBadges = ""
-                    lastSummary = null
-                    status = "Uploading to $pcLabel..."
-                    scope.launch {
-                        try {
-                            val id = api.submit(base, context, fileUri, fileName, sunoUrl, title, artist, controls)
-                            var consecutivePollErrors = 0
-                            while (true) {
-                                delay(1500)
-                                val js = try {
-                                    api.job(base, id).also { consecutivePollErrors = 0 }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (pollErr: Exception) {
-                                    consecutivePollErrors += 1
-                                    if (consecutivePollErrors >= 5) throw pollErr
-                                    status = "Reconnecting ($consecutivePollErrors/5)..."
-                                    continue
-                                }
-                                val st = js.status
-                                pct = js.pct
-                                status = js.message
-                                if (st == "done") {
-                                    pct = 100
-                                    isError = js.partial
-                                    fileUri = null
-                                    fileName = null
-                                    syncBadges = js.sync
-                                    lastSummary = js.summary
-                                    break
-                                }
-                                if (st == "error") { isError = true; break }
+            val parsedBatchUrls = remember(batchLinksText) {
+                batchLinksText.lines().map { it.trim() }.filter { it.isNotBlank() }
+            }
+            val batchTotalCount = batchFiles.size + parsedBatchUrls.size
+
+            if (studioCreateMode == "split") {
+                HeroGradientButton(
+                    icon = if (analyzingRecording) Icons.Rounded.HourglassTop else Icons.Rounded.ContentCut,
+                    text = if (analyzingRecording) "Analyzing Recording..." else "Analyze & Split Timeline",
+                    colors = listOf(Color(0xFFF59E0B), Color(0xFFEA580C)),
+                    contentColor = Color(0xFF1F1000),
+                    enabled = !running && !analyzingRecording && splitFileUri != null,
+                    onClick = {
+                        val uri = splitFileUri ?: return@HeroGradientButton
+                        analyzingRecording = true
+                        isError = false
+                        status = "Uploading & scanning waveform on $pcLabel..."
+                        pct = 20
+                        scope.launch {
+                            try {
+                                val sess = api.analyzeRecording(base, context, uri, splitFileName ?: "recording.mp4", splitTitle)
+                                activeSplitSession = sess
+                                status = null
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                isError = true
+                                status = e.message ?: "Could not analyze recording"
+                            } finally {
+                                analyzingRecording = false
                             }
-                            refresh()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            isError = true
-                            status = e.message ?: "Failed"
-                        } finally {
-                            running = false
                         }
-                    }
-                },
-            )
+                    },
+                )
+            } else {
+                val canSubmit = if (studioCreateMode == "batch") {
+                    !running && batchTotalCount > 0
+                } else {
+                    !running && (fileUri != null || sunoUrl.isNotBlank())
+                }
+                HeroGradientButton(
+                    icon = if (running) Icons.Rounded.HourglassTop else Icons.Rounded.GraphicEq,
+                    text = when {
+                        running -> "Charting..."
+                        studioCreateMode == "batch" -> "Chart Batch ($batchTotalCount)"
+                        else -> "Chart & Sync"
+                    },
+                    colors = listOf(Color(0xFF8B5CF6), Color(0xFF6366F1)),
+                    contentColor = Color.White,
+                    enabled = canSubmit,
+                    onClick = {
+                        running = true
+                        isError = false
+                        pct = 3
+                        syncBadges = ""
+                        lastSummary = null
+                        batchItemsProgress = emptyList()
+                        status = "Uploading to $pcLabel..."
+                        scope.launch {
+                            try {
+                                val id = if (studioCreateMode == "batch") {
+                                    api.submitBatch(base, context, batchFiles, parsedBatchUrls, artist, controls)
+                                } else {
+                                    api.submit(base, context, fileUri, fileName, sunoUrl, title, artist, controls)
+                                }
+                                var consecutivePollErrors = 0
+                                while (true) {
+                                    delay(1500)
+                                    val js = try {
+                                        api.job(base, id).also { consecutivePollErrors = 0 }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (pollErr: Exception) {
+                                        consecutivePollErrors += 1
+                                        if (consecutivePollErrors >= 5) throw pollErr
+                                        status = "Reconnecting ($consecutivePollErrors/5)..."
+                                        continue
+                                    }
+                                    val st = js.status
+                                    pct = js.pct
+                                    status = js.message
+                                    if (js.batchItems.isNotEmpty()) batchItemsProgress = js.batchItems
+                                    if (st == "done") {
+                                        pct = 100
+                                        isError = js.partial
+                                        fileUri = null
+                                        fileName = null
+                                        batchFiles = emptyList()
+                                        batchLinksText = ""
+                                        syncBadges = js.sync
+                                        lastSummary = js.summary
+                                        break
+                                    }
+                                    if (st == "error") { isError = true; break }
+                                }
+                                refresh()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                isError = true
+                                status = e.message ?: "Failed"
+                            } finally {
+                                running = false
+                            }
+                        }
+                    },
+                )
+            }
 
             if (status != null) {
                 LinearProgressIndicator(
@@ -1400,6 +1777,26 @@ fun SunoChSection(
                     modifier = Modifier.fillMaxWidth().height(8.dp)
                 )
                 Text(status ?: "", fontSize = 13.sp, color = if (isError) Color(0xFFFCA5A5) else Color(0xFF86EFAC))
+                if (batchItemsProgress.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        batchItemsProgress.forEach { bi ->
+                            val bCol = when (bi.status) {
+                                "done" -> ChColors.Green
+                                "error" -> ChColors.Red
+                                "running" -> ChColors.Cyan
+                                else -> ChColors.Muted
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("• ${bi.title}", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text(bi.message.ifBlank { bi.status }, fontSize = 10.sp, color = bCol, maxLines = 1)
+                            }
+                        }
+                    }
+                }
                 if (syncBadges.isNotBlank()) {
                     Text(syncBadges, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
                 }
@@ -1684,6 +2081,64 @@ fun SunoChSection(
             base = base,
             song = target,
             onDismiss = { playGameSong = null },
+        )
+    }
+
+    activeSplitSession?.let { sess ->
+        RecordingSplitterDialog(
+            api = api,
+            base = base,
+            session = sess,
+            initialArtist = artist,
+            controls = controls,
+            onDismiss = { activeSplitSession = null },
+            onBatchStarted = { jid, count ->
+                activeSplitSession = null
+                splitFileUri = null
+                splitFileName = null
+                running = true
+                isError = false
+                pct = 3
+                batchItemsProgress = emptyList()
+                status = "Queued $count sliced track(s)..."
+                scope.launch {
+                    try {
+                        var consecutivePollErrors = 0
+                        while (true) {
+                            delay(1500)
+                            val js = try {
+                                api.job(base, jid).also { consecutivePollErrors = 0 }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (pollErr: Exception) {
+                                consecutivePollErrors += 1
+                                if (consecutivePollErrors >= 5) throw pollErr
+                                status = "Reconnecting ($consecutivePollErrors/5)..."
+                                continue
+                            }
+                            pct = js.pct
+                            status = js.message
+                            if (js.batchItems.isNotEmpty()) batchItemsProgress = js.batchItems
+                            if (js.status == "done") {
+                                pct = 100
+                                isError = js.partial
+                                syncBadges = js.sync
+                                lastSummary = js.summary
+                                break
+                            }
+                            if (js.status == "error") { isError = true; break }
+                        }
+                        refresh()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        isError = true
+                        status = e.message ?: "Batch failed"
+                    } finally {
+                        running = false
+                    }
+                }
+            },
         )
     }
 
