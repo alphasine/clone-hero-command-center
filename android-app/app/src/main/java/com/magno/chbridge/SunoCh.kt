@@ -1461,6 +1461,58 @@ private object SunoJobPoller {
     }
 }
 
+private object SunoSplitSessionStore {
+    private val bgScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    var studioCreateMode by mutableStateOf("single")
+    var analyzing by mutableStateOf(false)
+    var activeSession by mutableStateOf<RecordingSessionInfo?>(null)
+    var analyzeStatus by mutableStateOf<String?>(null)
+    var analyzeError by mutableStateOf(false)
+    private var activeAnalyzeJob: kotlinx.coroutines.Job? = null
+
+    fun startAnalyze(
+        api: SunoApi,
+        base: String,
+        context: Context,
+        uri: Uri,
+        fileName: String,
+        title: String,
+        pcLabel: String,
+    ) {
+        activeAnalyzeJob?.cancel()
+        analyzing = true
+        analyzeError = false
+        analyzeStatus = "Scanning video & waveform on $pcLabel..."
+        val appCtx = context.applicationContext
+        activeAnalyzeJob = bgScope.launch {
+            try {
+                val sess = api.analyzeRecording(base, appCtx, uri, fileName, title)
+                ActivityMonitor.logEvent(
+                    "Detected ${sess.initialSegments.size} track(s) in ${fmtRecordingTime(sess.durationMs)}",
+                    pct = 100,
+                    stage = "done",
+                )
+                ActivityMonitor.finish(true, "Analyzed ${sess.initialSegments.size} track(s) — ready to slice")
+                activeSession = sess
+                analyzeStatus = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "Could not analyze recording"
+                analyzeError = true
+                analyzeStatus = msg
+                ActivityMonitor.finish(false, msg)
+            } finally {
+                analyzing = false
+            }
+        }
+    }
+
+    fun clearSession() {
+        activeSession = null
+    }
+}
+
 @Composable
 fun SunoChSection(
     desktopBridgeUrl: String,
@@ -1501,14 +1553,24 @@ fun SunoChSection(
             batchItemsProgress = jobUi.batchItemsProgress
         }
     }
-    var studioCreateMode by remember { mutableStateOf("single") } // "single" | "batch" | "split"
+    val studioCreateMode = SunoSplitSessionStore.studioCreateMode
     var batchFiles by remember { mutableStateOf<List<BatchDraftFile>>(emptyList()) }
     var batchLinksText by remember { mutableStateOf("") }
     var splitFileUri by remember { mutableStateOf<Uri?>(null) }
     var splitFileName by remember { mutableStateOf<String?>(null) }
     var splitTitle by remember { mutableStateOf("") }
-    var activeSplitSession by remember { mutableStateOf<RecordingSessionInfo?>(null) }
-    var analyzingRecording by remember { mutableStateOf(false) }
+    val analyzingRecording = SunoSplitSessionStore.analyzing
+    val activeSplitSession = SunoSplitSessionStore.activeSession
+    LaunchedEffect(SunoSplitSessionStore.analyzeStatus, SunoSplitSessionStore.analyzing) {
+        val st = SunoSplitSessionStore.analyzeStatus
+        if (st != null) {
+            status = st
+            isError = SunoSplitSessionStore.analyzeError
+            if (SunoSplitSessionStore.analyzing) pct = 20
+        } else if (!SunoSplitSessionStore.analyzing && SunoSplitSessionStore.activeSession != null) {
+            status = null
+        }
+    }
 
     var fileUri by remember { mutableStateOf<Uri?>(null) }
     var fileName by remember { mutableStateOf<String?>(null) }
@@ -1661,7 +1723,7 @@ fun SunoChSection(
                     Surface(
                         color = if (sel) ChColors.Purple else Color.Transparent,
                         shape = RoundedCornerShape(9.dp),
-                        onClick = { if (!running && !analyzingRecording) studioCreateMode = id },
+                        onClick = { if (!running && !analyzingRecording) SunoSplitSessionStore.studioCreateMode = id },
                         modifier = Modifier.weight(1f).height(34.dp),
                     ) {
                         Row(
@@ -1959,9 +2021,8 @@ fun SunoChSection(
                     enabled = !running && !analyzingRecording && splitFileUri != null,
                     onClick = {
                         val uri = splitFileUri ?: return@HeroGradientButton
-                        analyzingRecording = true
                         isError = false
-                        status = "Uploading & scanning waveform on $pcLabel..."
+                        status = "Scanning video & waveform on $pcLabel..."
                         pct = 20
                         ActivityMonitor.start(
                             kind = "Split Set",
@@ -1969,23 +2030,15 @@ fun SunoChSection(
                             targetPc = pcLabel,
                             sourceDetail = splitFileName ?: "",
                         )
-                        scope.launch {
-                            try {
-                                val sess = api.analyzeRecording(base, context, uri, splitFileName ?: "recording.mp4", splitTitle)
-                                ActivityMonitor.logEvent("Detected ${sess.initialSegments.size} track(s) in ${fmtRecordingTime(sess.durationMs)}", pct = 100, stage = "done")
-                                ActivityMonitor.finish(true, "Analyzed ${sess.initialSegments.size} track(s) — ready to slice")
-                                activeSplitSession = sess
-                                status = null
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                isError = true
-                                status = e.message ?: "Could not analyze recording"
-                                ActivityMonitor.finish(false, status ?: "Analyze failed")
-                            } finally {
-                                analyzingRecording = false
-                            }
-                        }
+                        SunoSplitSessionStore.startAnalyze(
+                            api = api,
+                            base = base,
+                            context = context,
+                            uri = uri,
+                            fileName = splitFileName ?: "recording.mp4",
+                            title = splitTitle,
+                            pcLabel = pcLabel,
+                        )
                     },
                 )
             } else {
@@ -2356,9 +2409,9 @@ fun SunoChSection(
             session = sess,
             initialArtist = artist,
             controls = controls,
-            onDismiss = { activeSplitSession = null },
+            onDismiss = { SunoSplitSessionStore.clearSession() },
             onBatchStarted = { jid, count ->
-                activeSplitSession = null
+                SunoSplitSessionStore.clearSession()
                 splitFileUri = null
                 splitFileName = null
                 ActivityMonitor.start(

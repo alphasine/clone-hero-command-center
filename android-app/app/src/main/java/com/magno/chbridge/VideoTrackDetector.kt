@@ -216,52 +216,22 @@ object VideoTrackDetector {
             val durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             if (durationMs < 12_000L) return@withContext emptyList()
 
-            // 1. Fast visual scene scan over cover art (2.5s cadence using fast keyframe sync)
-            val stepMs = 2500L
-            val cuts = mutableListOf(0L)
-            var prevSig: FloatArray? = null
-            var lastCutMs = 0L
-            var t = 0L
-            while (t < durationMs - 2000L) {
-                val thumb = fetchSampleFrame(mmr, t, 120, 214, exact = false)
-                if (thumb != null) {
-                    val sig = computeRegionSignature(thumb)
-                    thumb.recycle()
-                    val prev = prevSig
-                    if (prev != null && (t - lastCutMs) >= 10_000L) {
-                        val diff = signatureDiff(prev, sig)
-                        if (diff >= 0.060f) {
-                            // Bisect [t - stepMs, t] 3 times with exact frames to pinpoint cut (~300ms)
-                            var lo = max(lastCutMs + 10_000L, t - stepMs)
-                            var hi = t
-                            repeat(3) {
-                                if (hi - lo > 400L) {
-                                    val mid = (lo + hi) / 2L
-                                    val mb = fetchSampleFrame(mmr, mid, 120, 214, exact = true)
-                                    if (mb != null) {
-                                        val msig = computeRegionSignature(mb)
-                                        mb.recycle()
-                                        if (signatureDiff(prev, msig) >= 0.060f) hi = mid else lo = mid
-                                    }
-                                }
-                            }
-                            cuts.add(hi)
-                            lastCutMs = hi
-                        }
-                    }
-                    prevSig = sig
-                }
-                t += stepMs
-            }
-            Log.i("VideoTrackDetector", "Visual scan found ${cuts.size} candidate cut(s) across ${durationMs}ms")
-            if (durationMs - cuts.last() < 8_000L && cuts.size > 1) {
-                cuts.removeAt(cuts.lastIndex)
-            }
+            ActivityMonitor.logEvent("Scanning video player timers & titles...", pct = 6, stage = "optimizing")
 
-            // Helper to OCR a single frame at targetMs and compute exact timer-backed bounds
+            // Smart Timer-Jump Scan:
+            // Instead of decoding thousands of frames, read the Suno player's MM:SS / MM:SS clock
+            // and jump straight to the next track's start (+4s)! ~30-40 frames even for 90-min videos.
             val cachePrefix = "vsplit_${System.currentTimeMillis()}"
             var covCounter = 0
-            suspend fun inspectFrameAt(targetMs: Long, fallbackStart: Long, fallbackEnd: Long, segIdx: Int): VideoTrackHint? {
+
+            data class ProbeHit(
+                val hint: VideoTrackHint,
+                val hasTimer: Boolean,
+                val exactStart: Long,
+                val exactEnd: Long,
+            )
+
+            suspend fun inspectFrameAt(targetMs: Long, segIdx: Int): ProbeHit? {
                 val frame = fetchSampleFrame(mmr, targetMs, 720, 1280, exact = true)
                     ?: fetchSampleFrame(mmr, targetMs, 720, 1280, exact = false)
                     ?: return null
@@ -282,40 +252,53 @@ object VideoTrackDetector {
                         }
                     }
                     val parsed = parseSunoPlayerOcr(boxes, stripH)
-                    var refinedStart = fallbackStart
-                    var refinedEnd = fallbackEnd
-                    if (parsed.elapsedMs != null && parsed.totalMs != null &&
+                    val validTimer = parsed.elapsedMs != null && parsed.totalMs != null &&
                         parsed.totalMs in 15_000L..900_000L &&
                         parsed.elapsedMs <= parsed.totalMs + 2000L
-                    ) {
-                        // Trust the player's own MM:SS / MM:SS clock mathematically!
-                        refinedStart = (targetMs - parsed.elapsedMs).coerceIn(0L, max(0L, durationMs - 10_000L))
-                        refinedEnd = (refinedStart + parsed.totalMs).coerceIn(refinedStart + 10_000L, durationMs)
+                    val exactStart = if (validTimer) {
+                        (targetMs - (parsed.elapsedMs ?: 0L)).coerceIn(0L, max(0L, durationMs - 10_000L))
+                    } else {
+                        targetMs
+                    }
+                    val exactEnd = if (validTimer) {
+                        (exactStart + (parsed.totalMs ?: 180_000L)).coerceIn(exactStart + 10_000L, durationMs)
+                    } else {
+                        min(durationMs, targetMs + 180_000L)
                     }
 
                     val coverFile = cropSquareCover(frame, File(context.cacheDir, "${cachePrefix}_${covCounter++}.jpg"))
-                    return VideoTrackHint(
-                        startMs = refinedStart,
-                        endMs = max(refinedStart + 5_000L, refinedEnd),
+                    val hint = VideoTrackHint(
+                        startMs = exactStart,
+                        endMs = exactEnd,
                         title = parsed.title.ifBlank { "Track ${segIdx + 1}" },
                         artist = parsed.artist,
                         coverFile = coverFile,
                     )
+                    return ProbeHit(hint = hint, hasTimer = validTimer, exactStart = exactStart, exactEnd = exactEnd)
                 } finally {
                     frame.recycle()
                 }
             }
 
-            // 2. OCR Title/Artist/Timer + Cover Art extraction on 1 settled frame per segment
             val rawHints = mutableListOf<VideoTrackHint>()
-            for (i in cuts.indices) {
-                val sMs = cuts[i]
-                val eMs = if (i + 1 < cuts.size) cuts[i + 1] else durationMs
-                val midMs = (sMs + eMs) / 2L
-                inspectFrameAt(midMs, sMs, eMs, i)?.let { rawHints.add(it) }
+            var t = min(6_000L, durationMs / 4L)
+            var probes = 0
+            while (t < durationMs - 3_000L && probes < 120) {
+                probes += 1
+                val hit = inspectFrameAt(t, rawHints.size)
+                if (hit == null) {
+                    t += 15_000L
+                    continue
+                }
+                rawHints.add(hit.hint)
+                t = if (hit.hasTimer) {
+                    max(t + 12_000L, hit.exactEnd + 4_500L)
+                } else {
+                    t + 20_000L
+                }
             }
 
-            // 3. Merge consecutive segments with the same OCR title (e.g. pause/scroll blips)
+            // Merge consecutive segments with the same OCR title (e.g. pause/scroll/replay)
             val merged = mutableListOf<VideoTrackHint>()
             for (h in rawHints) {
                 val prev = merged.lastOrNull()
@@ -333,14 +316,14 @@ object VideoTrackDetector {
                 }
             }
 
-            // 4. Gap recovery: if timer math revealed an uncovered >25s gap between tracks, probe it with OCR!
+            // Gap recovery: if timer math left an uncovered >25s gap between tracks, probe its midpoint
             val withRecovered = mutableListOf<VideoTrackHint>()
             for (i in merged.indices) {
                 val cur = merged[i]
                 val prev = withRecovered.lastOrNull()
                 if (prev != null && cur.startMs - prev.endMs > 25_000L) {
                     val gapMid = (prev.endMs + cur.startMs) / 2L
-                    val extra = inspectFrameAt(gapMid, prev.endMs, cur.startMs, withRecovered.size)
+                    val extra = inspectFrameAt(gapMid, withRecovered.size)?.hint
                     if (extra != null && !extra.title.equals(prev.title, ignoreCase = true) && !extra.title.equals(cur.title, ignoreCase = true)) {
                         withRecovered.add(extra)
                     } else {
@@ -360,7 +343,8 @@ object VideoTrackDetector {
                     withRecovered[i + 1] = withRecovered[i + 1].copy(startMs = midBound)
                 }
             }
-            Log.i("VideoTrackDetector", "Returning ${withRecovered.size} OCR track hint(s): ${withRecovered.joinToString { "${it.title} (${it.startMs}..${it.endMs})" }}")
+            ActivityMonitor.logEvent("OCR detected ${withRecovered.size} track(s) in $probes frame probes", pct = 14, stage = "optimizing")
+            Log.i("VideoTrackDetector", "Jump-scan ($probes probes) returning ${withRecovered.size} OCR track hint(s): ${withRecovered.joinToString { "${it.title} (${it.startMs}..${it.endMs})" }}")
             withRecovered
         } catch (exc: Exception) {
             Log.w("VideoTrackDetector", "Video track detection failed, falling back to audio cuts", exc)
