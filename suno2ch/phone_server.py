@@ -1644,6 +1644,23 @@ def api_job_status(job_id: str) -> dict[str, Any]:
     return job
 
 
+@app.post("/api/jobs/cancel")
+def api_jobs_cancel() -> dict[str, Any]:
+    killed = suno2ch.cancel_active_jobs()
+    cancelled_ids: list[str] = []
+    with _jobs_lock:
+        now = time.time()
+        for jid, j in _jobs.items():
+            if j.get("status") in ("queued", "running"):
+                j["status"] = "error"
+                j["stage"] = "cancelled"
+                j["message"] = "Cancelled by user"
+                j["error"] = "Cancelled by user"
+                j["updated_at"] = now
+                cancelled_ids.append(jid)
+    return {"ok": True, "killed_processes": killed, "cancelled_jobs": cancelled_ids}
+
+
 # ===================== All-device sync (Desktop <-> Gaming Laptop <-> Phone) =====================
 
 # Peer PC addresses for cross-device song sync. Leave empty to disable peer sync.

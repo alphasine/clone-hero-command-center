@@ -1766,6 +1766,32 @@ def _rewrite_chart_song_header(chart_path: Path, meta: SongMeta, has_guitar_ogg:
     chart_path.write_text(txt2, encoding="utf-8")
 
 
+_active_autochart_procs: set[subprocess.Popen] = set()
+_active_procs_lock = threading.Lock() if "threading" in globals() else __import__("threading").Lock()
+_autochart_cancel_epoch = 0
+
+
+def cancel_active_jobs() -> int:
+    """Terminate any currently running Autochart v3 child processes so stuck/accidental jobs stop fast."""
+    global _autochart_cancel_epoch
+    _autochart_cancel_epoch += 1
+    killed = 0
+    with _active_procs_lock:
+        procs = list(_active_autochart_procs)
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=2.0)
+                except Exception:
+                    p.kill()
+                killed += 1
+        except Exception:
+            pass
+    return killed
+
+
 def _run_autochart_v3(
     mix_audio: Path,
     out_chart: Path,
@@ -1799,6 +1825,8 @@ def _run_autochart_v3(
             json.dump(gen_options, f)
         cmd.extend(["--options-json", str(opts_file)])
 
+    start_epoch = _autochart_cancel_epoch
+    proc: Optional[subprocess.Popen] = None
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1808,9 +1836,13 @@ def _run_autochart_v3(
             encoding="utf-8",
             errors="replace",
         )
+        with _active_procs_lock:
+            _active_autochart_procs.add(proc)
         result_obj = None
         assert proc.stdout is not None
         for line in proc.stdout:
+            if _autochart_cancel_epoch != start_epoch:
+                raise RuntimeError("Job cancelled by user")
             line = line.strip()
             if line.startswith("PROGRESS_JSON:"):
                 try:
@@ -1822,12 +1854,17 @@ def _run_autochart_v3(
                 result_obj = json.loads(line[len("RESULT_JSON:"):])
         stderr_txt = proc.stderr.read() if proc.stderr else ""
         rc = proc.wait()
+        if _autochart_cancel_epoch != start_epoch:
+            raise RuntimeError("Job cancelled by user")
         if rc != 0 or not result_obj or not result_obj.get("ok"):
             err_lines = [ln.strip() for ln in stderr_txt.splitlines() if ln.strip() and not ln.strip().startswith("at ")]
             err_summary = " | ".join(err_lines[-3:]) if err_lines else stderr_txt[-300:].strip()
             raise RuntimeError(f"Autochart v3 failed (rc={rc}): {err_summary[:360]}")
         return result_obj
     finally:
+        if proc is not None:
+            with _active_procs_lock:
+                _active_autochart_procs.discard(proc)
         if opts_file and opts_file.exists():
             try:
                 opts_file.unlink()

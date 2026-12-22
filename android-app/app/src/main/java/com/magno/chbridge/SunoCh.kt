@@ -914,6 +914,15 @@ class SunoApi {
         }
     }
 
+    suspend fun cancelActiveJobs(base: String): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = "{}".toRequestBody("application/json".toMediaType())
+            client.newCall(Request.Builder().url("$base/api/jobs/cancel").post(body).build()).execute().use { r ->
+                r.isSuccessful
+            }
+        }.getOrDefault(false)
+    }
+
     suspend fun chartSessionSegments(
         base: String,
         sessionId: String,
@@ -1395,6 +1404,16 @@ private object SunoJobPoller {
         ActivityMonitor.finish(false, msg)
     }
 
+    fun cancel(api: SunoApi, base: String) {
+        activeJob?.cancel()
+        activeJob = null
+        state = state.copy(running = false, isError = true, status = "Cancelled job")
+        ActivityMonitor.finish(false, "Cancelled by user")
+        bgScope.launch {
+            api.cancelActiveJobs(base)
+        }
+    }
+
     fun watch(
         api: SunoApi,
         base: String,
@@ -1511,6 +1530,15 @@ private object SunoSplitSessionStore {
     fun clearSession() {
         activeSession = null
     }
+
+    fun cancelAnalyze() {
+        activeAnalyzeJob?.cancel()
+        activeAnalyzeJob = null
+        analyzing = false
+        analyzeStatus = "Cancelled analysis"
+        analyzeError = true
+        ActivityMonitor.finish(false, "Analysis cancelled")
+    }
 }
 
 @Composable
@@ -1591,15 +1619,30 @@ fun SunoChSection(
     var pendingDelete by remember { mutableStateOf<SunoSongRow?>(null) }
     var previewSong by remember { mutableStateOf<SunoSongRow?>(null) }
     var playGameSong by remember { mutableStateOf<SunoSongRow?>(null) }
+    var longFileGuard by remember { mutableStateOf<Triple<Uri, String, Long>?>(null) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            val pickedName = queryDisplayName(context, uri) ?: "Selected media"
             if (studioCreateMode == "split") {
                 splitFileUri = uri
-                splitFileName = queryDisplayName(context, uri) ?: "Selected recording"
+                splitFileName = pickedName
             } else {
-                fileUri = uri
-                fileName = queryDisplayName(context, uri) ?: "Selected media"
+                val durMs = runCatching {
+                    val mmr = android.media.MediaMetadataRetriever()
+                    try {
+                        mmr.setDataSource(context, uri)
+                        mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    } finally {
+                        runCatching { mmr.release() }
+                    }
+                }.getOrDefault(0L)
+                if (durMs >= 10 * 60_000L) {
+                    longFileGuard = Triple(uri, pickedName, durMs)
+                } else {
+                    fileUri = uri
+                    fileName = pickedName
+                }
             }
         }
     }
@@ -2094,7 +2137,40 @@ fun SunoChSection(
                     progress = { (pct.coerceIn(0, 100)) / 100f },
                     modifier = Modifier.fillMaxWidth().height(8.dp)
                 )
-                Text(status ?: "", fontSize = 13.sp, color = if (isError) Color(0xFFFCA5A5) else Color(0xFF86EFAC))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        status ?: "",
+                        fontSize = 13.sp,
+                        color = if (isError) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (running || analyzingRecording) {
+                        Surface(
+                            color = ChColors.Red.copy(alpha = 0.20f),
+                            border = BorderStroke(1.dp, ChColors.Red.copy(alpha = 0.65f)),
+                            shape = RoundedCornerShape(999.dp),
+                            onClick = {
+                                if (analyzingRecording) SunoSplitSessionStore.cancelAnalyze()
+                                if (running) SunoJobPoller.cancel(api, base)
+                                running = false
+                                isError = true
+                                status = "Cancelled"
+                            },
+                        ) {
+                            Text(
+                                "Cancel Job",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFFCA5A5),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
                 if (batchItemsProgress.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         batchItemsProgress.forEach { bi ->
@@ -2422,6 +2498,42 @@ fun SunoChSection(
                 )
                 SunoJobPoller.watch(api, base, jid, "Queued $count sliced track(s)...") {
                     refresh()
+                }
+            },
+        )
+    }
+
+    longFileGuard?.let { (gUri, gName, gDur) ->
+        AlertDialog(
+            onDismissRequest = { longFileGuard = null },
+            title = { Text("Long Recording (${fmtRecordingTime(gDur)})") },
+            text = {
+                Text(
+                    "\"$gName\" is ${fmtRecordingTime(gDur)} long. Did you want to split it into individual songs in Split Set instead of charting one giant track?"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        longFileGuard = null
+                        SunoSplitSessionStore.studioCreateMode = "split"
+                        splitFileUri = gUri
+                        splitFileName = gName
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ChColors.Purple),
+                ) {
+                    Text("Switch to Split Set", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        longFileGuard = null
+                        fileUri = gUri
+                        fileName = gName
+                    }
+                ) {
+                    Text("Keep as 1 Track")
                 }
             },
         )
