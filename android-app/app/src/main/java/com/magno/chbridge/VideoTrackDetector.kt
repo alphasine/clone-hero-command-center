@@ -130,6 +130,88 @@ private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine {
     addOnCanceledListener { if (cont.isActive) cont.cancel() }
 }
 
+data class TrackProbeHit(
+    val hint: VideoTrackHint,
+    val probeMs: Long,
+    val hasTimer: Boolean,
+    val totalMs: Long? = null,
+)
+
+fun isSamePlaybackInstance(prev: TrackProbeHit, cur: TrackProbeHit): Boolean {
+    if (cur.hint.title.startsWith("Track ") || prev.hint.title.startsWith("Track ")) return false
+    if (!prev.hint.title.equals(cur.hint.title, ignoreCase = true)) return false
+    return if (prev.hasTimer && cur.hasTimer) {
+        // Two versions of a Suno pair share the exact same title & cover art,
+        // but version 2 resets the player clock to 00:00 so its startMs jumps forward!
+        abs(cur.hint.startMs - prev.hint.startMs) <= 18_000L
+    } else {
+        abs(cur.probeMs - prev.probeMs) <= 25_000L
+    }
+}
+
+fun finalizeTrackHints(probes: List<TrackProbeHit>, durationMs: Long): List<VideoTrackHint> {
+    if (probes.isEmpty()) return emptyList()
+    val deduped = mutableListOf<TrackProbeHit>()
+    for (p in probes) {
+        val prev = deduped.lastOrNull()
+        if (prev != null && isSamePlaybackInstance(prev, p)) {
+            val betterHint = prev.hint.copy(
+                startMs = if (prev.hasTimer && p.hasTimer) min(prev.hint.startMs, p.hint.startMs) else prev.hint.startMs,
+                endMs = max(prev.hint.endMs, p.hint.endMs),
+                artist = prev.hint.artist.ifBlank { p.hint.artist },
+            )
+            deduped[deduped.lastIndex] = prev.copy(
+                hint = betterHint,
+                hasTimer = prev.hasTimer || p.hasTimer,
+                totalMs = prev.totalMs ?: p.totalMs,
+            )
+            p.hint.coverFile?.delete()
+        } else {
+            deduped.add(p)
+        }
+    }
+
+    val out = deduped.map { it.hint }.toMutableList()
+    out[0] = out[0].copy(startMs = 0L)
+    out[out.lastIndex] = out.last().copy(endMs = max(out.last().startMs + 5_000L, durationMs))
+
+    for (i in 0 until out.size - 1) {
+        val prevHit = deduped[i]
+        val nextHit = deduped[i + 1]
+        val rawBound = when {
+            // Early skip: next song's own clock proves it started before prev's full duration ended
+            nextHit.hasTimer && out[i].endMs > out[i + 1].startMs + 2_000L -> out[i + 1].startMs
+            prevHit.hasTimer && !nextHit.hasTimer -> out[i].endMs
+            !prevHit.hasTimer && nextHit.hasTimer -> out[i + 1].startMs
+            else -> (out[i].endMs + out[i + 1].startMs) / 2L
+        }
+        val minBound = out[i].startMs + 5_000L
+        val maxBound = max(minBound, out[i + 1].endMs - 5_000L)
+        val bound = rawBound.coerceIn(minBound, maxBound)
+        out[i] = out[i].copy(endMs = bound)
+        out[i + 1] = out[i + 1].copy(startMs = bound)
+    }
+
+    // Disambiguate Suno pair versions (same title -> "(v1)", "(v2)", ...) so songs never collide
+    val counts = HashMap<String, Int>()
+    for (h in out) {
+        val key = h.title.trim().lowercase()
+        if (key.isNotBlank() && !key.startsWith("track ")) {
+            counts[key] = (counts[key] ?: 0) + 1
+        }
+    }
+    val seen = HashMap<String, Int>()
+    for (i in out.indices) {
+        val key = out[i].title.trim().lowercase()
+        if ((counts[key] ?: 0) > 1) {
+            val n = (seen[key] ?: 0) + 1
+            seen[key] = n
+            out[i] = out[i].copy(title = "${out[i].title.trim()} (v$n)")
+        }
+    }
+    return out
+}
+
 object VideoTrackDetector {
     private val VIDEO_EXTS = setOf("mp4", "m4v", "mov", "mkv", "webm", "avi", "3gp", "ts", "mts", "m2ts")
 
@@ -228,14 +310,7 @@ object VideoTrackDetector {
             val cachePrefix = "vsplit_${System.currentTimeMillis()}"
             var covCounter = 0
 
-            data class ProbeHit(
-                val hint: VideoTrackHint,
-                val hasTimer: Boolean,
-                val exactStart: Long,
-                val exactEnd: Long,
-            )
-
-            suspend fun inspectFrameAt(targetMs: Long, segIdx: Int): ProbeHit? {
+            suspend fun inspectFrameAt(targetMs: Long, segIdx: Int): TrackProbeHit? {
                 val frame = fetchSampleFrame(mmr, targetMs, 720, 1280, exact = true)
                     ?: fetchSampleFrame(mmr, targetMs, 720, 1280, exact = false)
                     ?: return null
@@ -256,16 +331,18 @@ object VideoTrackDetector {
                         }
                     }
                     val parsed = parseSunoPlayerOcr(boxes, stripH)
-                    val validTimer = parsed.elapsedMs != null && parsed.totalMs != null &&
-                        parsed.totalMs in 15_000L..900_000L &&
-                        parsed.elapsedMs <= parsed.totalMs + 2000L
-                    val exactStart = if (validTimer) {
-                        (targetMs - (parsed.elapsedMs ?: 0L)).coerceIn(0L, max(0L, durationMs - 10_000L))
+                    val elapsed = parsed.elapsedMs
+                    val total = parsed.totalMs
+                    val validTimer = elapsed != null && total != null &&
+                        total in 15_000L..900_000L &&
+                        elapsed <= total + 2000L
+                    val exactStart = if (validTimer && elapsed != null) {
+                        (targetMs - elapsed).coerceIn(0L, max(0L, durationMs - 10_000L))
                     } else {
                         targetMs
                     }
-                    val exactEnd = if (validTimer) {
-                        (exactStart + (parsed.totalMs ?: 180_000L)).coerceIn(exactStart + 10_000L, durationMs)
+                    val exactEnd = if (validTimer && total != null) {
+                        (exactStart + total).coerceIn(exactStart + 10_000L, durationMs)
                     } else {
                         min(durationMs, targetMs + 180_000L)
                     }
@@ -278,86 +355,80 @@ object VideoTrackDetector {
                         artist = parsed.artist,
                         coverFile = coverFile,
                     )
-                    return ProbeHit(hint = hint, hasTimer = validTimer, exactStart = exactStart, exactEnd = exactEnd)
+                    return TrackProbeHit(
+                        hint = hint,
+                        probeMs = targetMs,
+                        hasTimer = validTimer,
+                        totalMs = total,
+                    )
                 } finally {
                     frame.recycle()
                 }
             }
 
-            val rawHints = mutableListOf<VideoTrackHint>()
+            val rawProbes = mutableListOf<TrackProbeHit>()
             var t = min(6_000L, durationMs / 4L)
             var probes = 0
             while (t < durationMs - 3_000L && probes < 120) {
                 probes += 1
-                val hit = inspectFrameAt(t, rawHints.size)
+                val hit = inspectFrameAt(t, rawProbes.size)
                 if (hit == null) {
                     t += 15_000L
                     continue
                 }
-                rawHints.add(hit.hint)
+                rawProbes.add(hit)
                 t = if (hit.hasTimer) {
-                    max(t + 12_000L, hit.exactEnd + 4_500L)
+                    max(t + 12_000L, hit.hint.endMs + 4_500L)
                 } else {
                     t + 20_000L
                 }
             }
 
-            // Merge consecutive segments with the same OCR title (e.g. pause/scroll/replay)
-            val merged = mutableListOf<VideoTrackHint>()
-            for (h in rawHints) {
-                val prev = merged.lastOrNull()
-                val sameTitle = prev != null &&
-                    !h.title.startsWith("Track ") &&
-                    prev.title.equals(h.title, ignoreCase = true)
-                if (sameTitle && prev != null) {
-                    merged[merged.lastIndex] = prev.copy(
-                        startMs = min(prev.startMs, h.startMs),
-                        endMs = max(prev.endMs, h.endMs),
+            // Dedup only same playback instance (preserving Suno pairs with identical title!)
+            val deduped = mutableListOf<TrackProbeHit>()
+            for (h in rawProbes) {
+                val prev = deduped.lastOrNull()
+                if (prev != null && isSamePlaybackInstance(prev, h)) {
+                    deduped[deduped.lastIndex] = prev.copy(
+                        hint = prev.hint.copy(
+                            startMs = if (prev.hasTimer && h.hasTimer) min(prev.hint.startMs, h.hint.startMs) else prev.hint.startMs,
+                            endMs = max(prev.hint.endMs, h.hint.endMs),
+                        ),
                     )
-                    h.coverFile?.delete()
+                    h.hint.coverFile?.delete()
                 } else {
-                    merged.add(h)
+                    deduped.add(h)
                 }
             }
 
-            // Gap recovery: walk any >25s uncovered gap between tracks so no song is skipped
-            val withRecovered = mutableListOf<VideoTrackHint>()
-            for (i in merged.indices) {
-                val cur = merged[i]
+            // Gap recovery: walk any >25s uncovered gap between tracks (including Suno pair v2!)
+            val withRecovered = mutableListOf<TrackProbeHit>()
+            for (i in deduped.indices) {
+                val cur = deduped[i]
                 var prev = withRecovered.lastOrNull()
                 var guard = 0
-                while (prev != null && cur.startMs - prev.endMs > 25_000L && guard < 12) {
+                while (prev != null && cur.hint.startMs - prev.hint.endMs > 25_000L && guard < 12) {
                     guard += 1
-                    val probeT = min(cur.startMs - 8_000L, prev.endMs + 12_000L)
+                    val probeT = min(cur.hint.startMs - 8_000L, prev.hint.endMs + 10_000L)
                     val extraHit = inspectFrameAt(probeT, withRecovered.size)
-                    val extra = extraHit?.hint
-                    if (extra != null &&
-                        !extra.title.equals(prev.title, ignoreCase = true) &&
-                        !extra.title.equals(cur.title, ignoreCase = true)
+                    if (extraHit != null &&
+                        !isSamePlaybackInstance(prev, extraHit) &&
+                        !isSamePlaybackInstance(cur, extraHit)
                     ) {
-                        withRecovered.add(extra)
-                        prev = extra
+                        withRecovered.add(extraHit)
+                        prev = extraHit
                     } else {
-                        extra?.coverFile?.delete()
+                        extraHit?.hint?.coverFile?.delete()
                         break
                     }
                 }
                 withRecovered.add(cur)
             }
 
-            if (withRecovered.isNotEmpty()) {
-                withRecovered[0] = withRecovered[0].copy(startMs = 0L)
-                withRecovered[withRecovered.lastIndex] = withRecovered.last().copy(endMs = durationMs)
-                for (i in 0 until withRecovered.size - 1) {
-                    val midBound = ((withRecovered[i].endMs + withRecovered[i + 1].startMs) / 2L)
-                        .coerceIn(withRecovered[i].startMs + 5_000L, withRecovered[i + 1].endMs - 5_000L)
-                    withRecovered[i] = withRecovered[i].copy(endMs = midBound)
-                    withRecovered[i + 1] = withRecovered[i + 1].copy(startMs = midBound)
-                }
-            }
-            ActivityMonitor.logEvent("OCR detected ${withRecovered.size} track(s) in $probes frame probes", pct = 14, stage = "optimizing")
-            Log.i("VideoTrackDetector", "Jump-scan ($probes probes) returning ${withRecovered.size} OCR track hint(s): ${withRecovered.joinToString { "${it.title} (${it.startMs}..${it.endMs})" }}")
-            withRecovered
+            val finalHints = finalizeTrackHints(withRecovered, durationMs)
+            ActivityMonitor.logEvent("OCR detected ${finalHints.size} track(s) in $probes frame probes", pct = 14, stage = "optimizing")
+            Log.i("VideoTrackDetector", "Jump-scan ($probes probes) returning ${finalHints.size} OCR track hint(s): ${finalHints.joinToString { "${it.title} (${it.startMs}..${it.endMs})" }}")
+            finalHints
         } catch (exc: Exception) {
             Log.w("VideoTrackDetector", "Video track detection failed, falling back to audio cuts", exc)
             emptyList()

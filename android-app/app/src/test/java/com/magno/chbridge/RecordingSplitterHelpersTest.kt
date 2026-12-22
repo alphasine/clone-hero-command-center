@@ -101,4 +101,28 @@ class RecordingSplitterHelpersTest {
         assertEquals(42_000L, parsedMerged.elapsedMs)
         assertEquals(153_000L, parsedMerged.totalMs)
     }
+
+    @Test
+    fun finalizeTrackHintsKeepsSunoPairsSeparateAndNumbersVersions() {
+        val probes = listOf(
+            // Suno Pair Version 1 probed twice (same take, same startMs ~0) -> should merge
+            TrackProbeHit(VideoTrackHint(0L, 225_000L, "Grand Curtain Call", "Alphasine"), probeMs = 6_000L, hasTimer = true, totalMs = 225_000L),
+            TrackProbeHit(VideoTrackHint(1_000L, 226_000L, "Grand Curtain Call", "Alphasine"), probeMs = 90_000L, hasTimer = true, totalMs = 225_000L),
+            // Suno Pair Version 2 (exact same title & cover, but clock reset so startMs = 226_000L) -> MUST stay separate!
+            TrackProbeHit(VideoTrackHint(226_000L, 456_000L, "Grand Curtain Call", "Alphasine"), probeMs = 231_000L, hasTimer = true, totalMs = 230_000L),
+            // Early-skipped song: next track started at 400_000L before v2's 456_000L finished
+            TrackProbeHit(VideoTrackHint(400_000L, 610_000L, "Crown of Harmonics", "Alphasine"), probeMs = 460_000L, hasTimer = true, totalMs = 210_000L),
+        )
+        val out = finalizeTrackHints(probes, durationMs = 610_000L)
+        assertEquals(3, out.size)
+        assertEquals("Grand Curtain Call (v1)", out[0].title)
+        assertEquals(0L, out[0].startMs)
+        assertEquals(226_000L, out[0].endMs)
+        assertEquals("Grand Curtain Call (v2)", out[1].title)
+        assertEquals(226_000L, out[1].startMs)
+        assertEquals(400_000L, out[1].endMs)
+        assertEquals("Crown of Harmonics", out[2].title)
+        assertEquals(400_000L, out[2].startMs)
+        assertEquals(610_000L, out[2].endMs)
+    }
 }
