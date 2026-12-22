@@ -75,16 +75,16 @@ data class SunoSongRow(
 )
 
 data class ChartStyleControls(
-    val preset: String = "standard", // tight | standard | wild
-    val recipeId: String = "classic",
+    val preset: String = "tight",    // tight | standard | wild (tight = best audio/beat lock)
+    val recipeId: String = "hybrid_flow",
     val nps: Float? = null,          // null = auto, else 1.0..12.0 (step 0.5)
-    val chords: Int? = null,         // null = auto, else 0..6
-    val hopos: Int? = null,
-    val taps: Int? = null,
-    val movement: Int? = null,
-    val guidanceScale: Float? = null, // null = auto, else 1.0..8.0 (step 0.5)
-    val forceSolo: Boolean = false,
-    val cascadeHopo: Boolean = false,
+    val chords: Int? = 2,            // null = auto, else 0..6
+    val hopos: Int? = 5,
+    val taps: Int? = 2,
+    val movement: Int? = 4,
+    val guidanceScale: Float? = 2.5f, // calibrated to Fretformer 3 DEFAULT_GUIDANCE_SCALE=2.0
+    val forceSolo: Boolean = true,
+    val cascadeHopo: Boolean = true,
     val audioEnhance: Boolean = true,
     val randomSeed: Boolean = true,
     val fixedSeed: String = "",
@@ -149,47 +149,47 @@ data class ChartRecipe(
 
 val CHART_RECIPES = listOf(
     ChartRecipe(
-        id = "classic",
-        label = "Classic GH",
-        shortLabel = "Classic GH",
-        tagline = "Balanced strums, chords & hammer-ons.",
-        applyTo = { c ->
-            c.copy(recipeId = "classic", preset = "standard", chords = null, hopos = null, taps = null, movement = null, forceSolo = false, cascadeHopo = false)
-        },
-    ),
-    ChartRecipe(
         id = "hybrid_flow",
         label = "Hybrid Flow",
         shortLabel = "Hybrid",
-        tagline = "Punchy chords on downbeats + auto-promoted progressive HOPO runs on riffs & solos.",
+        tagline = "Recommended default: tight beat lock + punchy chords + auto-promoted HOPO runs.",
         applyTo = { c ->
             c.copy(
                 recipeId = "hybrid_flow",
-                preset = "wild",
+                preset = "tight",
                 chords = 2,
                 hopos = 5,
-                taps = 3,
+                taps = 2,
                 movement = 4,
-                guidanceScale = 4.5f,
+                guidanceScale = 2.5f,
                 forceSolo = true,
                 cascadeHopo = true,
             )
         },
     ),
     ChartRecipe(
+        id = "classic",
+        label = "Classic GH",
+        shortLabel = "Classic GH",
+        tagline = "Tight, balanced strums, chords & hammer-ons locked to the audio.",
+        applyTo = { c ->
+            c.copy(recipeId = "classic", preset = "tight", chords = null, hopos = null, taps = null, movement = null, guidanceScale = 2.0f, forceSolo = false, cascadeHopo = false)
+        },
+    ),
+    ChartRecipe(
         id = "rainfall",
         label = "Rainfall HOPO",
         shortLabel = "Rainfall",
-        tagline = "Smooth cascading diagonal HOPOs — zero awkward same-fret double HOPOs.",
+        tagline = "Tight beat-locked diagonal HOPO waterfalls — zero random notes or double same-fret HOPOs.",
         applyTo = { c ->
             c.copy(
                 recipeId = "rainfall",
-                preset = "wild",
+                preset = "tight",
                 chords = 0,
                 hopos = 6,
                 taps = 1,
-                movement = 6,
-                guidanceScale = 5.5f,
+                movement = 5,
+                guidanceScale = 2.5f,
                 forceSolo = true,
                 cascadeHopo = true,
             )
@@ -199,17 +199,18 @@ val CHART_RECIPES = listOf(
         id = "hopo_solo",
         label = "HOPO Solo",
         shortLabel = "HOPO Solo",
-        tagline = "Progressive white-core hammer-on runs & climbing leads — almost no chords.",
+        tagline = "Tight, accurate progressive hammer-on runs locked to the real melody.",
         applyTo = { c ->
             c.copy(
                 recipeId = "hopo_solo",
-                preset = "wild",
+                preset = "tight",
                 chords = 0,
                 hopos = 6,
                 taps = 2,
-                movement = 5,
-                guidanceScale = 5.0f,
+                movement = 4,
+                guidanceScale = 2.5f,
                 forceSolo = true,
+                cascadeHopo = true,
             )
         },
     ),
@@ -217,17 +218,18 @@ val CHART_RECIPES = listOf(
         id = "tap_shred",
         label = "Tap Shred",
         shortLabel = "Tap Shred",
-        tagline = "Glowing two-hand tap arpeggios & wide high-energy solos.",
+        tagline = "On-beat two-hand tap arpeggios & melodic solos without CFG drift.",
         applyTo = { c ->
             c.copy(
                 recipeId = "tap_shred",
-                preset = "wild",
+                preset = "standard",
                 chords = 0,
                 hopos = 4,
                 taps = 6,
-                movement = 5,
-                guidanceScale = 5.5f,
+                movement = 4,
+                guidanceScale = 2.5f,
                 forceSolo = true,
+                cascadeHopo = true,
             )
         },
     ),
@@ -235,27 +237,27 @@ val CHART_RECIPES = listOf(
         id = "shred",
         label = "Shred",
         shortLabel = "Shred",
-        tagline = "Fast hammer-ons, taps & wide solos.",
+        tagline = "Fast hammer-ons, taps & wide solos locked to the track.",
         applyTo = { c ->
-            c.copy(recipeId = "shred", preset = "wild", chords = null, hopos = 5, taps = 4, movement = 4, guidanceScale = 4.5f, forceSolo = true)
+            c.copy(recipeId = "shred", preset = "standard", chords = null, hopos = 5, taps = 4, movement = 4, guidanceScale = 2.5f, forceSolo = true, cascadeHopo = true)
         },
     ),
     ChartRecipe(
         id = "rhythm",
         label = "Heavy",
         shortLabel = "Rhythm",
-        tagline = "Punchy power chords, driving rhythm.",
+        tagline = "Punchy power chords locked tightly to rhythm hits.",
         applyTo = { c ->
-            c.copy(recipeId = "rhythm", preset = "tight", chords = 5, hopos = 1, taps = 0, movement = 2, forceSolo = false)
+            c.copy(recipeId = "rhythm", preset = "tight", chords = 5, hopos = 1, taps = 0, movement = 2, guidanceScale = 2.0f, forceSolo = false, cascadeHopo = false)
         },
     ),
     ChartRecipe(
         id = "chill",
         label = "Chill",
         shortLabel = "Chill",
-        tagline = "Relaxed flow, simpler hand movement.",
+        tagline = "Relaxed, super-accurate sight-read with clean sustains.",
         applyTo = { c ->
-            c.copy(recipeId = "chill", preset = "tight", chords = 1, hopos = 2, taps = 0, movement = 1, forceSolo = false)
+            c.copy(recipeId = "chill", preset = "tight", chords = 1, hopos = 2, taps = 0, movement = 1, guidanceScale = 2.0f, forceSolo = false, cascadeHopo = false)
         },
     ),
     ChartRecipe(
