@@ -55,7 +55,7 @@ SESSIONS_DIR = UPLOAD_CACHE_DIR / "sessions"
 BRIDGE_STATUS_URL = os.environ.get("CH_BRIDGE_URL", "http://127.0.0.1:18770/status")
 UI_HTML_PATH = Path(__file__).parent / "mobile_ui.html"
 
-MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB for long screen recordings
 MAX_UNZIPPED_BYTES = 500 * 1024 * 1024
 ALLOWED_MEDIA_EXTS = {
     ".mp3", ".wav", ".m4a", ".ogg", ".opus", ".flac", ".aac", ".wma", ".aiff", ".aif", ".alac",
@@ -1300,7 +1300,7 @@ async def api_chart(
                         break
                     written += len(chunk)
                     if written > MAX_UPLOAD_BYTES:
-                        raise HTTPException(status_code=413, detail="Upload too large (max 500 MB)")
+                        raise HTTPException(status_code=413, detail="Upload too large (max 2 GB)")
                     out.write(chunk)
         except Exception:
             saved.unlink(missing_ok=True)

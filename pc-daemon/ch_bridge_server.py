@@ -1713,7 +1713,7 @@ def fetch_peer_bundle(peer_url: str) -> Optional[bytes]:
 # --- HTTP Handler ---
 # --- Suno2CH reverse proxy: /suno/<path> -> http://127.0.0.1:18771/<path> ---
 SUNO2CH_UPSTREAM = ("127.0.0.1", 18771)
-SUNO_PROXY_MAX_BODY = 500 * 1024 * 1024
+SUNO_PROXY_MAX_BODY = 2 * 1024 * 1024 * 1024  # 2 GB for long screen recordings
 _HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
                 "transfer-encoding", "upgrade", "host", "content-length"}
 
@@ -1773,7 +1773,7 @@ def proxy_suno(handler, method: str) -> None:
         handler._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
         return
     if length > SUNO_PROXY_MAX_BODY:
-        handler._send_json(413, {"ok": False, "error": "Upload too large (max 120 MB)"})
+        handler._send_json(413, {"ok": False, "error": "Upload too large (max 2 GB)"})
         return
     if chunked:
         # OkHttp streams multipart file uploads with Transfer-Encoding: chunked (no
@@ -1782,25 +1782,40 @@ def proxy_suno(handler, method: str) -> None:
             body = _read_chunked_body(handler.rfile, SUNO_PROXY_MAX_BODY)
         except ValueError as exc:
             if str(exc) == "too_large":
-                handler._send_json(413, {"ok": False, "error": "Upload too large (max 120 MB)"})
+                handler._send_json(413, {"ok": False, "error": "Upload too large (max 2 GB)"})
             else:
                 handler._send_json(400, {"ok": False, "error": "Malformed chunked upload: " + str(exc)})
             return
         if not body:
             body = None
     else:
-        body = handler.rfile.read(length) if length > 0 else None
+        body = None
     headers = {k: v for k, v in handler.headers.items() if k.lower() not in _HOP_HEADERS}
     tok = get_bridge_token()
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     if body is not None:
         headers["Content-Length"] = str(len(body))
+    elif not chunked and length > 0:
+        headers["Content-Length"] = str(length)
     upstream_timeout = 900 if method in ("POST", "PUT") else 30
     conn = http.client.HTTPConnection(*SUNO2CH_UPSTREAM, timeout=upstream_timeout)
     headers_sent = False
     try:
-        conn.request(method, upstream_path, body=body, headers=headers)
+        if not chunked and length > 0:
+            conn.putrequest(method, upstream_path)
+            for hk, hv in headers.items():
+                conn.putheader(hk, hv)
+            conn.endheaders()
+            rem = length
+            while rem > 0:
+                chunk = handler.rfile.read(min(262144, rem))
+                if not chunk:
+                    raise EOFError("Client closed connection mid-upload")
+                conn.send(chunk)
+                rem -= len(chunk)
+        else:
+            conn.request(method, upstream_path, body=body, headers=headers)
         resp = conn.getresponse()
         handler.send_response(resp.status)
         for k, v in resp.getheaders():
