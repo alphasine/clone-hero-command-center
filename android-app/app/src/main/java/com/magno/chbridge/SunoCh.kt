@@ -724,6 +724,7 @@ class SunoApi {
         mb.addFormDataPart("seed_mode", if (controls.randomSeed || controls.fixedSeed.isBlank()) "random" else "fixed")
         mb.addFormDataPart("seed", if (controls.randomSeed) "" else controls.fixedSeed.trim())
         mb.addFormDataPart("parts", controls.parts.joinToString(","))
+        mb.addFormDataPart("target", controls.target)
 
         try {
             client.newCall(Request.Builder().url("$base/api/chart").post(mb.build()).build()).execute().use { r ->
@@ -783,6 +784,7 @@ class SunoApi {
         mb.addFormDataPart("seed_mode", if (controls.randomSeed || controls.fixedSeed.isBlank()) "random" else "fixed")
         mb.addFormDataPart("seed", if (controls.randomSeed) "" else controls.fixedSeed.trim())
         mb.addFormDataPart("parts", controls.parts.joinToString(","))
+        mb.addFormDataPart("target", controls.target)
 
         try {
             client.newCall(Request.Builder().url("$base/api/batch").post(mb.build()).build()).execute().use { r ->
@@ -1335,6 +1337,104 @@ private object SunoLibraryCache {
     }
 }
 
+data class SunoJobUiState(
+    val jobId: String? = null,
+    val running: Boolean = false,
+    val pct: Int = 0,
+    val status: String? = null,
+    val isError: Boolean = false,
+    val syncBadges: String = "",
+    val lastSummary: JobResultSummary? = null,
+    val batchItemsProgress: List<BatchItemProgress> = emptyList(),
+)
+
+private object SunoJobPoller {
+    private val bgScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    var state by mutableStateOf(SunoJobUiState())
+        private set
+    private var activeJob: kotlinx.coroutines.Job? = null
+
+    fun setUploading(initialStatus: String) {
+        activeJob?.cancel()
+        state = SunoJobUiState(
+            running = true,
+            pct = 3,
+            status = initialStatus,
+            isError = false,
+        )
+    }
+
+    fun fail(msg: String) {
+        state = state.copy(running = false, isError = true, status = msg)
+        ActivityMonitor.finish(false, msg)
+    }
+
+    fun watch(
+        api: SunoApi,
+        base: String,
+        jobId: String,
+        initialStatus: String,
+        onDone: suspend () -> Unit = {},
+    ) {
+        activeJob?.cancel()
+        state = state.copy(
+            jobId = jobId,
+            running = true,
+            status = initialStatus,
+            isError = false,
+            syncBadges = "",
+            lastSummary = null,
+        )
+        activeJob = bgScope.launch {
+            try {
+                var consecutivePollErrors = 0
+                while (true) {
+                    delay(1500)
+                    val js = try {
+                        api.job(base, jobId).also { consecutivePollErrors = 0 }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (pollErr: Exception) {
+                        consecutivePollErrors += 1
+                        if (consecutivePollErrors >= 5) throw pollErr
+                        state = state.copy(status = "Reconnecting ($consecutivePollErrors/5)...")
+                        continue
+                    }
+                    ActivityMonitor.updateFromServerJob(js)
+                    state = state.copy(
+                        pct = js.pct,
+                        status = js.message,
+                        batchItemsProgress = if (js.batchItems.isNotEmpty()) js.batchItems else state.batchItemsProgress,
+                    )
+                    if (js.status == "done") {
+                        state = state.copy(
+                            running = false,
+                            pct = 100,
+                            isError = js.partial,
+                            syncBadges = js.sync,
+                            lastSummary = js.summary,
+                        )
+                        ActivityMonitor.finish(!js.partial, js.message)
+                        withContext(Dispatchers.Main) { onDone() }
+                        break
+                    }
+                    if (js.status == "error") {
+                        state = state.copy(running = false, isError = true)
+                        ActivityMonitor.finish(false, js.message)
+                        break
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "Job failed"
+                state = state.copy(running = false, isError = true, status = msg)
+                ActivityMonitor.finish(false, msg)
+            }
+        }
+    }
+}
+
 @Composable
 fun SunoChSection(
     desktopBridgeUrl: String,
@@ -1356,12 +1456,28 @@ fun SunoChSection(
     val pcLabel = if (useDesktop) "Desktop" else "MSI"
     val bridgeUrl = if (useDesktop) desktopBridgeUrl else msiBridgeUrl
     val base = remember(bridgeUrl) { api.sunoBase(bridgeUrl) }
-    var syncBadges by remember { mutableStateOf("") }
-
+    val jobUi = SunoJobPoller.state
+    var running by remember { mutableStateOf(jobUi.running) }
+    var pct by remember { mutableStateOf(jobUi.pct) }
+    var status by remember { mutableStateOf(jobUi.status) }
+    var isError by remember { mutableStateOf(jobUi.isError) }
+    var syncBadges by remember { mutableStateOf(jobUi.syncBadges) }
+    var lastSummary by remember { mutableStateOf(jobUi.lastSummary) }
+    var batchItemsProgress by remember { mutableStateOf(jobUi.batchItemsProgress) }
+    LaunchedEffect(jobUi) {
+        if (jobUi.running || jobUi.jobId != null) {
+            running = jobUi.running
+            pct = jobUi.pct
+            status = jobUi.status
+            isError = jobUi.isError
+            syncBadges = jobUi.syncBadges
+            lastSummary = jobUi.lastSummary
+            batchItemsProgress = jobUi.batchItemsProgress
+        }
+    }
     var studioCreateMode by remember { mutableStateOf("single") } // "single" | "batch" | "split"
     var batchFiles by remember { mutableStateOf<List<BatchDraftFile>>(emptyList()) }
     var batchLinksText by remember { mutableStateOf("") }
-    var batchItemsProgress by remember { mutableStateOf<List<BatchItemProgress>>(emptyList()) }
     var splitFileUri by remember { mutableStateOf<Uri?>(null) }
     var splitFileName by remember { mutableStateOf<String?>(null) }
     var splitTitle by remember { mutableStateOf("") }
@@ -1379,11 +1495,6 @@ fun SunoChSection(
     var modelsStatus by remember(base) { mutableStateOf(cachedSnap?.models ?: ModelsStatus()) }
     var installingPack by remember { mutableStateOf(false) }
 
-    var running by remember { mutableStateOf(false) }
-    var pct by remember { mutableStateOf(0) }
-    var status by remember { mutableStateOf<String?>(null) }
-    var isError by remember { mutableStateOf(false) }
-    var lastSummary by remember { mutableStateOf<JobResultSummary?>(null) }
     var serverInfo by remember(base) { mutableStateOf(cachedSnap?.serverInfo ?: "Checking $pcLabel...") }
     var serverOk by remember(base) { mutableStateOf(cachedSnap?.serverOk ?: false) }
     var songs by remember(base) { mutableStateOf(cachedSnap?.songs ?: emptyList()) }
@@ -1868,13 +1979,7 @@ fun SunoChSection(
                     contentColor = Color.White,
                     enabled = canSubmit,
                     onClick = {
-                        running = true
-                        isError = false
-                        pct = 3
-                        syncBadges = ""
-                        lastSummary = null
-                        batchItemsProgress = emptyList()
-                        status = "Uploading to $pcLabel..."
+                        SunoJobPoller.setUploading("Uploading to $pcLabel...")
                         ActivityMonitor.start(
                             kind = if (studioCreateMode == "batch") "Batch" else "Chart",
                             title = if (studioCreateMode == "batch") "${batchTotalCount} items" else (title.ifBlank { fileName ?: "Suno Link" }),
@@ -1888,51 +1993,17 @@ fun SunoChSection(
                                 } else {
                                     api.submit(base, context, fileUri, fileName, sunoUrl, title, artist, controls)
                                 }
-                                var consecutivePollErrors = 0
-                                while (true) {
-                                    delay(1500)
-                                    val js = try {
-                                        api.job(base, id).also { consecutivePollErrors = 0 }
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (pollErr: Exception) {
-                                        consecutivePollErrors += 1
-                                        if (consecutivePollErrors >= 5) throw pollErr
-                                        status = "Reconnecting ($consecutivePollErrors/5)..."
-                                        continue
-                                    }
-                                    val st = js.status
-                                    pct = js.pct
-                                    status = js.message
-                                    ActivityMonitor.updateFromServerJob(js)
-                                    if (js.batchItems.isNotEmpty()) batchItemsProgress = js.batchItems
-                                    if (st == "done") {
-                                        pct = 100
-                                        isError = js.partial
-                                        fileUri = null
-                                        fileName = null
-                                        batchFiles = emptyList()
-                                        batchLinksText = ""
-                                        syncBadges = js.sync
-                                        lastSummary = js.summary
-                                        ActivityMonitor.finish(!js.partial, js.message)
-                                        break
-                                    }
-                                    if (st == "error") {
-                                        isError = true
-                                        ActivityMonitor.finish(false, js.message)
-                                        break
-                                    }
+                                fileUri = null
+                                fileName = null
+                                batchFiles = emptyList()
+                                batchLinksText = ""
+                                SunoJobPoller.watch(api, base, id, "Queued on $pcLabel...") {
+                                    refresh()
                                 }
-                                refresh()
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                isError = true
-                                status = e.message ?: "Failed"
-                                ActivityMonitor.finish(false, status ?: "Failed")
-                            } finally {
-                                running = false
+                                SunoJobPoller.fail(e.message ?: "Failed")
                             }
                         }
                     },
@@ -2264,60 +2335,14 @@ fun SunoChSection(
                 activeSplitSession = null
                 splitFileUri = null
                 splitFileName = null
-                running = true
-                isError = false
-                pct = 3
-                batchItemsProgress = emptyList()
-                status = "Queued $count sliced track(s)..."
                 ActivityMonitor.start(
                     kind = "Split Batch",
                     title = "$count sliced track(s)",
                     targetPc = pcLabel,
                     sourceDetail = sess.title,
                 )
-                scope.launch {
-                    try {
-                        var consecutivePollErrors = 0
-                        while (true) {
-                            delay(1500)
-                            val js = try {
-                                api.job(base, jid).also { consecutivePollErrors = 0 }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (pollErr: Exception) {
-                                consecutivePollErrors += 1
-                                if (consecutivePollErrors >= 5) throw pollErr
-                                status = "Reconnecting ($consecutivePollErrors/5)..."
-                                continue
-                            }
-                            pct = js.pct
-                            status = js.message
-                            ActivityMonitor.updateFromServerJob(js)
-                            if (js.batchItems.isNotEmpty()) batchItemsProgress = js.batchItems
-                            if (js.status == "done") {
-                                pct = 100
-                                isError = js.partial
-                                syncBadges = js.sync
-                                lastSummary = js.summary
-                                ActivityMonitor.finish(!js.partial, js.message)
-                                break
-                            }
-                            if (js.status == "error") {
-                                isError = true
-                                ActivityMonitor.finish(false, js.message)
-                                break
-                            }
-                        }
-                        refresh()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        isError = true
-                        status = e.message ?: "Batch failed"
-                        ActivityMonitor.finish(false, status ?: "Batch failed")
-                    } finally {
-                        running = false
-                    }
+                SunoJobPoller.watch(api, base, jid, "Queued $count sliced track(s)...") {
+                    refresh()
                 }
             },
         )

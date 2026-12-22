@@ -1301,6 +1301,7 @@ async def api_chart(
     seed_mode: str = Form(default="random"),
     seed: str = Form(default=""),
     parts: str = Form(default="guitar"),
+    target: str = Form(default="auto"),
 ) -> JSONResponse:
     density = density if density in ("auto", "chill", "balanced", "shred") else "auto"
     gen_options = _parse_gen_options({
@@ -1318,6 +1319,7 @@ async def api_chart(
         "seed_mode": seed_mode,
         "seed": seed,
         "parts": parts,
+        "target": target,
     })
     suno_url = suno_url.strip()
     title_o = title.strip() or None
@@ -1419,6 +1421,7 @@ async def api_batch(
     seed_mode: str = Form(default="random"),
     seed: str = Form(default=""),
     parts: str = Form(default="guitar"),
+    target: str = Form(default="auto"),
 ) -> JSONResponse:
     density = density if density in ("auto", "chill", "balanced", "shred") else "auto"
     gen_options = _parse_gen_options({
@@ -1426,7 +1429,7 @@ async def api_batch(
         "taps": taps, "movement": movement, "guidance_scale": guidance_scale,
         "force_solo": force_solo, "cascade_hopo": cascade_hopo,
         "audio_enhance": audio_enhance, "solos": solos,
-        "seed_mode": seed_mode, "seed": seed, "parts": parts,
+        "seed_mode": seed_mode, "seed": seed, "parts": parts, "target": target,
     })
     try:
         raw_urls = json.loads(urls_json or "[]")
