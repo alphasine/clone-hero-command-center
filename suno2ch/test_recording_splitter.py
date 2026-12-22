@@ -118,7 +118,7 @@ def test_analyze_slice_and_routes():
             assert data["ok"] is True
             sid = data["session_id"]
             assert len(data["segments"]) == 3
-            assert len(data["energy_bins"]) == 160
+            assert len(data["energy_bins"]) == recording_splitter.DEFAULT_ENERGY_BINS
 
             # 2. Stream seekable preview audio
             r_aud = client.get(f"/api/session/{sid}/audio")

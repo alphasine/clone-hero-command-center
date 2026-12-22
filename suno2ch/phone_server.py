@@ -376,10 +376,31 @@ def _summarize_sync(sync_dict: Optional[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _update_job(job_id: str, **kwargs: Any) -> None:
+    now = time.time()
     with _jobs_lock:
-        if job_id in _jobs:
-            _jobs[job_id].update(kwargs)
-            _jobs[job_id]["updated_at"] = time.time()
+        j = _jobs.get(job_id)
+        if j is None:
+            return
+        prev_msg = j.get("message")
+        j.update(kwargs)
+        j["updated_at"] = now
+        started = float(j.get("started_at") or j.get("created_at") or now)
+        if j.get("status") == "running" and "started_at" not in j:
+            j["started_at"] = now
+            started = now
+        elapsed = max(0.0, now - started)
+        j["elapsed_sec"] = int(elapsed)
+        pct = int(j.get("pct") or 0)
+        if j.get("status") == "running" and 5 <= pct < 100 and elapsed >= 1.5:
+            j["eta_sec"] = max(1, int((elapsed / pct) * (100 - pct)))
+        elif j.get("status") in ("done", "error"):
+            j["eta_sec"] = 0
+        new_msg = j.get("message")
+        if new_msg and new_msg != prev_msg:
+            ev = j.setdefault("events", [])
+            ev.append({"t": time.strftime("%H:%M:%S"), "msg": str(new_msg)[:140], "pct": pct})
+            if len(ev) > 25:
+                del ev[:-25]
 
 
 def _detect_available_parts(chart_p: Path) -> list[str]:
@@ -489,6 +510,8 @@ def _create_job(initial_msg: str = "Queued...") -> str:
         _jobs[job_id] = {
             "job_id": job_id, "status": "queued", "stage": "queued", "pct": 0,
             "message": initial_msg, "created_at": time.time(), "updated_at": time.time(),
+            "elapsed_sec": 0, "eta_sec": None,
+            "events": [{"t": time.strftime("%H:%M:%S"), "msg": initial_msg, "pct": 0}],
             "result": None, "error": None,
         }
     return job_id

@@ -17,7 +17,7 @@ from typing import Any
 
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-DEFAULT_ENERGY_BINS = 160
+DEFAULT_ENERGY_BINS = 320
 MIN_SEGMENT_MS = 12_000
 
 
@@ -77,19 +77,23 @@ def _compute_energy_and_cuts(
         return duration_ms, [0.0] * num_bins, [{"start_ms": 0, "end_ms": duration_ms, "title": "Track 1", "include": True}]
 
     sorted_rms = sorted(frame_rms)
+    p10 = sorted_rms[min(len(sorted_rms) - 1, int(len(sorted_rms) * 0.10))]
     p95 = sorted_rms[min(len(sorted_rms) - 1, int(len(sorted_rms) * 0.95))]
     non_zero = [v for v in sorted_rms if v > 0.0]
     med = non_zero[len(non_zero) // 2] if non_zero else 0.0
-    norm_ref = max(1.0, p95)
+    floor = p10 * 0.85
+    span = max(1.0, p95 - floor)
 
-    # 2. Downsample into num_bins normalized [0.0..1.0] energy bars for UI waveform
+    # 2. Downsample into num_bins high-contrast normalized [0.0..1.0] energy bars
     bins: list[float] = []
     n_frames = len(frame_rms)
     for b in range(num_bins):
         i0 = int(b * n_frames / num_bins)
         i1 = max(i0 + 1, int((b + 1) * n_frames / num_bins))
-        peak = max(frame_rms[i0:min(n_frames, i1)])
-        bins.append(round(min(1.0, peak / norm_ref), 3))
+        win = frame_rms[i0:min(n_frames, i1)]
+        avg_val = sum(win) / len(win)
+        scaled = max(0.0, min(1.0, (avg_val - floor) / span))
+        bins.append(round(scaled ** 1.35, 3))
 
     # 3. Detect silence gaps between songs
     silence_thresh = max(40.0, min(med * 0.22, p95 * 0.10))

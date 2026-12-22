@@ -263,6 +263,7 @@ fun CloneHeroBridgeScreen() {
     var audioInput by remember { mutableStateOf("-7") }
     var videoInput by remember { mutableStateOf("0") }
     var settingsOpen by remember { mutableStateOf(false) }
+    var activityOpen by remember { mutableStateOf(false) }
     var adbPairOpen by remember { mutableStateOf(false) }
     var pairIpPort by remember { mutableStateOf("") }
     var pairCode by remember { mutableStateOf("") }
@@ -479,6 +480,30 @@ fun CloneHeroBridgeScreen() {
                         color = ChColors.Muted,
                         maxLines = 1,
                     )
+                }
+                val actSnap = ActivityMonitor.current
+                Surface(
+                    color = if (actSnap.active) ChColors.Cyan.copy(alpha = 0.20f) else ChColors.SurfaceHigh,
+                    border = BorderStroke(1.dp, if (actSnap.active) ChColors.Cyan else ChColors.BorderSoft),
+                    shape = CircleShape,
+                    onClick = { activityOpen = true },
+                    modifier = Modifier.height(38.dp),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = if (actSnap.active) 9.dp else 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Visibility,
+                            contentDescription = "God-Eye Activity",
+                            tint = if (actSnap.active) ChColors.Cyan else ChColors.Text,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        if (actSnap.active) {
+                            Text("${actSnap.pct}%", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.Cyan)
+                        }
+                    }
                 }
                 Surface(
                     color = ChColors.SurfaceHigh,
@@ -1243,6 +1268,10 @@ fun CloneHeroBridgeScreen() {
     }
 
     // Smart 1-Tap Wireless ADB Pairing & Auto-Reconnect Dialog
+    if (activityOpen) {
+        GodEyeActivityDialog(onDismiss = { activityOpen = false })
+    }
+
     if (syncConfirmRunningOpen) {
         val runningNames = buildList {
             if (desktopStatus.cloneHeroRunning) add("Desktop")

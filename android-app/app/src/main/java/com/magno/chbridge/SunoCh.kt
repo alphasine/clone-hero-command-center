@@ -50,6 +50,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import okio.buffer
 import okio.source
 import org.json.JSONArray
 import org.json.JSONObject
@@ -329,6 +330,9 @@ data class JobState(
     val syncState: String = "",
     val partial: Boolean = false,
     val batchItems: List<BatchItemProgress> = emptyList(),
+    val elapsedSec: Int = 0,
+    val etaSec: Int? = null,
+    val events: List<ActivityLogEvent> = emptyList(),
 )
 
 // Parsed chart models for ChartPreviewDialog
@@ -415,6 +419,33 @@ class SunoApi {
 
     fun sessionAudioUrl(base: String, sessionId: String): String =
         "$base/api/session/$sessionId/audio"
+
+    private fun countingBody(delegate: RequestBody): RequestBody = object : RequestBody() {
+        override fun contentType() = delegate.contentType()
+        override fun contentLength() = delegate.contentLength()
+        override fun writeTo(sink: BufferedSink) {
+            val total = runCatching { contentLength() }.getOrDefault(-1L)
+            val startNs = System.nanoTime()
+            var written = 0L
+            var lastUiMs = 0L
+            val forwarding = object : okio.ForwardingSink(sink) {
+                override fun write(source: okio.Buffer, byteCount: Long) {
+                    super.write(source, byteCount)
+                    written += byteCount
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastUiMs >= 250L || (total > 0L && written >= total)) {
+                        lastUiMs = nowMs
+                        val sec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                        val mbps = (written / (1024.0 * 1024.0)) / sec
+                        ActivityMonitor.updateUploadProgress(written, total, mbps)
+                    }
+                }
+            }
+            val buffered = forwarding.buffer()
+            delegate.writeTo(buffered)
+            buffered.flush()
+        }
+    }
 
     private fun uriRequestBody(context: Context, uri: Uri): RequestBody {
         val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
@@ -638,8 +669,17 @@ class SunoApi {
             val origName = fileName ?: "suno_song.mp3"
             val prep = prepareMediaForUpload(context, fileUri, origName, alwaysStripVideo = false)
             tempPrepared = prep
-            val body = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, fileUri)
-            mb.addFormDataPart("file", prep.fileName, body)
+            if (prep.originalBytes > 0L) {
+                val origTxt = "$origName (${formatBytesShort(prep.originalBytes)})"
+                if (prep.tempFile != null && prep.preparedBytes > 0L && prep.originalBytes > prep.preparedBytes) {
+                    val savedPct = (((prep.originalBytes - prep.preparedBytes) * 100L) / prep.originalBytes).toInt()
+                    ActivityMonitor.updateOptimization(origTxt, "${prep.fileName} (${formatBytesShort(prep.preparedBytes)} · ${savedPct}% smaller)")
+                } else {
+                    ActivityMonitor.updateOptimization(origTxt, "")
+                }
+            }
+            val rawBody = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, fileUri)
+            mb.addFormDataPart("file", prep.fileName, countingBody(rawBody))
         }
         mb.addFormDataPart("suno_url", sunoUrl.trim())
         mb.addFormDataPart("title", title.trim())
@@ -688,8 +728,8 @@ class SunoApi {
         for (f in files) {
             val prep = prepareMediaForUpload(context, f.uri, f.fileName, alwaysStripVideo = true)
             prep.tempFile?.let { tempFiles.add(it) }
-            val body = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, f.uri)
-            mb.addFormDataPart("files", prep.fileName, body)
+            val rawBody = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, f.uri)
+            mb.addFormDataPart("files", prep.fileName, countingBody(rawBody))
             itemsMeta.put(JSONObject().put("title", f.title.trim()).put("artist", artist.trim()))
         }
         val urlsArr = JSONArray()
@@ -742,8 +782,17 @@ class SunoApi {
     ): RecordingSessionInfo = withContext(Dispatchers.IO) {
         val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
         val prep = prepareMediaForUpload(context, fileUri, fileName, alwaysStripVideo = true)
-        val body = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, fileUri)
-        mb.addFormDataPart("file", prep.fileName, body)
+        if (prep.originalBytes > 0L) {
+            val origTxt = "$fileName (${formatBytesShort(prep.originalBytes)})"
+            if (prep.tempFile != null && prep.preparedBytes > 0L && prep.originalBytes > prep.preparedBytes) {
+                val savedPct = (((prep.originalBytes - prep.preparedBytes) * 100L) / prep.originalBytes).toInt()
+                ActivityMonitor.updateOptimization(origTxt, "${prep.fileName} (${formatBytesShort(prep.preparedBytes)} · ${savedPct}% smaller)")
+            } else {
+                ActivityMonitor.updateOptimization(origTxt, "")
+            }
+        }
+        val rawBody = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, fileUri)
+        mb.addFormDataPart("file", prep.fileName, countingBody(rawBody))
         mb.addFormDataPart("title", title.trim())
         try {
             client.newCall(Request.Builder().url("$base/api/session/analyze").post(mb.build()).build()).execute().use { r ->
@@ -941,6 +990,18 @@ class SunoApi {
                     )
                 }
             } else emptyList()
+            val evArr = j.optJSONArray("events")
+            val evList = if (evArr != null) {
+                (0 until evArr.length()).mapNotNull { ei ->
+                    val eo = evArr.optJSONObject(ei) ?: return@mapNotNull null
+                    ActivityLogEvent(
+                        time = eo.optString("t", ""),
+                        message = eo.optString("msg", ""),
+                        pct = eo.optInt("pct", 0),
+                    )
+                }
+            } else emptyList()
+            val etaVal = if (j.has("eta_sec") && !j.isNull("eta_sec")) j.optInt("eta_sec") else null
             JobState(
                 status = j.optString("status"),
                 pct = j.optInt("pct"),
@@ -952,6 +1013,9 @@ class SunoApi {
                 syncState = j.optString("sync_state", ""),
                 partial = j.optBoolean("partial", false),
                 batchItems = bItems,
+                elapsedSec = j.optInt("elapsed_sec", 0),
+                etaSec = etaVal,
+                events = evList,
             )
         }
     }
@@ -1704,9 +1768,17 @@ fun SunoChSection(
                         isError = false
                         status = "Uploading & scanning waveform on $pcLabel..."
                         pct = 20
+                        ActivityMonitor.start(
+                            kind = "Split Set",
+                            title = splitTitle.ifBlank { splitFileName ?: "Recording" },
+                            targetPc = pcLabel,
+                            sourceDetail = splitFileName ?: "",
+                        )
                         scope.launch {
                             try {
                                 val sess = api.analyzeRecording(base, context, uri, splitFileName ?: "recording.mp4", splitTitle)
+                                ActivityMonitor.logEvent("Detected ${sess.initialSegments.size} track(s) in ${fmtRecordingTime(sess.durationMs)}", pct = 100, stage = "done")
+                                ActivityMonitor.finish(true, "Analyzed ${sess.initialSegments.size} track(s) — ready to slice")
                                 activeSplitSession = sess
                                 status = null
                             } catch (e: CancellationException) {
@@ -1714,6 +1786,7 @@ fun SunoChSection(
                             } catch (e: Exception) {
                                 isError = true
                                 status = e.message ?: "Could not analyze recording"
+                                ActivityMonitor.finish(false, status ?: "Analyze failed")
                             } finally {
                                 analyzingRecording = false
                             }
@@ -1744,6 +1817,12 @@ fun SunoChSection(
                         lastSummary = null
                         batchItemsProgress = emptyList()
                         status = "Uploading to $pcLabel..."
+                        ActivityMonitor.start(
+                            kind = if (studioCreateMode == "batch") "Batch" else "Chart",
+                            title = if (studioCreateMode == "batch") "${batchTotalCount} items" else (title.ifBlank { fileName ?: "Suno Link" }),
+                            targetPc = pcLabel,
+                            sourceDetail = fileName ?: sunoUrl.take(48),
+                        )
                         scope.launch {
                             try {
                                 val id = if (studioCreateMode == "batch") {
@@ -1767,6 +1846,7 @@ fun SunoChSection(
                                     val st = js.status
                                     pct = js.pct
                                     status = js.message
+                                    ActivityMonitor.updateFromServerJob(js)
                                     if (js.batchItems.isNotEmpty()) batchItemsProgress = js.batchItems
                                     if (st == "done") {
                                         pct = 100
@@ -1777,9 +1857,14 @@ fun SunoChSection(
                                         batchLinksText = ""
                                         syncBadges = js.sync
                                         lastSummary = js.summary
+                                        ActivityMonitor.finish(!js.partial, js.message)
                                         break
                                     }
-                                    if (st == "error") { isError = true; break }
+                                    if (st == "error") {
+                                        isError = true
+                                        ActivityMonitor.finish(false, js.message)
+                                        break
+                                    }
                                 }
                                 refresh()
                             } catch (e: CancellationException) {
@@ -1787,6 +1872,7 @@ fun SunoChSection(
                             } catch (e: Exception) {
                                 isError = true
                                 status = e.message ?: "Failed"
+                                ActivityMonitor.finish(false, status ?: "Failed")
                             } finally {
                                 running = false
                             }
@@ -2125,6 +2211,12 @@ fun SunoChSection(
                 pct = 3
                 batchItemsProgress = emptyList()
                 status = "Queued $count sliced track(s)..."
+                ActivityMonitor.start(
+                    kind = "Split Batch",
+                    title = "$count sliced track(s)",
+                    targetPc = pcLabel,
+                    sourceDetail = sess.title,
+                )
                 scope.launch {
                     try {
                         var consecutivePollErrors = 0
@@ -2142,15 +2234,21 @@ fun SunoChSection(
                             }
                             pct = js.pct
                             status = js.message
+                            ActivityMonitor.updateFromServerJob(js)
                             if (js.batchItems.isNotEmpty()) batchItemsProgress = js.batchItems
                             if (js.status == "done") {
                                 pct = 100
                                 isError = js.partial
                                 syncBadges = js.sync
                                 lastSummary = js.summary
+                                ActivityMonitor.finish(!js.partial, js.message)
                                 break
                             }
-                            if (js.status == "error") { isError = true; break }
+                            if (js.status == "error") {
+                                isError = true
+                                ActivityMonitor.finish(false, js.message)
+                                break
+                            }
                         }
                         refresh()
                     } catch (e: CancellationException) {
@@ -2158,6 +2256,7 @@ fun SunoChSection(
                     } catch (e: Exception) {
                         isError = true
                         status = e.message ?: "Batch failed"
+                        ActivityMonitor.finish(false, status ?: "Batch failed")
                     } finally {
                         running = false
                     }

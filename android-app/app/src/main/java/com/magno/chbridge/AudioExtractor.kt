@@ -16,6 +16,8 @@ data class PreparedMediaUpload(
     val tempFile: File?,
     val fileName: String,
     val mimeType: String,
+    val originalBytes: Long = -1L,
+    val preparedBytes: Long = -1L,
 )
 
 /**
@@ -34,16 +36,15 @@ fun prepareMediaForUpload(
     val lowerName = originalName.lowercase()
     val looksLikeVideo = mime.startsWith("video/") ||
         listOf(".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".3gp").any { lowerName.endsWith(it) }
-    if (!looksLikeVideo) {
-        return PreparedMediaUpload(tempFile = null, fileName = originalName, mimeType = mime)
-    }
-
     val sizeBytes = runCatching {
         context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
     }.getOrDefault(-1L)
+    if (!looksLikeVideo) {
+        return PreparedMediaUpload(tempFile = null, fileName = originalName, mimeType = mime, originalBytes = sizeBytes, preparedBytes = sizeBytes)
+    }
 
     if (!alwaysStripVideo && sizeBytes in 1L until VIDEO_STRIP_MIN_BYTES) {
-        return PreparedMediaUpload(tempFile = null, fileName = originalName, mimeType = mime)
+        return PreparedMediaUpload(tempFile = null, fileName = originalName, mimeType = mime, originalBytes = sizeBytes, preparedBytes = sizeBytes)
     }
 
     val outFile = File(context.cacheDir, "stripped_${System.currentTimeMillis()}.m4a")
@@ -114,6 +115,8 @@ fun prepareMediaForUpload(
                 tempFile = outFile,
                 fileName = "$baseStem.m4a",
                 mimeType = "audio/mp4",
+                originalBytes = sizeBytes,
+                preparedBytes = outFile.length(),
             )
         }
     } catch (e: Exception) {
@@ -123,5 +126,5 @@ fun prepareMediaForUpload(
         runCatching { extractor?.release() }
     }
     outFile.delete()
-    return PreparedMediaUpload(tempFile = null, fileName = originalName, mimeType = mime)
+    return PreparedMediaUpload(tempFile = null, fileName = originalName, mimeType = mime, originalBytes = sizeBytes, preparedBytes = sizeBytes)
 }

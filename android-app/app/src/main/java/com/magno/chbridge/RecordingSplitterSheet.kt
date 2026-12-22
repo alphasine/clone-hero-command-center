@@ -40,6 +40,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 private val CUT_MARKER_AMBER = Color(0xFFF59E0B)
 private val TRACK_BAND_EVEN = Color(0xFF151C2B)
@@ -63,6 +64,11 @@ fun RecordingSplitterDialog(
     var artist by remember(session.sessionId) { mutableStateOf(initialArtist) }
     var submitting by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var zoomFactor by remember { mutableIntStateOf(1) } // 1 | 2 | 4 | 8
+
+    // Manual time edit modal state: (segIdx, isStart, currentText)
+    var editTimeTarget by remember { mutableStateOf<Triple<Int, Boolean, String>?>(null) }
+    var editTimeError by remember { mutableStateOf<String?>(null) }
 
     var isPlaying by remember { mutableStateOf(false) }
     var durationMs by remember(session.sessionId) { mutableLongStateOf(max(1000L, session.durationMs)) }
@@ -134,7 +140,7 @@ fun RecordingSplitterDialog(
                 Modifier
                     .fillMaxSize()
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
                 // Header
                 Row(
@@ -153,7 +159,7 @@ fun RecordingSplitterDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            "${fmtRecordingTime(durationMs)} · ${segments.size} track(s) detected",
+                            "${fmtRecordingTimePrecise(durationMs)} · ${segments.size} track(s)",
                             fontSize = 11.sp,
                             color = ChColors.Muted,
                         )
@@ -166,12 +172,14 @@ fun RecordingSplitterDialog(
                     }
                 }
 
-                // Energy Waveform & Draggable Cut Timeline Card
+                // Zoomable Symmetric Energy Waveform & Draggable Cut Timeline Card
                 RecordingWaveformTimeline(
                     energyBins = session.energyBins,
                     segments = segments,
                     durationMs = durationMs,
                     playheadMs = playheadMs,
+                    zoomFactor = zoomFactor,
+                    onZoomChange = { zoomFactor = it },
                     onSeek = { targetMs ->
                         playheadMs.longValue = targetMs
                         player.seekTo(targetMs)
@@ -181,11 +189,11 @@ fun RecordingSplitterDialog(
                     },
                 )
 
-                // Transport + Cut Controls Row
+                // Transport + -5s/+5s + Cut Controls Row
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Button(
                         onClick = {
@@ -198,21 +206,31 @@ fun RecordingSplitterDialog(
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = ChColors.Green, contentColor = ChColors.GreenDark),
                         shape = RoundedCornerShape(11.dp),
-                        modifier = Modifier.size(42.dp),
+                        modifier = Modifier.size(40.dp),
                         contentPadding = PaddingValues(0.dp),
                     ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (isPlaying) "Pause" else "Play",
-                            modifier = Modifier.size(24.dp),
+                            modifier = Modifier.size(23.dp),
                         )
                     }
+                    SmallNudgePill("-5s") {
+                        val t = (playheadMs.longValue - 5000L).coerceAtLeast(0L)
+                        playheadMs.longValue = t
+                        player.seekTo(t)
+                    }
+                    SmallNudgePill("+5s") {
+                        val t = (playheadMs.longValue + 5000L).coerceAtMost(durationMs)
+                        playheadMs.longValue = t
+                        player.seekTo(t)
+                    }
                     Text(
-                        "${fmtRecordingTime(playheadMs.longValue)} / ${fmtRecordingTime(durationMs)}",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = ChColors.Text,
-                        modifier = Modifier.weight(1f),
+                        fmtRecordingTimePrecise(playheadMs.longValue),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ChColors.Cyan,
+                        modifier = Modifier.weight(1f).padding(start = 2.dp),
                         maxLines = 1,
                     )
                     Surface(
@@ -222,15 +240,15 @@ fun RecordingSplitterDialog(
                         onClick = {
                             segments = splitSegmentsAtMs(segments, playheadMs.longValue, durationMs)
                         },
-                        modifier = Modifier.height(38.dp),
+                        modifier = Modifier.height(36.dp),
                     ) {
                         Row(
-                            Modifier.padding(horizontal = 10.dp),
+                            Modifier.padding(horizontal = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(Icons.Rounded.ContentCut, contentDescription = "Split Here", tint = CUT_MARKER_AMBER, modifier = Modifier.size(15.dp))
-                            Text("Split Here", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
+                            Icon(Icons.Rounded.ContentCut, contentDescription = "Split Here", tint = CUT_MARKER_AMBER, modifier = Modifier.size(14.dp))
+                            Text("Split Here", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
                         }
                     }
                     Surface(
@@ -238,29 +256,15 @@ fun RecordingSplitterDialog(
                         border = BorderStroke(1.dp, ChColors.Border),
                         shape = RoundedCornerShape(10.dp),
                         onClick = { segments = session.initialSegments },
-                        modifier = Modifier.height(38.dp),
+                        modifier = Modifier.height(36.dp),
                     ) {
-                        Row(
-                            Modifier.padding(horizontal = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(Icons.Rounded.AutoFixHigh, contentDescription = "Auto Cuts", tint = ChColors.Cyan, modifier = Modifier.size(14.dp))
-                            Text("Auto", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ChColors.Cyan, maxLines = 1)
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                            Text("Auto", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = ChColors.Cyan, maxLines = 1)
                         }
                     }
                 }
 
-                // Shared Artist field
-                OutlinedTextField(
-                    value = artist,
-                    onValueChange = { artist = it },
-                    label = { Text("Shared Artist (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                // Scrollable Segment Cards
+                // Scrollable Segment Cards with 0.5s / 1s / @ Playhead / Manual Type Controls
                 Column(
                     Modifier
                         .weight(1f)
@@ -268,6 +272,13 @@ fun RecordingSplitterDialog(
                         .verticalScroll(scrollState),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    OutlinedTextField(
+                        value = artist,
+                        onValueChange = { artist = it },
+                        label = { Text("Shared Artist (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     segments.forEachIndexed { idx, seg ->
                         val segDur = seg.endMs - seg.startMs
                         Surface(
@@ -290,8 +301,8 @@ fun RecordingSplitterDialog(
                                         modifier = Modifier.size(28.dp),
                                     )
                                     Text(
-                                        "${fmtRecordingTime(seg.startMs)} → ${fmtRecordingTime(seg.endMs)} (${fmtRecordingTime(segDur)})",
-                                        fontSize = 11.5.sp,
+                                        "Track ${idx + 1} · ${fmtRecordingTime(segDur)}",
+                                        fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = if (seg.include) ChColors.Cyan else ChColors.Dim,
                                         modifier = Modifier.weight(1f),
@@ -335,6 +346,7 @@ fun RecordingSplitterDialog(
                                         }
                                     }
                                 }
+
                                 OutlinedTextField(
                                     value = seg.title,
                                     onValueChange = { txt ->
@@ -344,6 +356,28 @@ fun RecordingSplitterDialog(
                                     singleLine = true,
                                     enabled = seg.include,
                                     modifier = Modifier.fillMaxWidth(),
+                                )
+
+                                // Precision Start & End rows (-1s, -0.5s, tap to type M:SS.d, +0.5s, +1s, @ Playhead)
+                                PrecisionCutRow(
+                                    label = "Start",
+                                    timeMs = seg.startMs,
+                                    onNudge = { d -> segments = setSegmentStartMs(segments, idx, seg.startMs + d) },
+                                    onSetHere = { segments = setSegmentStartMs(segments, idx, playheadMs.longValue) },
+                                    onEditTap = {
+                                        editTimeError = null
+                                        editTimeTarget = Triple(idx, true, fmtRecordingTimePrecise(seg.startMs))
+                                    },
+                                )
+                                PrecisionCutRow(
+                                    label = "End",
+                                    timeMs = seg.endMs,
+                                    onNudge = { d -> segments = setSegmentEndMs(segments, idx, seg.endMs + d, durationMs) },
+                                    onSetHere = { segments = setSegmentEndMs(segments, idx, playheadMs.longValue, durationMs) },
+                                    onEditTap = {
+                                        editTimeError = null
+                                        editTimeTarget = Triple(idx, false, fmtRecordingTimePrecise(seg.endMs))
+                                    },
                                 )
                             }
                         }
@@ -388,6 +422,106 @@ fun RecordingSplitterDialog(
             }
         }
     }
+
+    // Manual Timestamp Input Dialog (M:SS.d or seconds)
+    editTimeTarget?.let { (segIdx, isStart, txtVal) ->
+        AlertDialog(
+            onDismissRequest = { editTimeTarget = null },
+            title = { Text("Set ${if (isStart) "Start" else "End"} Time (Track ${segIdx + 1})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Enter M:SS or M:SS.5 (e.g. 3:18.5)", fontSize = 12.sp, color = ChColors.Muted)
+                    OutlinedTextField(
+                        value = txtVal,
+                        onValueChange = {
+                            editTimeError = null
+                            editTimeTarget = Triple(segIdx, isStart, it)
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    editTimeError?.let { Text(it, fontSize = 11.sp, color = ChColors.Red) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val parsed = parseRecordingTimeMs(txtVal)
+                    if (parsed == null) {
+                        editTimeError = "Use M:SS or M:SS.d format"
+                        return@TextButton
+                    }
+                    segments = if (isStart) {
+                        setSegmentStartMs(segments, segIdx, parsed)
+                    } else {
+                        setSegmentEndMs(segments, segIdx, parsed, durationMs)
+                    }
+                    editTimeTarget = null
+                }) { Text("Apply", color = ChColors.Green, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editTimeTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SmallNudgePill(label: String, onClick: () -> Unit) {
+    Surface(
+        color = ChColors.SurfaceHigh,
+        border = BorderStroke(1.dp, ChColors.BorderSoft),
+        shape = RoundedCornerShape(8.dp),
+        onClick = onClick,
+        modifier = Modifier.height(34.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 7.dp)) {
+            Text(label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ChColors.Text, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun PrecisionCutRow(
+    label: String,
+    timeMs: Long,
+    onNudge: (Long) -> Unit,
+    onSetHere: () -> Unit,
+    onEditTap: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(label, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ChColors.Muted, modifier = Modifier.width(34.dp))
+        Surface(
+            color = Color(0xFF0E131D),
+            border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.45f)),
+            shape = RoundedCornerShape(7.dp),
+            onClick = onEditTap,
+            modifier = Modifier.height(32.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                Text(fmtRecordingTimePrecise(timeMs), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = ChColors.Cyan, maxLines = 1)
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        SmallNudgePill("-1s") { onNudge(-1000L) }
+        SmallNudgePill("-.5") { onNudge(-500L) }
+        SmallNudgePill("+.5") { onNudge(500L) }
+        SmallNudgePill("+1s") { onNudge(1000L) }
+        Surface(
+            color = CUT_MARKER_AMBER.copy(alpha = 0.16f),
+            border = BorderStroke(1.dp, CUT_MARKER_AMBER.copy(alpha = 0.55f)),
+            shape = RoundedCornerShape(7.dp),
+            onClick = onSetHere,
+            modifier = Modifier.size(32.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(Icons.Rounded.MyLocation, contentDescription = "Set $label at Playhead", tint = CUT_MARKER_AMBER, modifier = Modifier.size(16.dp))
+            }
+        }
+    }
 }
 
 @Composable
@@ -396,16 +530,26 @@ private fun RecordingWaveformTimeline(
     segments: List<RecordingSegment>,
     durationMs: Long,
     playheadMs: State<Long>,
+    zoomFactor: Int,
+    onZoomChange: (Int) -> Unit,
     onSeek: (Long) -> Unit,
     onMoveBoundary: (Int, Long) -> Unit,
 ) {
-    val total = max(1000L, durationMs).toFloat()
+    val total = max(1000L, durationMs)
+    val winSpanMs = max(5_000L, total / max(1, zoomFactor))
+    val now = playheadMs.value.coerceIn(0L, total)
+    val winStartMs = if (zoomFactor <= 1) 0L else (now - winSpanMs / 2L).coerceIn(0L, max(0L, total - winSpanMs))
+    val winEndMs = min(total, winStartMs + winSpanMs)
+    val visibleSpan = max(1000L, winEndMs - winStartMs).toFloat()
+
     var widthPx by remember { mutableFloatStateOf(1f) }
     var dragBoundaryIdx by remember { mutableIntStateOf(-1) }
     val density = LocalDensity.current
     val grabThresholdPx = with(density) { 22.dp.toPx() }
 
     val currentSegments by rememberUpdatedState(segments)
+    val currentWinStart by rememberUpdatedState(winStartMs)
+    val currentVisibleSpan by rememberUpdatedState(visibleSpan)
     val currentOnSeek by rememberUpdatedState(onSeek)
     val currentOnMove by rememberUpdatedState(onMoveBoundary)
 
@@ -416,33 +560,60 @@ private fun RecordingWaveformTimeline(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("AUDIO TIMELINE · DRAG AMBER CUTS", fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.7.sp, color = ChColors.Muted)
-                Text("${segments.count { it.include }} active", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = CUT_MARKER_AMBER)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("WAVEFORM (${fmtRecordingTimePrecise(winStartMs)}–${fmtRecordingTimePrecise(winEndMs)})", fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.5.sp, color = ChColors.Muted)
+                Row(
+                    Modifier.clip(RoundedCornerShape(7.dp)).background(Color(0xFF0C1018)).padding(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    listOf(1, 2, 4, 8).forEach { z ->
+                        val sel = zoomFactor == z
+                        Surface(
+                            color = if (sel) ChColors.Cyan else Color.Transparent,
+                            shape = RoundedCornerShape(5.dp),
+                            onClick = { onZoomChange(z) },
+                        ) {
+                            Text(
+                                "${z}×",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (sel) Color(0xFF04141F) else ChColors.Muted,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
             }
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(92.dp)
+                    .height(96.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF0C1018))
-                    .pointerInput(total) {
+                    .background(Color(0xFF0B0F17))
+                    .pointerInput(total, zoomFactor) {
                         detectTapGestures { offset ->
                             val frac = (offset.x / max(1f, widthPx)).coerceIn(0f, 1f)
-                            currentOnSeek((frac * total).toLong())
+                            val targetMs = currentWinStart + (frac * currentVisibleSpan).toLong()
+                            currentOnSeek(targetMs.coerceIn(0L, total))
                         }
                     }
-                    .pointerInput(total) {
+                    .pointerInput(total, zoomFactor) {
                         detectHorizontalDragGestures(
                             onDragStart = { offset ->
                                 val segs = currentSegments
                                 var bestIdx = -1
                                 var bestDist = Float.MAX_VALUE
                                 for (i in 0 until segs.size - 1) {
-                                    val bx = (segs[i].endMs.toFloat() / total).coerceIn(0f, 1f) * max(1f, widthPx)
+                                    val ems = segs[i].endMs
+                                    if (ems < currentWinStart || ems > currentWinStart + currentVisibleSpan.toLong()) continue
+                                    val bx = ((ems - currentWinStart).toFloat() / currentVisibleSpan) * max(1f, widthPx)
                                     val d = abs(offset.x - bx)
                                     if (d <= grabThresholdPx && d < bestDist) {
                                         bestDist = d
@@ -456,7 +627,7 @@ private fun RecordingWaveformTimeline(
                         ) { change, _ ->
                             change.consume()
                             val frac = (change.position.x / max(1f, widthPx)).coerceIn(0f, 1f)
-                            val targetMs = (frac * total).toLong()
+                            val targetMs = (currentWinStart + (frac * currentVisibleSpan).toLong()).coerceIn(0L, total)
                             if (dragBoundaryIdx >= 0) {
                                 currentOnMove(dragBoundaryIdx, targetMs)
                             } else {
@@ -468,54 +639,72 @@ private fun RecordingWaveformTimeline(
                 widthPx = size.width
                 val w = size.width
                 val h = size.height
-                val nowFrac = (playheadMs.value.toFloat() / total).coerceIn(0f, 1f)
+                val midY = h * 0.5f
+                val maxHalfH = h * 0.44f
 
-                // Track bands
+                // Track bands inside visible window
                 for (i in segments.indices) {
                     val seg = segments[i]
-                    val sx = (seg.startMs.toFloat() / total).coerceIn(0f, 1f) * w
-                    val ex = (seg.endMs.toFloat() / total).coerceIn(0f, 1f) * w
+                    if (seg.endMs < winStartMs || seg.startMs > winEndMs) continue
+                    val sx = (((max(seg.startMs, winStartMs) - winStartMs).toFloat() / currentVisibleSpan) * w).coerceIn(0f, w)
+                    val ex = (((min(seg.endMs, winEndMs) - winStartMs).toFloat() / currentVisibleSpan) * w).coerceIn(0f, w)
                     val bandCol = when {
-                        !seg.include -> Color(0xFF0A0C12)
+                        !seg.include -> Color(0xFF090B10)
                         i % 2 == 0 -> TRACK_BAND_EVEN
                         else -> TRACK_BAND_ODD
                     }
                     drawRect(color = bandCol, topLeft = Offset(sx, 0f), size = Size(max(2f, ex - sx), h))
                 }
 
-                // Energy waveform bars
+                // Center axis line
+                drawLine(color = Color(0x3394A3B8), start = Offset(0f, midY), end = Offset(w, midY), strokeWidth = 1f)
+
+                // Symmetric high-contrast mirrored waveform for visible window
                 if (energyBins.isNotEmpty()) {
-                    val stepW = w / energyBins.size.toFloat()
-                    val barW = max(1.5f, stepW - 1.2f)
-                    for (i in energyBins.indices) {
-                        val v = energyBins[i].coerceIn(0.04f, 1f)
-                        val barH = max(3f, v * (h - 22f))
-                        val frac = i.toFloat() / energyBins.size.toFloat()
-                        val col = if (frac <= nowFrac) ChColors.Green.copy(alpha = 0.85f) else ChColors.Cyan.copy(alpha = 0.72f)
+                    val nBins = energyBins.size
+                    val bStart = ((winStartMs.toDouble() / total.toDouble()) * nBins).toInt().coerceIn(0, nBins - 1)
+                    val bEnd = ((winEndMs.toDouble() / total.toDouble()) * nBins).toInt().coerceIn(bStart + 1, nBins)
+                    val visCount = max(1, bEnd - bStart)
+                    val stepW = w / visCount.toFloat()
+                    val barW = max(1.4f, stepW - 0.8f)
+                    for (j in 0 until visCount) {
+                        val bIdx = (bStart + j).coerceIn(0, nBins - 1)
+                        val v = energyBins[bIdx].coerceIn(0.02f, 1f)
+                        val halfBar = max(2f, v * maxHalfH)
+                        val binMs = ((bIdx + 0.5) / nBins.toDouble() * total.toDouble()).toLong()
+                        val col = when {
+                            binMs <= now -> ChColors.Green.copy(alpha = 0.88f)
+                            v >= 0.72f -> Color(0xFF38BDF8)
+                            else -> Color(0xFF60A5FA).copy(alpha = 0.65f)
+                        }
                         drawRoundRect(
                             color = col,
-                            topLeft = Offset(i * stepW, h - barH - 6f),
-                            size = Size(barW, barH),
-                            cornerRadius = CornerRadius(2f, 2f),
+                            topLeft = Offset(j * stepW, midY - halfBar),
+                            size = Size(barW, halfBar * 2f),
+                            cornerRadius = CornerRadius(1.5f, 1.5f),
                         )
                     }
                 }
 
                 // Draggable amber cut markers
                 for (i in 0 until segments.size - 1) {
-                    val bx = (segments[i].endMs.toFloat() / total).coerceIn(0f, 1f) * w
+                    val ems = segments[i].endMs
+                    if (ems < winStartMs || ems > winEndMs) continue
+                    val bx = ((ems - winStartMs).toFloat() / currentVisibleSpan) * w
                     drawLine(color = CUT_MARKER_AMBER, start = Offset(bx, 0f), end = Offset(bx, h), strokeWidth = 3f)
                     drawCircle(color = CUT_MARKER_AMBER, radius = 9f, center = Offset(bx, 11f))
                     drawCircle(color = Color(0xFF0B0E14), radius = 3.5f, center = Offset(bx, 11f))
                 }
 
                 // Playhead needle
-                val px = nowFrac * w
-                drawLine(color = Color.White, start = Offset(px, 0f), end = Offset(px, h), strokeWidth = 2.6f)
-                drawCircle(color = Color.White, radius = 5f, center = Offset(px, h - 6f))
+                if (now in winStartMs..winEndMs) {
+                    val px = ((now - winStartMs).toFloat() / currentVisibleSpan) * w
+                    drawLine(color = Color.White, start = Offset(px, 0f), end = Offset(px, h), strokeWidth = 2.6f)
+                    drawCircle(color = Color.White, radius = 5f, center = Offset(px, h - 6f))
+                }
             }
             Text(
-                "Tap waveform to seek · Tap Split Here to add a track cut · Drag amber handles to adjust",
+                "Zoom 2×–8× for beat detail · Use -.5 / +.5 / 📍 Playhead below for exact 0.5s cuts",
                 fontSize = 9.sp,
                 color = ChColors.Dim,
             )

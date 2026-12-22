@@ -50,4 +50,27 @@ class RecordingSplitterHelpersTest {
         assertEquals(55_000L, merged[0].endMs)
         assertEquals("Track 1", merged[0].title)
     }
+
+    @Test
+    fun parseAndFormatPreciseTimesWork() {
+        assertEquals("3:18.5", fmtRecordingTimePrecise(198_500L))
+        assertEquals(198_500L, parseRecordingTimeMs("3:18.5"))
+        assertEquals(198_000L, parseRecordingTimeMs("3:18"))
+        assertEquals(45_500L, parseRecordingTimeMs("45.5"))
+        assertEquals(null, parseRecordingTimeMs("bad"))
+    }
+
+    @Test
+    fun setSegmentStartAndEndUpdateAdjacentBoundary() {
+        val segs = listOf(
+            RecordingSegment(0L, 30_000L, "Track 1"),
+            RecordingSegment(30_000L, 60_000L, "Track 2"),
+        )
+        val nudged = setSegmentEndMs(segs, 0, 30_500L, 60_000L)
+        assertEquals(30_500L, nudged[0].endMs)
+        assertEquals(30_500L, nudged[1].startMs)
+        val nudgedStart = setSegmentStartMs(nudged, 1, 29_500L)
+        assertEquals(29_500L, nudgedStart[0].endMs)
+        assertEquals(29_500L, nudgedStart[1].startMs)
+    }
 }
