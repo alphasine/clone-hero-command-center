@@ -192,6 +192,25 @@ fun finalizeTrackHints(probes: List<TrackProbeHit>, durationMs: Long): List<Vide
         out[i + 1] = out[i + 1].copy(startMs = bound)
     }
 
+    // Absorb tiny (<15s) transition/scrub blips into their neighbor so pairs stay clean (v1, v2)
+    if (out.size > 1) {
+        var idx = 0
+        while (idx < out.size && out.size > 1) {
+            val dur = out[idx].endMs - out[idx].startMs
+            if (dur < 15_000L) {
+                val blip = out.removeAt(idx)
+                blip.coverFile?.delete()
+                if (idx == 0) {
+                    out[0] = out[0].copy(startMs = blip.startMs)
+                } else {
+                    out[idx - 1] = out[idx - 1].copy(endMs = blip.endMs)
+                }
+            } else {
+                idx += 1
+            }
+        }
+    }
+
     // Disambiguate Suno pair versions (same title -> "(v1)", "(v2)", ...) so songs never collide
     val counts = HashMap<String, Int>()
     for (h in out) {

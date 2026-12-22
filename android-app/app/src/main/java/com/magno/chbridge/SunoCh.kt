@@ -855,7 +855,7 @@ class SunoApi {
             val bins = if (binsArr != null) (0 until binsArr.length()).map { binsArr.optDouble(it, 0.0).toFloat() } else emptyList()
             val wfBins = parseWaveformBins(j.optJSONArray("waveform_bins"))
             val segArr = j.optJSONArray("segments")
-            val segs = if (segArr != null) {
+            val serverSegs = if (segArr != null) {
                 (0 until segArr.length()).mapNotNull { i ->
                     val o = segArr.optJSONObject(i) ?: return@mapNotNull null
                     RecordingSegment(
@@ -868,6 +868,22 @@ class SunoApi {
                     )
                 }
             } else emptyList()
+            val serverHonoredHints = serverSegs.isNotEmpty() && serverSegs.any { it.artist.isNotBlank() || it.coverIndex >= 0 }
+            val segs = if (!serverHonoredHints && videoHints.isNotEmpty()) {
+                // Keep the phone's exact OCR titles, artists & clock-based cuts even if the PC server is older
+                videoHints.mapIndexed { idx, h ->
+                    RecordingSegment(
+                        startMs = h.startMs,
+                        endMs = h.endMs,
+                        title = h.title,
+                        artist = h.artist,
+                        coverIndex = if (h.coverFile?.isFile == true) idx else -1,
+                        include = true,
+                    )
+                }
+            } else {
+                serverSegs
+            }
                 RecordingSessionInfo(
                     sessionId = j.getString("session_id"),
                     title = j.optString("title", "Long Recording"),
