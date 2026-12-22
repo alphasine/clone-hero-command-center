@@ -16,7 +16,7 @@ Paste a Suno link (or drop an MP3) from your Android phone or mobile browser. Yo
 </p>
 
 <p align="center">
-  <a href="https://github.com/alphasine/clone-hero-command-center/releases/latest"><strong>⬇️ Download v2.6.1 Release</strong></a> ·
+  <a href="https://github.com/alphasine/clone-hero-command-center/releases/latest"><strong>⬇️ Download v2.8.0 Release</strong></a> ·
   <a href="advert/clone_hero_command_center_ad.mp4"><strong>🎬 Watch Full 32s HD Video</strong></a> ·
   <a href="docs/presentation/Clone_Hero_Command_Center_Deck.pptx"><strong>📊 Slide Deck (11 slides)</strong></a> ·
   <a href="docs/ARCHITECTURE.md"><strong>🏗️ Architecture Docs</strong></a>
@@ -31,7 +31,7 @@ Open PowerShell on any Windows 10/11 PC and run:
 ```powershell
 irm https://raw.githubusercontent.com/alphasine/clone-hero-command-center/main/installer/quick_setup_pc.ps1 | iex
 ```
-It automatically installs missing prerequisites (`git`, Python 3.11, Node.js LTS, FFmpeg via `winget`), sets up **PC Bridge (`18770`)** + **Suno2CH v3 (`18771`)** + **Fretformer 3 Guitar** (CUDA GPU or CPU), adds Windows Firewall rules (Private + Public `LocalSubnet`), registers login auto-start, downloads the latest Android `.apk`, and opens **`http://localhost:18770/pair`** with a **100% offline QR code**.
+It automatically installs missing prerequisites (`git`, Python 3.11, Node.js LTS, FFmpeg via `winget`), sets up **Clone Hero + WiitarThing** (`setup_pc_clonehero.py`, skip with `$env:CH_SKIP_GAME=1`), **PC Bridge (`18770`)** + **Suno2CH v3 (`18771`)** + **Fretformer 3 Guitar** (CUDA GPU or CPU), adds Windows Firewall rules (Private + Public `LocalSubnet`), registers login auto-start, downloads the latest Android `.apk`, and opens **`http://localhost:18770/pair`** with a **100% offline QR code**.
 
 **Already installed on a PC or laptop? Update in ~5 seconds** (preserves your `venv`, models, songs, and `config.json`):
 ```powershell
@@ -63,6 +63,14 @@ You can also download **`CloneHeroCommandCenter-Setup.exe`** from **[GitHub Rele
 | Re-tune TV lag and launch controller tools every session | 1-tap launch, WiitarThing/phone bridge, and saved per-screen calibration presets |
 
 ---
+
+## What's new in v2.8.0
+
+- **Smart Video Splitter (`Split Set`):** On-device Suno player **Timer-Jump OCR** (`ML Kit`) detects song boundaries, handles **Suno pairs `(v1)` / `(v2)`**, extracts **Title, Artist & square Album Art**, strips 1+ GB screen recordings down to lightweight `.m4a` before uploading, and renders a zoomable (`1×–8×`) **3-band RGB Peak+RMS waveform** with `0.5s / 1s` precision cut controls.
+- **Demucs 6-Stem Targeting & Solo Auditioning:** Target `Auto Lead`, `Lead Gtr (>320 Hz)`, `Guitar`, `Keys/Synth`, `Vocals`, `Beat/Drums`, `Bass`, or `Full Mix` per song or section—and solo-listen to any cached stem right inside **Preview → Listen**.
+- **Calibrated Beat-Locked Presets + `autoHopoRuns`:** All recipes tuned to Fretformer 3's calibrated `tight` (`temp=0.90, topP=0.95`) + `CFG 2.0–2.5` defaults, with **Hybrid Flow** as the new default and phrase-aware diagonal Forced-HOPO promotion.
+- **Instant Section Quick-Edit, Tap-to-Guide & Per-Note Editor:** Stop rolling the dice—run zero-wait **`HOPO Run`**, **`Singles Only`**, **`-25ms / +25ms`**, **record your own taps** to stamp exact rhythm timing, or edit individual notes (`G/R/Y/B/O`, `HOPO`, `Tap`, `+ Note`, `Delete`) right inside **Preview → Redo**, saved safely as **Draft B** with Ghost/Split A/B Compare & Undo.
+- **God-Eye Activity Console & Background Job Persistence:** Tap the header **eye icon** for live file-size savings, upload MB/s, 5-stage stepper, elapsed/ETA, and logs. `SunoJobPoller` & `SunoSplitSessionStore` keep jobs running across tab switches with 1-tap **`Cancel Job`**.
 
 ## What's inside
 

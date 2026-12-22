@@ -31,6 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+import chart_editor
 import chart_inspector
 import recording_splitter
 import suno2ch
@@ -1117,6 +1118,70 @@ async def api_song_reroll(folder: str, request: Request) -> JSONResponse:
 
     threading.Thread(target=worker, daemon=True).start()
     return JSONResponse({"ok": True, "job_id": job_id})
+
+
+@app.post("/api/songs/{folder}/edit-section")
+async def api_song_edit_section(folder: str, request: Request) -> JSONResponse:
+    """Instant deterministic section transform, Tap-to-Guide rhythm stamp, or per-note edit saved as Draft B."""
+    from starlette.concurrency import run_in_threadpool
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    base_take = str(body.get("base_take") or "live").strip() or "live"
+    try:
+        src_chart_p = takes_store.resolve_take_chart_path(song_dir, base_take)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        src_chart_p = song_dir / "notes.chart"
+    if not src_chart_p.is_file():
+        raise HTTPException(status_code=404, detail="notes.chart not found")
+
+    part = str(body.get("part") or "guitar").strip().lower()
+    diff = str(body.get("difficulty") or "expert").strip().lower()
+    region_bars = body.get("region_bars") if isinstance(body.get("region_bars"), list) else None
+    start_ms = int(body.get("start_ms", 0))
+    end_ms = int(body.get("end_ms", start_ms + 4000))
+
+    def _run_edit() -> dict[str, Any]:
+        tmp_out = song_dir / f".edit_{os.getpid()}_{uuid.uuid4().hex[:8]}.notes.chart"
+        try:
+            _, label = chart_editor.apply_chart_edit(src_chart_p, tmp_out, body)
+            val = validate_chart.validate_package(song_dir, chart_path_override=tmp_out)
+            if not val.get("ok"):
+                errs = "; ".join(val.get("errors") or ["validation failed"])
+                raise ValueError(f"Edited chart failed validation: {errs}")
+            take = takes_store.save_draft_take(
+                song_dir,
+                tmp_out,
+                label=str(body.get("label") or "").strip() or label,
+                kind="edit",
+                part=part,
+                difficulty=diff,
+                region_bars=region_bars,
+                region_ms=[start_ms, end_ms],
+                recipe=str(body.get("action") or "edit"),
+            )
+            return take
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+
+    try:
+        take = await run_in_threadpool(_run_edit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return JSONResponse({"ok": True, "take_id": take["id"], "take": take})
 
 
 @app.post("/api/songs/{folder}/inpaint")

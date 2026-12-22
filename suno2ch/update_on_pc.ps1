@@ -9,6 +9,7 @@ $SunoFiles = @(
     "suno2ch.py",
     "validate_chart.py",
     "phone_server.py",
+    "chart_editor.py",
     "chart_inspector.py",
     "recording_splitter.py",
     "takes_store.py",

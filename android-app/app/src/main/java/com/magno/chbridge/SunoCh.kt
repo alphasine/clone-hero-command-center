@@ -995,6 +995,55 @@ class SunoApi {
         }
     }
 
+    suspend fun editSection(
+        base: String,
+        folder: String,
+        action: String,
+        part: String,
+        difficulty: String,
+        startMs: Long,
+        endMs: Long,
+        regionBars: List<Int> = emptyList(),
+        baseTake: String = "live",
+        deltaMs: Int = 0,
+        tapTimestampsMs: List<Long> = emptyList(),
+        hopoMode: Boolean = true,
+        noteMs: Long = startMs,
+        noteAction: String = "",
+        fret: Int? = null,
+        label: String = "",
+    ): TakeInfo? = withContext(Dispatchers.IO) {
+        val url = "$base/api/songs/${encodeFolderSegment(folder)}/edit-section"
+        val payload = JSONObject()
+            .put("action", action)
+            .put("part", part)
+            .put("difficulty", difficulty)
+            .put("start_ms", startMs)
+            .put("end_ms", endMs)
+            .put("base_take", baseTake)
+            .put("delta_ms", deltaMs)
+            .put("hopo_mode", hopoMode)
+            .put("note_ms", noteMs)
+            .put("note_action", noteAction)
+        if (regionBars.isNotEmpty()) {
+            payload.put("region_bars", JSONArray(regionBars))
+        }
+        if (tapTimestampsMs.isNotEmpty()) {
+            payload.put("tap_timestamps_ms", JSONArray(tapTimestampsMs))
+        }
+        if (fret != null) payload.put("fret", fret)
+        if (label.isNotBlank()) payload.put("label", label)
+        val body = payload.toString().toRequestBody("application/json".toMediaType())
+        client.newCall(Request.Builder().url(url).post(body).build()).execute().use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                throw IllegalStateException(detail?.ifBlank { null } ?: "Edit failed (HTTP ${r.code})")
+            }
+            parseTakeInfo(JSONObject(txt).optJSONObject("take"))
+        }
+    }
+
     suspend fun rerollSong(
         base: String,
         folder: String,

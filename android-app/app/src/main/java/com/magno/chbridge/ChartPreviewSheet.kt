@@ -246,6 +246,12 @@ fun ChartPreviewDialog(
     var redoControls by remember { mutableStateOf(ChartStyleControls()) }
     var lastRedoWasFull by remember { mutableStateOf(false) }
 
+    // Manual Quick-Edit & Tap-to-Guide state
+    var recordingTaps by remember { mutableStateOf(false) }
+    var recordedTapsMs by remember { mutableStateOf<List<Long>>(emptyList()) }
+    var tapHopoMode by remember { mutableStateOf(true) }
+    var quickEditBusy by remember { mutableStateOf(false) }
+
     // Full Song Re-roll state
     var rerollControls by remember { mutableStateOf(ChartStyleControls()) }
 
@@ -1781,6 +1787,233 @@ fun ChartPreviewDialog(
                             fontSize = 10.sp,
                             color = if (serverSupportsDrafts) Color(0xFF94A3B8) else Color(0xFFFCD34D),
                         )
+
+                        HorizontalDivider(color = Color(0xFF262D40))
+
+                        // Instant Zero-AI Section Quick-Transforms
+                        val secStartMs = selectedBarStart?.ms ?: 0L
+                        val secEndMs = selectedBarEnd?.endMs ?: max(secStartMs + 2000L, durationMs)
+                        val activeBaseTakeId = if (viewingDraft && draftTake != null) draftTake!!.id else "live"
+                        fun runInstantEdit(
+                            action: String,
+                            deltaMs: Int = 0,
+                            taps: List<Long> = emptyList(),
+                            noteMs: Long = playheadMs.longValue,
+                            noteAction: String = "",
+                            fret: Int? = null,
+                        ) {
+                            if (quickEditBusy || jobRunning) return
+                            quickEditBusy = true
+                            jobError = false
+                            jobMsg = "Applying edit as Draft B..."
+                            scope.launch {
+                                try {
+                                    val tk = api.editSection(
+                                        base = activeBase,
+                                        folder = song.folder,
+                                        action = action,
+                                        part = selectedPart,
+                                        difficulty = selectedDiff,
+                                        startMs = secStartMs,
+                                        endMs = secEndMs,
+                                        regionBars = listOf(inpaintStartBar, inpaintEndBar),
+                                        baseTake = activeBaseTakeId,
+                                        deltaMs = deltaMs,
+                                        tapTimestampsMs = taps,
+                                        hopoMode = tapHopoMode,
+                                        noteMs = noteMs,
+                                        noteAction = noteAction,
+                                        fret = fret,
+                                    )
+                                    if (tk != null) {
+                                        refreshTakes(activeBase)
+                                        loadDraftTake(activeBase, tk)
+                                        viewingDraft = true
+                                        jobMsg = "Draft B ready: ${tk.label}"
+                                        if (action == "stamp_taps") {
+                                            recordingTaps = false
+                                            recordedTapsMs = emptyList()
+                                        }
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    jobError = true
+                                    jobMsg = e.message ?: "Edit failed"
+                                } finally {
+                                    quickEditBusy = false
+                                }
+                            }
+                        }
+
+                        SectionHeaderRow(icon = Icons.Rounded.Bolt, title = "Instant Quick-Edit (No AI Wait)", accent = ChColors.Green)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = false,
+                                enabled = !quickEditBusy && !jobRunning,
+                                onClick = { runInstantEdit("hopo_run") },
+                                label = { Text("HOPO Run", fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                            )
+                            FilterChip(
+                                selected = false,
+                                enabled = !quickEditBusy && !jobRunning,
+                                onClick = { runInstantEdit("flatten_chords") },
+                                label = { Text("Singles Only", fontSize = 11.sp) },
+                            )
+                            FilterChip(
+                                selected = false,
+                                enabled = !quickEditBusy && !jobRunning,
+                                onClick = { runInstantEdit("nudge_ms", deltaMs = -25) },
+                                label = { Text("-25ms", fontSize = 11.sp) },
+                            )
+                            FilterChip(
+                                selected = false,
+                                enabled = !quickEditBusy && !jobRunning,
+                                onClick = { runInstantEdit("nudge_ms", deltaMs = 25) },
+                                label = { Text("+25ms", fontSize = 11.sp) },
+                            )
+                        }
+
+                        HorizontalDivider(color = Color(0xFF262D40))
+
+                        // Tap-to-Guide Rhythm Stamp Recorder
+                        SectionHeaderRow(icon = Icons.Rounded.TouchApp, title = "Tap-to-Guide Rhythm Stamp", accent = ChColors.Cyan)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (recordingTaps) {
+                                        recordingTaps = false
+                                        player.pause()
+                                    } else {
+                                        recordedTapsMs = emptyList()
+                                        recordingTaps = true
+                                        loopEnabled = true
+                                        loopStartMs = secStartMs
+                                        loopEndMs = secEndMs
+                                        playheadMs.longValue = secStartMs
+                                        player.seekTo(secStartMs)
+                                        player.play()
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (recordingTaps) ChColors.Red else ChColors.Cyan,
+                                    contentColor = if (recordingTaps) Color.White else Color(0xFF04141F),
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f).height(40.dp),
+                            ) {
+                                Text(if (recordingTaps) "Stop Recording" else "Record Taps", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            }
+                            FilterChip(
+                                selected = tapHopoMode,
+                                onClick = { tapHopoMode = !tapHopoMode },
+                                label = { Text("HOPO", fontSize = 10.5.sp) },
+                            )
+                            if (recordedTapsMs.isNotEmpty()) {
+                                TextButton(onClick = { recordedTapsMs = emptyList() }) {
+                                    Text("Clear", fontSize = 11.sp, color = ChColors.Muted)
+                                }
+                            }
+                        }
+                        if (recordingTaps || recordedTapsMs.isNotEmpty()) {
+                            Surface(
+                                color = if (recordingTaps) ChColors.Cyan.copy(alpha = 0.22f) else ChColors.SurfaceHigh,
+                                border = BorderStroke(1.dp, if (recordingTaps) ChColors.Cyan else ChColors.Border),
+                                shape = RoundedCornerShape(14.dp),
+                                onClick = {
+                                    val nowMs = player.currentPosition.coerceAtLeast(secStartMs)
+                                    recordedTapsMs = recordedTapsMs + nowMs
+                                },
+                                modifier = Modifier.fillMaxWidth().height(64.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        if (recordingTaps) "TAP HERE TO THE BEAT  (${recordedTapsMs.size} taps)"
+                                        else "${recordedTapsMs.size} taps recorded — tap Stamp below",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = if (recordingTaps) Color.White else ChColors.Cyan,
+                                    )
+                                }
+                            }
+                            if (recordedTapsMs.isNotEmpty()) {
+                                HeroGradientButton(
+                                    icon = Icons.Rounded.CheckCircle,
+                                    text = "Stamp ${recordedTapsMs.size} Taps as Draft B",
+                                    colors = listOf(Color(0xFF06B6D4), Color(0xFF3B82F6)),
+                                    contentColor = Color.White,
+                                    enabled = !quickEditBusy && !jobRunning,
+                                    height = 44.dp,
+                                    onClick = { runInstantEdit("stamp_taps", taps = recordedTapsMs) },
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = Color(0xFF262D40))
+
+                        // Per-Note Editor at Playhead
+                        SectionHeaderRow(icon = Icons.Rounded.Edit, title = "Note at Playhead (${fmtTime(playheadMs.longValue)})", accent = ChColors.Amber)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            val laneSpecs = listOf(
+                                0 to ("G" to Color(0xFF22C55E)),
+                                1 to ("R" to Color(0xFFEF4444)),
+                                2 to ("Y" to Color(0xFFEAB308)),
+                                3 to ("B" to Color(0xFF3B82F6)),
+                                4 to ("O" to Color(0xFFF97316)),
+                            )
+                            laneSpecs.forEach { (fret, spec) ->
+                                Surface(
+                                    color = spec.second.copy(alpha = 0.22f),
+                                    border = BorderStroke(1.dp, spec.second.copy(alpha = 0.7f)),
+                                    shape = RoundedCornerShape(8.dp),
+                                    onClick = { runInstantEdit("edit_note", noteAction = "move_fret", fret = fret) },
+                                    modifier = Modifier.weight(1f).height(34.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(spec.first, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
+                                    }
+                                }
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            FilterChip(
+                                selected = false,
+                                enabled = !quickEditBusy && !jobRunning,
+                                onClick = { runInstantEdit("edit_note", noteAction = "toggle_hopo") },
+                                label = { Text("Toggle HOPO", fontSize = 10.5.sp) },
+                            )
+                            FilterChip(
+                                selected = false,
+                                enabled = !quickEditBusy && !jobRunning,
+                                onClick = { runInstantEdit("edit_note", noteAction = "toggle_tap") },
+                                label = { Text("Toggle Tap", fontSize = 10.5.sp) },
+                            )
+                            FilterChip(
+                                selected = false,
+                                enabled = !quickEditBusy && !jobRunning,
+                                onClick = { runInstantEdit("edit_note", noteAction = "add", fret = 0) },
+                                label = { Text("+ Note", fontSize = 10.5.sp) },
+                            )
+                            FilterChip(
+                                selected = false,
+                                enabled = !quickEditBusy && !jobRunning,
+                                onClick = { runInstantEdit("edit_note", noteAction = "delete") },
+                                label = { Text("Delete Note", fontSize = 10.5.sp, color = Color(0xFFFCA5A5)) },
+                            )
+                        }
                     }
                 }
             }

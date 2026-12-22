@@ -173,6 +173,18 @@ if (-not (Test-Path $ApkPath)) {
     }
 }
 
+# 6b. Optionally run setup_pc_clonehero.py to install Clone Hero + WiitarThing (skip with CH_SKIP_GAME=1)
+$SkipGame = ($env:CH_SKIP_GAME -match '^(1|true|yes|on)$')
+$SetupChPy = Join-Path $BridgeDir "setup_pc_clonehero.py"
+if (-not $SkipGame -and (Test-Path $SetupChPy)) {
+    Write-Host "Setting up Clone Hero + WiitarThing + controller helpers..." -ForegroundColor Cyan
+    try {
+        & python $SetupChPy
+    } catch {
+        Write-Host "Note: Clone Hero / WiitarThing helper returned a warning ($($_.Exception.Message)). You can re-run setup_pc_clonehero.py later." -ForegroundColor Yellow
+    }
+}
+
 # 7. Windows Firewall rule for Bridge daemon (TCP 18770).
 #    Port 18771 stays loopback-only unless SUNO2CH_ALLOW_LAN=1 is explicitly set.
 $AllowSunoLan = ($env:SUNO2CH_ALLOW_LAN -match '^(1|true|yes|on)$')
