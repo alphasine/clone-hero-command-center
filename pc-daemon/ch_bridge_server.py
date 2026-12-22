@@ -876,6 +876,51 @@ def stop_pc_clone_hero(stop_wiitarthing: bool = False) -> dict[str, Any]:
     return st
 
 
+def restart_pc_clone_hero() -> dict[str, Any]:
+    """Stop Clone Hero (if running), wait briefly for exit, then relaunch it."""
+    if is_process_running("Clone Hero.exe"):
+        stop_pc_clone_hero(stop_wiitarthing=False)
+        for _ in range(12):
+            if not is_process_running("Clone Hero.exe"):
+                break
+            time.sleep(0.25)
+    st = start_pc_clone_hero()
+    st["message"] = f"Restarted ({st.get('message', 'ok')})"
+    return st
+
+
+OFFICIAL_UPDATE_PS1_URL = "https://raw.githubusercontent.com/alphasine/clone-hero-command-center/main/suno2ch/update_on_pc.ps1"
+
+
+def trigger_pc_self_update() -> dict[str, Any]:
+    """Spawn a detached PowerShell updater so the PC daemon & Suno2CH update without pasting commands."""
+    if os.name != "nt":
+        return {"ok": False, "error": "Remote PC self-update is Windows-only", "hostname": socket.gethostname()}
+    log_path = BRIDGE_DIR / "update_on_pc.log"
+    BRIDGE_DIR.mkdir(parents=True, exist_ok=True)
+    ps_cmd = (
+        f"Start-Sleep -Seconds 1; "
+        f"try {{ "
+        f"$s = (Invoke-WebRequest -UseBasicParsing -Uri '{OFFICIAL_UPDATE_PS1_URL}' -TimeoutSec 30).Content; "
+        f"Invoke-Expression $s *>&1 | Out-File -FilePath '{str(log_path)}' -Encoding utf8 "
+        f"}} catch {{ $_ | Out-File -FilePath '{str(log_path)}' -Encoding utf8 }}"
+    )
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+            cwd=str(BRIDGE_DIR),
+            creationflags=DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+        )
+        return {
+            "ok": True,
+            "hostname": socket.gethostname(),
+            "message": f"Updating {socket.gethostname()} in background (~15s)...",
+        }
+    except Exception as exc:
+        return {"ok": False, "hostname": socket.gethostname(), "error": str(exc)}
+
+
 def focus_pc_clone_hero_and_send_space(delay_sec: float = 0.5) -> tuple[bool, str]:
     if delay_sec > 0:
         time.sleep(delay_sec)
@@ -2881,6 +2926,8 @@ _POST_ONLY_PATHS = {
     "/open-controls",
     "/pc/start",
     "/pc/stop",
+    "/pc/restart",
+    "/pc/self-update",
     "/pc/open-controls",
     "/adb/auto-connect",
     "/adb/pair",
@@ -3375,6 +3422,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if parsed.path == "/pc/stop":
             stop_wii = body.get("stop_wiitarthing") is True
             self._send_json(200, stop_pc_clone_hero(stop_wiitarthing=stop_wii))
+            return
+
+        if parsed.path == "/pc/restart":
+            self._send_json(200, restart_pc_clone_hero())
+            return
+
+        if parsed.path == "/pc/self-update":
+            res = trigger_pc_self_update()
+            self._send_json(200 if res.get("ok") else 500, res)
             return
 
         if parsed.path == "/pc/open-controls":

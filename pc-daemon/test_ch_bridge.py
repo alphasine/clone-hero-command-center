@@ -703,8 +703,67 @@ def test_portable_profile_mirror_even_when_docs_identical():
         assert (player_data / "scoredata.bin").read_bytes() == b"SCORE_V1"
 
 
+def test_pc_restart_and_self_update_routes():
+    from unittest import mock
+    import urllib.request
+    import urllib.error
+
+    token = "test-secret-token-for-regression-only"
+    with tempfile.TemporaryDirectory() as td:
+        bridge_dir = Path(td) / "Bridge"
+        bridge_dir.mkdir()
+        old_vals = (srv.BRIDGE_DIR, srv.STATE_FILE, os.environ.get("CH_BRIDGE_TOKEN"))
+        srv.BRIDGE_DIR = bridge_dir
+        srv.STATE_FILE = bridge_dir / "daemon_state.json"
+        os.environ["CH_BRIDGE_TOKEN"] = token
+
+        http_srv = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.BridgeHandler)
+        threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{http_srv.server_address[1]}"
+        auth_h = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        try:
+            # Unauthorized rejected
+            for p in ("/pc/restart", "/pc/self-update"):
+                req = urllib.request.Request(f"{base}{p}", data=b"{}", method="POST")
+                try:
+                    urllib.request.urlopen(req, timeout=5)
+                    raise AssertionError(f"Expected 401 for {p}")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 401
+
+            with (
+                mock.patch.object(srv, "stop_pc_clone_hero", return_value={"ok": True}) as m_stop,
+                mock.patch.object(srv, "start_pc_clone_hero", return_value={"ok": True, "message": "launched"}) as m_start,
+                mock.patch.object(srv, "is_process_running", side_effect=[True, False]),
+            ):
+                req = urllib.request.Request(f"{base}/pc/restart", data=b"{}", headers=auth_h, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    assert r.status == 200
+                    body = json.loads(r.read().decode("utf-8"))
+                    assert body["ok"] is True and "Restarted" in body["message"]
+                m_stop.assert_called_once()
+                m_start.assert_called_once()
+
+            with mock.patch.object(srv.subprocess, "Popen") as m_popen:
+                req = urllib.request.Request(f"{base}/pc/self-update", data=b"{}", headers=auth_h, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    assert r.status == 200
+                    body = json.loads(r.read().decode("utf-8"))
+                    assert body["ok"] is True
+                m_popen.assert_called_once()
+        finally:
+            http_srv.shutdown()
+            http_srv.server_close()
+            srv.BRIDGE_DIR, srv.STATE_FILE, prev_tok = old_vals
+            if prev_tok is not None:
+                os.environ["CH_BRIDGE_TOKEN"] = prev_tok
+            else:
+                os.environ.pop("CH_BRIDGE_TOKEN", None)
+
+
 test_merge_profiles_ini()
 test_all_songs_smart_sync()
 test_routes_auth_and_sync_regressions()
 test_portable_profile_mirror_even_when_docs_identical()
+test_pc_restart_and_self_update_routes()
 print("ALL PC DAEMON UNIT TESTS PASSED")

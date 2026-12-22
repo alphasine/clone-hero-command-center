@@ -256,6 +256,14 @@ class BridgeApi {
         postJson(baseUrl, "/pc/stop", JSONObject().put("stop_wiitarthing", false), parsePcStatusObj = true)
     }
 
+    suspend fun restartPc(baseUrl: String): ActionResult = withContext(Dispatchers.IO) {
+        postJson(baseUrl, "/pc/restart", JSONObject(), parsePcStatusObj = true)
+    }
+
+    suspend fun updatePcDaemon(baseUrl: String): ActionResult = withContext(Dispatchers.IO) {
+        postJson(baseUrl, "/pc/self-update", JSONObject())
+    }
+
     suspend fun openPcControls(baseUrl: String): ActionResult = withContext(Dispatchers.IO) {
         postJson(baseUrl, "/pc/open-controls", JSONObject().put("delay_sec", 0.5))
     }

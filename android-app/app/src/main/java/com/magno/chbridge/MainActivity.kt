@@ -254,6 +254,8 @@ fun CloneHeroBridgeScreen() {
 
     var busy by remember { mutableStateOf(false) }
     var syncing by remember { mutableStateOf(false) }
+    var updatingPcs by remember { mutableStateOf(false) }
+    var syncConfirmRunningOpen by remember { mutableStateOf(false) }
     var bannerText by remember { mutableStateOf<String?>(null) }
     var bannerIsError by remember { mutableStateOf(false) }
 
@@ -785,6 +787,31 @@ fun CloneHeroBridgeScreen() {
                                             }
                                         },
                                     )
+                                    if (selectedDevice != TargetDevice.PHONE && isGameRunning) {
+                                        Surface(
+                                            color = ChColors.SurfaceHigh,
+                                            border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.55f)),
+                                            shape = RoundedCornerShape(13.dp),
+                                            onClick = {
+                                                scope.launch {
+                                                    busy = true
+                                                    showBanner("Restarting ${selectedDevice.shortLabel} Clone Hero...")
+                                                    val res = api.restartPc(activePcUrl(selectedDevice))
+                                                    res.pcStatus?.let {
+                                                        if (selectedDevice == TargetDevice.DESKTOP) desktopStatus = it else msiStatus = it
+                                                    }
+                                                    showBanner(res.message, !res.ok)
+                                                    busy = false
+                                                }
+                                            },
+                                            enabled = !busy,
+                                            modifier = Modifier.size(46.dp),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(Icons.Rounded.RestartAlt, contentDescription = "Restart", tint = ChColors.Cyan, modifier = Modifier.size(22.dp))
+                                            }
+                                        }
+                                    }
                                     Surface(
                                         color = ChColors.SurfaceHigh,
                                         border = BorderStroke(1.dp, ChColors.Border),
@@ -941,7 +968,54 @@ fun CloneHeroBridgeScreen() {
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                SectionHeaderRow(icon = Icons.Rounded.Sync, title = "Device Sync", accent = ChColors.PurpleBright)
+                                SectionHeaderRow(
+                                    icon = Icons.Rounded.Sync,
+                                    title = "Device Sync",
+                                    accent = ChColors.PurpleBright,
+                                    trailing = {
+                                        val canUpdateAny = (desktopStatus.online && isConfiguredBridgeUrl(desktopUrl)) ||
+                                            (msiStatus.online && isConfiguredBridgeUrl(msiUrl))
+                                        if (canUpdateAny) {
+                                            Surface(
+                                                color = ChColors.SurfaceHigh,
+                                                border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.45f)),
+                                                shape = RoundedCornerShape(999.dp),
+                                                enabled = !updatingPcs && !syncing && !busy,
+                                                onClick = {
+                                                    scope.launch {
+                                                        updatingPcs = true
+                                                        showBanner("Sending update to online PCs...")
+                                                        val results = mutableListOf<String>()
+                                                        var anyErr = false
+                                                        if (desktopStatus.online && isConfiguredBridgeUrl(desktopUrl)) {
+                                                            val r = api.updatePcDaemon(desktopUrl)
+                                                            if (!r.ok) anyErr = true
+                                                            results += "Desktop: ${if (r.ok) "updating" else r.message}"
+                                                        }
+                                                        if (msiStatus.online && isConfiguredBridgeUrl(msiUrl)) {
+                                                            val r = api.updatePcDaemon(msiUrl)
+                                                            if (!r.ok) anyErr = true
+                                                            results += "MSI: ${if (r.ok) "updating" else r.message}"
+                                                        }
+                                                        showBanner(results.joinToString(" · ") + " (~15s)", anyErr)
+                                                        delay(14000L)
+                                                        refreshAllStatuses()
+                                                        updatingPcs = false
+                                                    }
+                                                },
+                                            ) {
+                                                Row(
+                                                    Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = "Update PCs", tint = ChColors.Cyan, modifier = Modifier.size(13.dp))
+                                                    Text(if (updatingPcs) "Updating..." else "Update PCs", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ChColors.Cyan)
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     SyncDeviceTile(
                                         icon = Icons.Rounded.DesktopWindows,
@@ -1008,15 +1082,19 @@ fun CloneHeroBridgeScreen() {
                                     text = if (syncing) "Syncing All..." else "Sync All (Songs & Scores)",
                                     containerColor = Color(0xFF6366F1),
                                     contentColor = Color.White,
-                                    enabled = !syncing && !busy,
+                                    enabled = !syncing && !busy && !updatingPcs,
                                     modifier = Modifier.fillMaxWidth(),
                                     onClick = {
-                                        scope.launch {
-                                            syncing = true
-                                            val res = api.smartSyncAll(desktopUrl, msiUrl, phoneAddr)
-                                            showBanner(res.message, !res.ok)
-                                            refreshAllStatuses()
-                                            syncing = false
+                                        if (desktopStatus.cloneHeroRunning || msiStatus.cloneHeroRunning) {
+                                            syncConfirmRunningOpen = true
+                                        } else {
+                                            scope.launch {
+                                                syncing = true
+                                                val res = api.smartSyncAll(desktopUrl, msiUrl, phoneAddr)
+                                                showBanner(res.message, !res.ok)
+                                                refreshAllStatuses()
+                                                syncing = false
+                                            }
                                         }
                                     },
                                 )
@@ -1165,6 +1243,57 @@ fun CloneHeroBridgeScreen() {
     }
 
     // Smart 1-Tap Wireless ADB Pairing & Auto-Reconnect Dialog
+    if (syncConfirmRunningOpen) {
+        val runningNames = buildList {
+            if (desktopStatus.cloneHeroRunning) add("Desktop")
+            if (msiStatus.cloneHeroRunning) add("MSI")
+        }.joinToString(" & ").ifBlank { "PC" }
+        AlertDialog(
+            onDismissRequest = { syncConfirmRunningOpen = false },
+            title = { Text("Clone Hero is Running") },
+            text = {
+                Text("Clone Hero is open on $runningNames. Syncing while the game is running won't load new profiles or scores until it restarts.\n\nClose, sync, and relaunch automatically?")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val restartDesktop = desktopStatus.cloneHeroRunning
+                    val restartMsi = msiStatus.cloneHeroRunning
+                    syncConfirmRunningOpen = false
+                    scope.launch {
+                        syncing = true
+                        showBanner("Closing Clone Hero on $runningNames...")
+                        if (restartDesktop) api.stopPc(desktopUrl)
+                        if (restartMsi) api.stopPc(msiUrl)
+                        delay(800L)
+                        val res = api.smartSyncAll(desktopUrl, msiUrl, phoneAddr)
+                        if (restartDesktop) api.startPc(desktopUrl)
+                        if (restartMsi) api.startPc(msiUrl)
+                        showBanner(res.message + " (relaunched $runningNames)", !res.ok)
+                        refreshAllStatuses()
+                        syncing = false
+                    }
+                }) {
+                    Text("Close, Sync & Relaunch", color = ChColors.Green, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { syncConfirmRunningOpen = false }) { Text("Cancel") }
+                    TextButton(onClick = {
+                        syncConfirmRunningOpen = false
+                        scope.launch {
+                            syncing = true
+                            val res = api.smartSyncAll(desktopUrl, msiUrl, phoneAddr)
+                            showBanner(res.message, !res.ok)
+                            refreshAllStatuses()
+                            syncing = false
+                        }
+                    }) { Text("Sync Anyway") }
+                }
+            },
+        )
+    }
+
     if (adbPairOpen) {
         Dialog(
             onDismissRequest = { if (!pairBusy) adbPairOpen = false },
