@@ -47,6 +47,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import okio.source
@@ -632,8 +633,13 @@ class SunoApi {
         controls: ChartStyleControls,
     ): String = withContext(Dispatchers.IO) {
         val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+        var tempPrepared: PreparedMediaUpload? = null
         if (fileUri != null) {
-            mb.addFormDataPart("file", fileName ?: "suno_song.mp3", uriRequestBody(context, fileUri))
+            val origName = fileName ?: "suno_song.mp3"
+            val prep = prepareMediaForUpload(context, fileUri, origName, alwaysStripVideo = false)
+            tempPrepared = prep
+            val body = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, fileUri)
+            mb.addFormDataPart("file", prep.fileName, body)
         }
         mb.addFormDataPart("suno_url", sunoUrl.trim())
         mb.addFormDataPart("title", title.trim())
@@ -654,13 +660,17 @@ class SunoApi {
         mb.addFormDataPart("seed", if (controls.randomSeed) "" else controls.fixedSeed.trim())
         mb.addFormDataPart("parts", controls.parts.joinToString(","))
 
-        client.newCall(Request.Builder().url("$base/api/chart").post(mb.build()).build()).execute().use { r ->
-            val txt = r.body?.string().orEmpty()
-            if (!r.isSuccessful) {
-                val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
-                throw IllegalStateException(detail?.ifBlank { null } ?: "Upload failed (HTTP ${r.code})")
+        try {
+            client.newCall(Request.Builder().url("$base/api/chart").post(mb.build()).build()).execute().use { r ->
+                val txt = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                    throw IllegalStateException(detail?.ifBlank { null } ?: "Upload failed (HTTP ${r.code})")
+                }
+                JSONObject(txt).getString("job_id")
             }
-            JSONObject(txt).getString("job_id")
+        } finally {
+            tempPrepared?.tempFile?.delete()
         }
     }
 
@@ -674,8 +684,12 @@ class SunoApi {
     ): String = withContext(Dispatchers.IO) {
         val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
         val itemsMeta = JSONArray()
+        val tempFiles = mutableListOf<java.io.File>()
         for (f in files) {
-            mb.addFormDataPart("files", f.fileName, uriRequestBody(context, f.uri))
+            val prep = prepareMediaForUpload(context, f.uri, f.fileName, alwaysStripVideo = true)
+            prep.tempFile?.let { tempFiles.add(it) }
+            val body = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, f.uri)
+            mb.addFormDataPart("files", prep.fileName, body)
             itemsMeta.put(JSONObject().put("title", f.title.trim()).put("artist", artist.trim()))
         }
         val urlsArr = JSONArray()
@@ -705,13 +719,17 @@ class SunoApi {
         mb.addFormDataPart("seed", if (controls.randomSeed) "" else controls.fixedSeed.trim())
         mb.addFormDataPart("parts", controls.parts.joinToString(","))
 
-        client.newCall(Request.Builder().url("$base/api/batch").post(mb.build()).build()).execute().use { r ->
-            val txt = r.body?.string().orEmpty()
-            if (!r.isSuccessful) {
-                val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
-                throw IllegalStateException(detail?.ifBlank { null } ?: "Batch submit failed (HTTP ${r.code})")
+        try {
+            client.newCall(Request.Builder().url("$base/api/batch").post(mb.build()).build()).execute().use { r ->
+                val txt = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                    throw IllegalStateException(detail?.ifBlank { null } ?: "Batch submit failed (HTTP ${r.code})")
+                }
+                JSONObject(txt).getString("job_id")
             }
-            JSONObject(txt).getString("job_id")
+        } finally {
+            tempFiles.forEach { it.delete() }
         }
     }
 
@@ -723,9 +741,12 @@ class SunoApi {
         title: String,
     ): RecordingSessionInfo = withContext(Dispatchers.IO) {
         val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
-        mb.addFormDataPart("file", fileName, uriRequestBody(context, fileUri))
+        val prep = prepareMediaForUpload(context, fileUri, fileName, alwaysStripVideo = true)
+        val body = prep.tempFile?.asRequestBody(prep.mimeType.toMediaType()) ?: uriRequestBody(context, fileUri)
+        mb.addFormDataPart("file", prep.fileName, body)
         mb.addFormDataPart("title", title.trim())
-        client.newCall(Request.Builder().url("$base/api/session/analyze").post(mb.build()).build()).execute().use { r ->
+        try {
+            client.newCall(Request.Builder().url("$base/api/session/analyze").post(mb.build()).build()).execute().use { r ->
             val txt = r.body?.string().orEmpty()
             if (!r.isSuccessful) {
                 val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
@@ -746,13 +767,16 @@ class SunoApi {
                     )
                 }
             } else emptyList()
-            RecordingSessionInfo(
-                sessionId = j.getString("session_id"),
-                title = j.optString("title", "Long Recording"),
-                durationMs = j.optLong("duration_ms", 0L),
-                energyBins = bins,
-                initialSegments = segs,
-            )
+                RecordingSessionInfo(
+                    sessionId = j.getString("session_id"),
+                    title = j.optString("title", "Long Recording"),
+                    durationMs = j.optLong("duration_ms", 0L),
+                    energyBins = bins,
+                    initialSegments = segs,
+                )
+            }
+        } finally {
+            prep.tempFile?.delete()
         }
     }
 
