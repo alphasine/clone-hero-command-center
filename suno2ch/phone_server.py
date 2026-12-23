@@ -2002,7 +2002,7 @@ def _push_phone(folder: str) -> str:
         return "error: song folder missing"
     remote = f"{PHONE_SONGS_DIR}/Suno Originals/{folder}"
     try:
-        r = _adb_run(adb, ["-s", serial, "shell", f"mkdir -p {shlex.quote(remote)}"], timeout=10)
+        r = _adb_run(adb, ["-s", serial, "shell", f"mkdir -p {shlex.quote(remote)} && touch {shlex.quote(PHONE_SONGS_DIR + '/.nomedia')} {shlex.quote(PHONE_SONGS_DIR + '/Suno Originals/.nomedia')}"], timeout=10)
         if r.returncode != 0:
             return "offline: " + ((r.stderr or r.stdout).strip()[:160] or "mkdir failed")
         pushed = 0
