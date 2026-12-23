@@ -1038,6 +1038,9 @@ class SunoApi {
             val txt = r.body?.string().orEmpty()
             if (!r.isSuccessful) {
                 val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                if (r.code == 404 && (detail.isNullOrBlank() || detail.equals("Not Found", ignoreCase = true))) {
+                    throw IllegalStateException("Quick-Edit needs the latest server on this PC — tap Update PCs on the Play tab (or switch to Desktop).")
+                }
                 throw IllegalStateException(detail?.ifBlank { null } ?: "Edit failed (HTTP ${r.code})")
             }
             parseTakeInfo(JSONObject(txt).optJSONObject("take"))
