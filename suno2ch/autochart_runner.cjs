@@ -521,21 +521,28 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
       let wasMovedFromRepeat = false;
       const origHadForce = modFrets.includes(5);
       const origIsTap = modFrets.includes(6);
-      if (cascadeHopo && kept.length === 1) {
+      const isGuitarSingle = isGuitarLike && kept.length === 1 && (sectionName === "ExpertSingle" || sectionName === "HardSingle");
+      if (isGuitarSingle && prevSingleFret !== null && dt <= 96) {
         let curFret = kept[0];
         const origFret = curFret;
-        if (prevSingleFret !== null && curFret === prevSingleFret && dt <= 96) {
-          // Only cascade genuine fast HOPOs/taps (not forced-strum alternate picking or quarter notes).
-          const isFastForcedHopo = origHadForce && !origIsTap; // same-fret + N 5 => forced HOPO
+        const rawJump = curFret - prevSingleFret;
+        // Rule 1: Smooth fast 3-4 fret teleport jumps into natural, playable rainfall steps.
+        if (Math.abs(rawJump) >= 3 && maxFret >= 2) {
+          const dir = rawJump > 0 ? 1 : -1;
+          const stepSize = dt <= naturalHopoMaxDt ? 1 : 2;
+          curFret = Math.max(0, Math.min(maxFret, prevSingleFret + dir * stepSize));
+          kept = [curFret];
+        } else if (curFret === prevSingleFret && (cascadeHopo || ((origHadForce || origIsTap) && dt <= naturalHopoMaxDt)) && maxFret >= 1) {
+          // Rule 2: Break awkward fast same-fret double-HOPOs/taps into clean diagonal sweeps.
+          const isFastForcedHopo = origHadForce && !origIsTap;
           const isFastTap = origIsTap;
           const isFastUnflagged = !origHadForce && !origIsTap && dt <= naturalHopoMaxDt;
-          if ((isFastForcedHopo || isFastTap || isFastUnflagged) && maxFret >= 1) {
+          if (isFastForcedHopo || isFastTap || isFastUnflagged) {
             let nextFret = curFret + cascadeDir;
             if (nextFret > maxFret || nextFret < 0) {
               cascadeDir = -cascadeDir;
               nextFret = curFret + cascadeDir;
             }
-            // Prefer diagonal rainfall sweep over 2-fret bounce unless ultra-fast trill (dt <= 64)
             if (dt > 64 && prevPrevSingleFret !== null && nextFret === prevPrevSingleFret) {
               const altDir = -cascadeDir;
               const altFret = curFret + altDir;
@@ -560,12 +567,12 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
       }
       // In .chart format, N 5 is a FORCE TOGGLE (not "always HOPO"):
       //   different fret & dt <= 65 ticks -> ALREADY a natural HOPO (N 5 would flip it to a STRUM!).
-      //   If cascading changed the relation from same-fret forced HOPO (N 5) to different-fret at
-      //   dt <= 65 (either this note moved or the previous note moved), strip N 5 so Clone Hero plays
-      //   it as a natural HOPO instead of inverting it to a strum.
+      //   Rule 3: Strip N 5 on fast different-fret notes inside runs (prevents surprise mid-run
+      //   forced-strum combo breaks), and whenever a same-fret forced HOPO became different-fret.
       const wasSameFretForcedHopo =
         prevOrigSingleFret !== null && origSingleFret === prevOrigSingleFret && origHadForce && !origIsTap && dt <= naturalHopoMaxDt;
-      if ((wasMovedFromRepeat || wasSameFretForcedHopo) && kept.length === 1 && prevSingleFret !== null && kept[0] !== prevSingleFret && origHadForce && !origIsTap && dt <= naturalHopoMaxDt) {
+      const inFastRun = isGuitarSingle && prevSingleFret !== null && kept[0] !== prevSingleFret && dt <= naturalHopoMaxDt && (runLen >= 1 || wasMovedFromRepeat || wasSameFretForcedHopo);
+      if (origHadForce && !origIsTap && kept.length === 1 && prevSingleFret !== null && kept[0] !== prevSingleFret && dt <= naturalHopoMaxDt && (inFastRun || wasMovedFromRepeat || wasSameFretForcedHopo)) {
         modFrets = modFrets.filter((m) => m !== 5);
         fmap.delete(5);
       }

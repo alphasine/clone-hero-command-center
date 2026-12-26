@@ -123,17 +123,17 @@ const {
   assert(lines.some((l) => l.startsWith("576 = N 3")), "Slow repeated note (dt=192) must NOT be cascaded");
 }
 
-// 5c. autoHopoRuns does NOT force N 5 on a 2-note pair or a wide 3+ fret jump
+// 5c. autoHopoRuns does NOT force N 5 on a 2-note pair or a wide 3+ fret jump (at dt=120 > 96)
 {
   const body = [
     "192 = N 0 0",
     "288 = N 1 0", // dt=96, only 2nd note of pair -> do NOT force HOPO
-    "384 = N 4 0", // dt=96, 3-fret jump (1 -> 4) -> do NOT force HOPO
+    "408 = N 4 0", // dt=120, 3-fret jump (1 -> 4) -> do NOT force HOPO
   ].join("\n");
   const res = sanitizeTrackBody(body, "ExpertSingle", { knobHopos: "6" });
   const lines = res.text.split("\n").map((l) => l.trim());
   assert(!lines.some((l) => l.startsWith("288 = N 5")), "2-note pair must not be forced HOPO");
-  assert(!lines.some((l) => l.startsWith("384 = N 5")), "Wide 3-fret jump must not be forced HOPO");
+  assert(!lines.some((l) => l.startsWith("408 = N 5")), "Wide 3-fret jump must not be forced HOPO");
 }
 
 // 6. replaceChartSection preserves extra instrument sections & Events lyrics when inpainting ExpertSingle
@@ -191,6 +191,23 @@ const {
     assert.notStrictEqual(singleFrets[i], singleFrets[i - 1], `Same-fret double HOPO survived cascadeHopo: ${singleFrets}`);
   }
   assert(!lines.some((l) => /^(240|288|336) = N 5/.test(l)), "Moved fast note must strip N 5 so it stays a natural HOPO");
+}
+
+// 8. Clean Rainfall polish: strips surprise mid-run N 5 forced strums & smooths fast 3-4 fret teleport jumps
+{
+  const choppy = [
+    "192 = N 0 0",
+    "240 = N 4 0", // dt=48, 0 -> 4 teleport jump! Should smooth to fret 1
+    "240 = N 5 0", // surprise N 5 forced strum mid-run -> stripped!
+    "288 = N 0 0", // dt=48, 1 -> 0 smooth step
+    "288 = N 5 0", // surprise N 5 forced strum mid-run -> stripped!
+    "336 = N 3 0", // dt=48, 0 -> 3 teleport jump! Should smooth to fret 1
+  ].join("\n");
+  const res = sanitizeTrackBody(choppy, "ExpertSingle");
+  const lines = res.text.split("\n").map((l) => l.trim());
+  assert(!lines.some((l) => /^(240|288|336) = N 5/.test(l)), "Surprise mid-run N 5 forced strum must be stripped");
+  assert(lines.some((l) => l === "240 = N 1 0"), `Expected 0->4 fast jump smoothed to 1:\n${res.text}`);
+  assert(lines.some((l) => l === "336 = N 1 0"), `Expected 0->3 fast jump smoothed to 1:\n${res.text}`);
 }
 
 console.log("ALL AUTOCHART SANITIZE TESTS PASSED");
