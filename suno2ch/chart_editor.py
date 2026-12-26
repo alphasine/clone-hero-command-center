@@ -225,19 +225,28 @@ def convert_section_to_hopo(
     end_ms: int,
     cascade: bool = True,
 ) -> str:
-    """Keep note 1 strummed and promote subsequent single notes in [start_ms, end_ms] to Forced HOPO."""
+    """Keep note 1 strummed and promote subsequent single notes in [start_ms, end_ms] to HOPO.
+
+    In .chart format, N 5 is a FORCE TOGGLE:
+      - different fret & dt <= hopo_cutoff (65 ticks @ res 192) -> ALREADY a natural HOPO
+        (emitting N 5 would invert it into a forced STRUM!).
+      - different fret & dt > hopo_cutoff -> add N 5 to force HOPO.
+    """
     max_fret = max_fret_for(difficulty)
 
     def _xf(notes, mods, others, timeline: ChartTimeline):
         t0 = ms_to_tick(timeline, start_ms)
         t1 = ms_to_tick(timeline, end_ms)
+        hopo_cutoff = (65 * timeline.resolution) // 192
         in_ticks = sorted(tk for tk in notes.keys() if t0 <= tk <= t1)
         prev_fret: Optional[int] = None
+        prev_tick: Optional[int] = None
         direction = 1
         for idx, tk in enumerate(in_ticks):
             fmap = notes[tk]
             if len(fmap) != 1:
                 prev_fret = None
+                prev_tick = None
                 continue
             orig_f = next(iter(fmap.keys()))
             slen = fmap[orig_f]
@@ -262,9 +271,18 @@ def convert_section_to_hopo(
             elif prev_fret is not None and cur_f != prev_fret:
                 mset = set(mods.get(tk, set()))
                 mset.discard(6)
-                mset.add(5)
-                mods[tk] = mset
+                dt = tk - prev_tick if prev_tick is not None else hopo_cutoff + 1
+                if dt <= hopo_cutoff:
+                    # Already a natural HOPO: strip N 5 toggle so it isn't flipped to a strum
+                    mset.discard(5)
+                else:
+                    mset.add(5)
+                if mset:
+                    mods[tk] = mset
+                else:
+                    mods.pop(tk, None)
             prev_fret = cur_f
+            prev_tick = tk
         return notes, mods, others
 
     return _apply_to_section(chart_text, part, difficulty, _xf)
@@ -363,10 +381,117 @@ def stamp_tap_rhythm(
             return notes, mods, others
 
         frets = _diagonal_pattern(len(q_ticks), seed_frets, max_fret)
+        hopo_cutoff = (65 * timeline.resolution) // 192
         for idx, tk in enumerate(q_ticks):
             out_notes[tk] = {frets[idx]: 0}
             if hopo_mode and idx > 0 and frets[idx] != frets[idx - 1]:
-                out_mods[tk] = {5}
+                dt = tk - q_ticks[idx - 1]
+                # Only emit N 5 toggle when dt > hopo_cutoff (natural HOPOs need no flag).
+                if dt > hopo_cutoff:
+                    out_mods[tk] = {5}
+        return out_notes, out_mods, others
+
+    return _apply_to_section(chart_text, part, difficulty, _xf)
+
+
+def stamp_5lane_taps(
+    chart_text: str,
+    part: str,
+    difficulty: str,
+    start_ms: int,
+    end_ms: int,
+    lane_taps: list[dict[str, Any]],
+    hopo_mode: bool = True,
+    quantize_div: int = 4,
+    audio_onsets_ms: Optional[list[int]] = None,
+) -> str:
+    """Stamp recorded 5-lane taps (single notes & simultaneous chords) into [start_ms, end_ms].
+
+    Groups taps within 55ms into chords, optionally snaps clusters to nearest audio onset
+    within +/-70ms, clamps to allowed 2/3-note GH chords, and obeys the .chart N 5 toggle rule.
+    """
+    max_fret = max_fret_for(difficulty)
+
+    def _xf(notes, mods, others, timeline: ChartTimeline):
+        t0 = ms_to_tick(timeline, start_ms)
+        t1 = ms_to_tick(timeline, end_ms)
+        step = max(12, timeline.resolution // max(1, quantize_div))
+        hopo_cutoff = (65 * timeline.resolution) // 192
+
+        cleaned: list[tuple[int, int]] = []
+        for item in lane_taps:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ms = int(item.get("ms", -1))
+                lane = int(item.get("lane", -1))
+            except (TypeError, ValueError):
+                continue
+            if lane < 0 or lane > 4:
+                continue
+            if ms < start_ms - 120 or ms > end_ms + 120:
+                continue
+            cleaned.append((ms, min(max_fret, lane)))
+        cleaned.sort(key=lambda x: x[0])
+        if not cleaned:
+            return notes, mods, others
+
+        # Group simultaneous multi-finger taps within 55ms into chord clusters
+        clusters: list[tuple[int, set[int]]] = []
+        for ms, lane in cleaned:
+            if clusters and ms - clusters[-1][0] <= 55:
+                clusters[-1][1].add(lane)
+            else:
+                clusters.append((ms, {lane}))
+
+        sorted_onsets = sorted(int(o) for o in (audio_onsets_ms or []))
+
+        def _snap_to_onset(ms: int) -> int:
+            if not sorted_onsets:
+                return ms
+            best = ms
+            best_dist = 71
+            for o in sorted_onsets:
+                d = abs(o - ms)
+                if d < best_dist:
+                    best_dist = d
+                    best = o
+                elif o > ms + 71:
+                    break
+            return best
+
+        # Map clusters to quantized ticks, merging collisions gracefully
+        by_tick: dict[int, set[int]] = {}
+        for ms, lane_set in clusters:
+            snapped_ms = _snap_to_onset(ms)
+            raw_tk = ms_to_tick(timeline, max(0.0, float(snapped_ms)))
+            q_tk = max(0, int(round(raw_tk / step)) * step)
+            by_tick.setdefault(q_tk, set()).update(lane_set)
+
+        out_notes = {tk: fmap for tk, fmap in notes.items() if not (t0 <= tk <= t1)}
+        out_mods = {tk: set(m) for tk, m in mods.items() if not (t0 <= tk <= t1)}
+
+        q_ticks = sorted(by_tick.keys())
+        prev_single_fret: Optional[int] = None
+        prev_single_tick: Optional[int] = None
+        for idx, tk in enumerate(q_ticks):
+            allowed = _clamp_chord(sorted(by_tick[tk]), max_fret)
+            if not allowed:
+                continue
+            out_notes[tk] = {f: 0 for f in allowed}
+            out_mods.pop(tk, None)
+            if len(allowed) == 1:
+                cur_f = allowed[0]
+                if hopo_mode and idx > 0 and prev_single_fret is not None and cur_f != prev_single_fret:
+                    dt = tk - (prev_single_tick or tk)
+                    if dt > hopo_cutoff:
+                        out_mods[tk] = {5}
+                prev_single_fret = cur_f
+                prev_single_tick = tk
+            else:
+                prev_single_fret = None
+                prev_single_tick = None
+
         return out_notes, out_mods, others
 
     return _apply_to_section(chart_text, part, difficulty, _xf)
@@ -456,6 +581,7 @@ def apply_chart_edit(
     src_chart_path: Path,
     dst_chart_path: Path,
     payload: dict[str, Any],
+    audio_path: Optional[Path] = None,
 ) -> tuple[Path, str]:
     """Run an edit-section action from JSON payload and write the edited chart to dst_chart_path."""
     text = src_chart_path.read_text(encoding="utf-8-sig", errors="replace")
@@ -485,6 +611,42 @@ def apply_chart_edit(
             hopo_mode=bool(payload.get("hopo_mode", True)),
         )
         label = f"Tap Rhythm ({len(taps)} taps)"
+    elif action == "stamp_5lane":
+        lane_taps = payload.get("lane_taps") or []
+        if not isinstance(lane_taps, list) or not lane_taps:
+            raise ValueError("No 5-lane taps recorded")
+        onsets_ms: Optional[list[int]] = None
+        if bool(payload.get("snap_to_audio", True)) and audio_path is not None and Path(audio_path).is_file():
+            try:
+                import mir_analyzer
+                onsets_ms = mir_analyzer.extract_onsets_ms(Path(audio_path), start_ms=start_ms, end_ms=end_ms)
+            except Exception:
+                onsets_ms = None
+        edited = stamp_5lane_taps(
+            text, part, diff, start_ms, end_ms,
+            lane_taps,
+            hopo_mode=bool(payload.get("hopo_mode", True)),
+            audio_onsets_ms=onsets_ms,
+        )
+        label = f"5-Lane Record ({len(lane_taps)} taps)"
+    elif action == "viterbi_smooth":
+        import mir_analyzer
+        import player_tuner
+
+        mir_data = None
+        if audio_path is not None and Path(audio_path).is_file():
+            try:
+                mir_data = mir_analyzer.analyze_audio_mir(Path(audio_path), start_ms=start_ms, end_ms=end_ms)
+            except Exception:
+                mir_data = None
+        profile = player_tuner.load_player_profile(src_chart_path.parent.parent)
+        edited = player_tuner.viterbi_smooth_section(
+            text, part, diff, start_ms, end_ms,
+            mir_data=mir_data,
+            profile=profile,
+            prefer_hopo=bool(payload.get("prefer_hopo", False)),
+        )
+        label = "AI Pitch-Smooth"
     elif action == "edit_note":
         note_ms = int(payload.get("note_ms", start_ms))
         note_action = str(payload.get("note_action") or "").strip().lower()

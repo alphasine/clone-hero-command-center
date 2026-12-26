@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $SongsDir | Out-Null
 
 $ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-foreach ($f in @("suno2ch.py", "validate_chart.py", "phone_server.py", "chart_inspector.py", "takes_store.py", "mobile_ui.html", "autochart_runner.cjs", "requirements.txt")) {
+foreach ($f in @("suno2ch.py", "validate_chart.py", "phone_server.py", "chart_editor.py", "chart_inspector.py", "mir_analyzer.py", "player_tuner.py", "recording_splitter.py", "takes_store.py", "mobile_ui.html", "autochart_runner.cjs", "requirements.txt")) {
     $src = Join-Path $ScriptRoot $f
     if ((Test-Path $src) -and ($ScriptRoot -ne $InstallDir)) {
         Copy-Item -Force $src (Join-Path $InstallDir $f)

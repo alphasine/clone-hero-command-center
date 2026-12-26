@@ -11,6 +11,8 @@ $SunoFiles = @(
     "phone_server.py",
     "chart_editor.py",
     "chart_inspector.py",
+    "mir_analyzer.py",
+    "player_tuner.py",
     "recording_splitter.py",
     "takes_store.py",
     "mobile_ui.html",

@@ -40,6 +40,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlin.math.abs
 import kotlin.math.cos
@@ -107,11 +108,20 @@ fun TapPlayDialog(
     song: SunoSongRow,
     initialChart: PreviewChart? = null,
     initialDiff: String = "medium",
+    initialTakeId: String = "live",
+    onTunedTakeCreated: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("tap_mode_prefs", Context.MODE_PRIVATE) }
+
+    var activeTakeId by remember { mutableStateOf(initialTakeId) }
+    var tuneBusy by remember { mutableStateOf(false) }
+    var tuneResult by remember { mutableStateOf<PlayTuneResult?>(null) }
+    var tuneError by remember { mutableStateOf<String?>(null) }
+    var rerankStatus by remember { mutableStateOf<String?>(null) }
 
     var chart by remember { mutableStateOf(initialChart) }
     var loading by remember { mutableStateOf(initialChart == null) }
@@ -297,6 +307,9 @@ fun TapPlayDialog(
     fun startSong() {
         savePrefs()
         resetGameState()
+        tuneResult = null
+        tuneError = null
+        rerankStatus = null
         finished = false
         paused = false
         started = true
@@ -646,7 +659,15 @@ fun TapPlayDialog(
                 }
 
                 finished -> {
-                    // Arcade Results Screen
+                    // Arcade Results Screen + Play-Recording Auto-Tune
+                    val telemetry = remember(finished, score, missCount, overtapCount, notes.size) {
+                        session.exportTelemetry()
+                    }
+                    val timingLabel = when {
+                        kotlin.math.abs(telemetry.medianSignedDtMs) < 8L -> "On beat"
+                        telemetry.medianSignedDtMs > 0L -> "${telemetry.medianSignedDtMs}ms early"
+                        else -> "${-telemetry.medianSignedDtMs}ms late"
+                    }
                     Column(
                         Modifier.fillMaxSize().padding(22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -665,7 +686,7 @@ fun TapPlayDialog(
                             }
                         }
 
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             val gradeColor = when (result.grade) {
                                 "S+", "S" -> Color(0xFFFFD426)
                                 "A" -> ChColors.Green
@@ -675,7 +696,7 @@ fun TapPlayDialog(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(106.dp)
+                                    .size(92.dp)
                                     .clip(CircleShape)
                                     .background(
                                         Brush.radialGradient(
@@ -683,11 +704,17 @@ fun TapPlayDialog(
                                         )
                                     ),
                             ) {
-                                Text(result.grade, fontSize = 48.sp, fontWeight = FontWeight.Black, color = gradeColor)
+                                Text(result.grade, fontSize = 42.sp, fontWeight = FontWeight.Black, color = gradeColor)
                             }
-                            Text(song.name, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${"%,d".format(result.score)} pts", fontSize = 30.sp, fontWeight = FontWeight.Black, color = ChColors.Cyan)
-                            Text("${"%.1f".format(result.accuracy)}% Accuracy  ·  Max Combo ${result.maxCombo}", fontSize = 13.sp, color = ChColors.Muted)
+                            Text(song.name, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${"%,d".format(result.score)} pts", fontSize = 26.sp, fontWeight = FontWeight.Black, color = ChColors.Cyan)
+                            Text("${"%.1f".format(result.accuracy)}%  ·  Max Combo ${result.maxCombo}", fontSize = 12.5.sp, color = ChColors.Muted)
+                            Text(
+                                "Timing: $timingLabel  ·  ${result.miss} miss  ·  ${telemetry.partialChordNoteIndices.size} chord slips",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF93C5FD),
+                            )
 
                             Surface(
                                 color = ChColors.Surface,
@@ -695,11 +722,173 @@ fun TapPlayDialog(
                                 shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                                     StatCol("PERFECT", result.perfect, Color(0xFF38F2FF))
                                     StatCol("GREAT", result.great, ChColors.Green)
                                     StatCol("GOOD", result.good, Color(0xFFFACC15))
                                     StatCol("MISS", result.miss, ChColors.Red)
+                                }
+                            }
+
+                            // Auto-Tune from this recorded playthrough
+                            Surface(
+                                color = ChColors.Surface,
+                                border = BorderStroke(1.dp, ChColors.PurpleBright.copy(alpha = 0.45f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    val tr = tuneResult
+                                    if (tr != null && !tr.takeId.isNullOrBlank()) {
+                                        Text(
+                                            "Tuned Draft Ready · ${tr.summary}",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = ChColors.Green,
+                                        )
+                                        val backendLabel = if (tr.mirBackend == "basic_pitch_onnx") "Basic Pitch ONNX + Viterbi" else "Spectral + Viterbi"
+                                        Text(
+                                            "${tr.takeLabel}  ($backendLabel)",
+                                            fontSize = 10.5.sp,
+                                            color = Color(0xFF94A3B8),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            IconChipButton(
+                                                icon = Icons.Rounded.PlayArrow,
+                                                text = "Play Tuned Draft",
+                                                containerColor = ChColors.Green,
+                                                contentColor = ChColors.GreenDark,
+                                                modifier = Modifier.weight(1f).height(40.dp),
+                                                onClick = {
+                                                    val newId = tr.takeId
+                                                    scope.launch {
+                                                        try {
+                                                            val reloaded = api.getChart(base, song.folder, takeId = newId)
+                                                            chart = reloaded
+                                                            activeTakeId = newId
+                                                            startSong()
+                                                        } catch (e: Exception) {
+                                                            tuneError = e.message ?: "Could not load draft"
+                                                        }
+                                                    }
+                                                },
+                                            )
+                                            IconChipButton(
+                                                icon = Icons.Rounded.Compare,
+                                                text = "Compare",
+                                                containerColor = ChColors.SurfaceHigh,
+                                                borderColor = ChColors.Cyan.copy(alpha = 0.6f),
+                                                contentColor = ChColors.Cyan,
+                                                modifier = Modifier.weight(0.75f).height(40.dp),
+                                                onClick = {
+                                                    onTunedTakeCreated?.invoke(tr.takeId)
+                                                    onDismiss()
+                                                },
+                                            )
+                                        }
+                                    } else {
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Button(
+                                                enabled = !tuneBusy,
+                                                onClick = {
+                                                    tuneBusy = true
+                                                    tuneError = null
+                                                    rerankStatus = null
+                                                    scope.launch {
+                                                        try {
+                                                            val res = api.tuneFromPlay(
+                                                                base = base,
+                                                                folder = song.folder,
+                                                                part = "guitar",
+                                                                difficulty = selectedDiff,
+                                                                telemetry = telemetry,
+                                                                baseTake = activeTakeId,
+                                                                mode = "auto_tune",
+                                                            )
+                                                            tuneResult = res
+                                                        } catch (e: Exception) {
+                                                            tuneError = e.message ?: "Auto-Tune failed"
+                                                        } finally {
+                                                            tuneBusy = false
+                                                        }
+                                                    }
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED), contentColor = Color.White),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.weight(1f).height(42.dp),
+                                            ) {
+                                                if (tuneBusy && rerankStatus == null) {
+                                                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Color.White)
+                                                    Spacer(Modifier.width(6.dp))
+                                                } else {
+                                                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(5.dp))
+                                                }
+                                                Text("Tune Chart From Run", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                            }
+                                        }
+                                        if (result.miss >= 5) {
+                                            OutlinedButton(
+                                                enabled = !tuneBusy,
+                                                onClick = {
+                                                    tuneBusy = true
+                                                    tuneError = null
+                                                    rerankStatus = "Starting AI Best-of-3..."
+                                                    scope.launch {
+                                                        try {
+                                                            val start = api.tuneFromPlay(
+                                                                base = base,
+                                                                folder = song.folder,
+                                                                part = "guitar",
+                                                                difficulty = selectedDiff,
+                                                                telemetry = telemetry,
+                                                                baseTake = activeTakeId,
+                                                                mode = "rerank_inpaint",
+                                                            )
+                                                            val jid = start.jobId ?: throw IllegalStateException("No job ID returned")
+                                                            while (true) {
+                                                                delay(1500L)
+                                                                val st = api.job(base, jid)
+                                                                rerankStatus = st.message.ifBlank { "${st.pct}%" }
+                                                                if (st.status == "done") {
+                                                                    val newId = st.draftTakeId ?: st.draftTake?.id
+                                                                    val winLabel = st.draftTake?.label ?: "AI Best-of-3 winner"
+                                                                    tuneResult = PlayTuneResult(
+                                                                        ok = true,
+                                                                        takeId = newId,
+                                                                        takeLabel = winLabel,
+                                                                        summary = st.message.ifBlank { "AI Best-of-3 winner ready" },
+                                                                        timingShiftMs = 0,
+                                                                        hotspotsFixed = 1,
+                                                                        mirBackend = "basic_pitch_onnx",
+                                                                    )
+                                                                    rerankStatus = null
+                                                                    break
+                                                                } else if (st.status == "error") {
+                                                                    throw IllegalStateException(st.message.ifBlank { "Rerank failed" })
+                                                                }
+                                                            }
+                                                        } catch (e: Exception) {
+                                                            tuneError = e.message ?: "Rerank failed"
+                                                            rerankStatus = null
+                                                        } finally {
+                                                            tuneBusy = false
+                                                        }
+                                                    }
+                                                },
+                                                modifier = Modifier.fillMaxWidth().height(36.dp),
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.45f)),
+                                            ) {
+                                                Text(rerankStatus ?: "AI Best-of-3 Rerank", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ChColors.Cyan)
+                                            }
+                                        }
+                                    }
+                                    if (!tuneError.isNullOrBlank()) {
+                                        Text(tuneError!!, fontSize = 10.5.sp, color = ChColors.Red)
+                                    }
                                 }
                             }
                         }
@@ -710,7 +899,7 @@ fun TapPlayDialog(
                                 text = "Play Again",
                                 containerColor = ChColors.Green,
                                 contentColor = ChColors.GreenDark,
-                                modifier = Modifier.weight(1f).height(52.dp),
+                                modifier = Modifier.weight(1f).height(50.dp),
                                 onClick = { startSong() },
                             )
                             IconChipButton(
@@ -719,7 +908,7 @@ fun TapPlayDialog(
                                 containerColor = ChColors.SurfaceHigh,
                                 borderColor = ChColors.Border,
                                 contentColor = ChColors.Text,
-                                modifier = Modifier.weight(0.7f).height(52.dp),
+                                modifier = Modifier.weight(0.7f).height(50.dp),
                                 onClick = onDismiss,
                             )
                         }
@@ -1221,6 +1410,20 @@ fun TapPlayDialog(
                                                 fontWeight = FontWeight.ExtraBold,
                                                 color = if (feverActive || canFever) ChColors.GreenDark else ChColors.Cyan,
                                             )
+                                        }
+                                    }
+                                    Surface(
+                                        color = ChColors.SurfaceHigh.copy(alpha = 0.85f),
+                                        border = BorderStroke(1.dp, ChColors.Red.copy(alpha = 0.55f)),
+                                        shape = RoundedCornerShape(999.dp),
+                                    ) {
+                                        Row(
+                                            Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Box(Modifier.size(6.dp).clip(CircleShape).background(ChColors.Red))
+                                            Text("REC", fontSize = 9.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
                                         }
                                     }
                                     IconButton(

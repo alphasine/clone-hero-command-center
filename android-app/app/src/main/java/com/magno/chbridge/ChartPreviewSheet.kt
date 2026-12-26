@@ -248,8 +248,11 @@ fun ChartPreviewDialog(
 
     // Manual Quick-Edit & Tap-to-Guide state
     var redoSubTab by remember { mutableStateOf("quick") } // "ai" | "quick" | "tap"
+    var tapMode5Lane by remember { mutableStateOf(false) }
     var recordingTaps by remember { mutableStateOf(false) }
     var recordedTapsMs by remember { mutableStateOf<List<Long>>(emptyList()) }
+    var recordedLaneTaps by remember { mutableStateOf<List<Pair<Long, Int>>>(emptyList()) }
+    var snapToAudio by remember { mutableStateOf(true) }
     var tapHopoMode by remember { mutableStateOf(true) }
     var quickEditBusy by remember { mutableStateOf(false) }
 
@@ -1792,6 +1795,7 @@ fun ChartPreviewDialog(
                             action: String,
                             deltaMs: Int = 0,
                             taps: List<Long> = emptyList(),
+                            laneTaps: List<Pair<Long, Int>> = emptyList(),
                             noteMs: Long = playheadMs.longValue,
                             noteAction: String = "",
                             fret: Int? = null,
@@ -1814,6 +1818,8 @@ fun ChartPreviewDialog(
                                         baseTake = activeBaseTakeId,
                                         deltaMs = deltaMs,
                                         tapTimestampsMs = taps,
+                                        laneTaps = laneTaps,
+                                        snapToAudio = snapToAudio,
                                         hopoMode = tapHopoMode,
                                         noteMs = noteMs,
                                         noteAction = noteAction,
@@ -1827,6 +1833,9 @@ fun ChartPreviewDialog(
                                         if (action == "stamp_taps") {
                                             recordingTaps = false
                                             recordedTapsMs = emptyList()
+                                        } else if (action == "stamp_5lane") {
+                                            recordingTaps = false
+                                            recordedLaneTaps = emptyList()
                                         }
                                     }
                                 } catch (e: CancellationException) {
@@ -1884,6 +1893,18 @@ fun ChartPreviewDialog(
                             )
                             Surface(
                                 color = ChColors.SurfaceHigh,
+                                border = BorderStroke(1.dp, ChColors.PurpleBright.copy(alpha = 0.5f)),
+                                shape = RoundedCornerShape(10.dp),
+                                onClick = { runInstantEdit("viterbi_smooth") },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                                    Text("Pitch-Smooth (AI)", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = ChColors.PurpleBright)
+                                    Text("Re-frets Bars $inpaintStartBar–$inpaintEndBar via Basic Pitch + Viterbi to match melody & cut wild jumps.", fontSize = 10.5.sp, color = Color(0xFFCBD5E1))
+                                }
+                            }
+                            Surface(
+                                color = ChColors.SurfaceHigh,
                                 border = BorderStroke(1.dp, ChColors.Green.copy(alpha = 0.45f)),
                                 shape = RoundedCornerShape(10.dp),
                                 onClick = { runInstantEdit("hopo_run") },
@@ -1923,9 +1944,33 @@ fun ChartPreviewDialog(
                                 }
                             }
                         } else {
-                            // Tap-to-Guide Rhythm Stamp Recorder
+                            // Tap-to-Guide Rhythm Stamp Recorder (1-Btn Rhythm | 5-Lane Multi-Touch)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                FilterChip(
+                                    selected = !tapMode5Lane,
+                                    onClick = { tapMode5Lane = false; recordingTaps = false },
+                                    label = { Text("1-Btn Rhythm", fontSize = 10.5.sp, fontWeight = FontWeight.Bold) },
+                                )
+                                FilterChip(
+                                    selected = tapMode5Lane,
+                                    onClick = { tapMode5Lane = true; recordingTaps = false },
+                                    label = { Text("5-Lane Record", fontSize = 10.5.sp, fontWeight = FontWeight.Bold) },
+                                )
+                                if (tapMode5Lane) {
+                                    FilterChip(
+                                        selected = snapToAudio,
+                                        onClick = { snapToAudio = !snapToAudio },
+                                        label = { Text("Snap Audio", fontSize = 10.sp) },
+                                    )
+                                }
+                            }
                             Text(
-                                "1) Tap Record Taps · 2) Tap the glowing pad to the beat · 3) Tap Stamp Rhythm to save as Draft B.",
+                                if (tapMode5Lane) "1) Tap Record · 2) Play the 5 fret pads (chords work!) · 3) Stamp as Draft B."
+                                else "1) Tap Record Taps · 2) Tap the glowing pad to the beat · 3) Tap Stamp Rhythm to save as Draft B.",
                                 fontSize = 11.sp,
                                 color = Color(0xFF94A3B8),
                             )
@@ -1941,6 +1986,7 @@ fun ChartPreviewDialog(
                                             player.pause()
                                         } else {
                                             recordedTapsMs = emptyList()
+                                            recordedLaneTaps = emptyList()
                                             recordingTaps = true
                                             loopEnabled = true
                                             loopStartMs = secStartMs
@@ -1964,43 +2010,111 @@ fun ChartPreviewDialog(
                                     onClick = { tapHopoMode = !tapHopoMode },
                                     label = { Text("HOPO", fontSize = 10.5.sp) },
                                 )
-                                if (recordedTapsMs.isNotEmpty()) {
-                                    TextButton(onClick = { recordedTapsMs = emptyList() }) {
+                                if (recordedTapsMs.isNotEmpty() || recordedLaneTaps.isNotEmpty()) {
+                                    TextButton(onClick = { recordedTapsMs = emptyList(); recordedLaneTaps = emptyList() }) {
                                         Text("Clear", fontSize = 11.sp, color = ChColors.Muted)
                                     }
                                 }
                             }
-                            Surface(
-                                color = if (recordingTaps) ChColors.Cyan.copy(alpha = 0.24f) else ChColors.SurfaceHigh,
-                                border = BorderStroke(1.dp, if (recordingTaps) ChColors.Cyan else ChColors.Border),
-                                shape = RoundedCornerShape(14.dp),
-                                onClick = {
-                                    val nowMs = player.currentPosition.coerceAtLeast(secStartMs)
-                                    recordedTapsMs = recordedTapsMs + nowMs
-                                },
-                                modifier = Modifier.fillMaxWidth().height(64.dp),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        if (recordingTaps) "TAP HERE TO THE BEAT  (${recordedTapsMs.size} taps)"
-                                        else if (recordedTapsMs.isNotEmpty()) "${recordedTapsMs.size} taps ready — tap Stamp below"
-                                        else "Tap Record Taps above, then tap here",
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = if (recordingTaps) Color.White else ChColors.Cyan,
+                            if (tapMode5Lane) {
+                                val laneColors = listOf(Color(0xFF22C55E), Color(0xFFEF4444), Color(0xFFFACC15), Color(0xFF3B82F6), Color(0xFFF97316))
+                                val laneLetters = listOf("G", "R", "Y", "B", "O")
+                                val activePadLanes = remember { mutableStateListOf(false, false, false, false, false) }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(68.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0xFF0B1120))
+                                        .pointerInput(recordingTaps, secStartMs) {
+                                            awaitPointerEventScope {
+                                                while (true) {
+                                                    val ev = awaitPointerEvent()
+                                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                                    val nowPressed = BooleanArray(5)
+                                                    for (chg in ev.changes) {
+                                                        if (chg.pressed) {
+                                                            val lane = ((chg.position.x / w) * 5f).toInt().coerceIn(0, 4)
+                                                            nowPressed[lane] = true
+                                                            if (!chg.previousPressed) {
+                                                                val nowMs = player.currentPosition.coerceAtLeast(secStartMs)
+                                                                recordedLaneTaps = recordedLaneTaps + (nowMs to lane)
+                                                            }
+                                                        }
+                                                    }
+                                                    for (l in 0..4) activePadLanes[l] = nowPressed[l]
+                                                }
+                                            }
+                                        },
+                                ) {
+                                    Row(Modifier.fillMaxSize().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        for (l in 0..4) {
+                                            val isDown = activePadLanes[l]
+                                            val col = laneColors[l]
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(col.copy(alpha = if (isDown) 0.78f else if (recordingTaps) 0.34f else 0.18f)),
+                                            ) {
+                                                Text(laneLetters[l], fontSize = 15.sp, fontWeight = FontWeight.Black, color = Color.White)
+                                            }
+                                        }
+                                    }
+                                }
+                                Text(
+                                    if (recordingTaps) "Recording 5 lanes — ${recordedLaneTaps.size} tap(s)"
+                                    else if (recordedLaneTaps.isNotEmpty()) "${recordedLaneTaps.size} 5-lane tap(s) ready — stamp below"
+                                    else "Tap Record above, then tap or chord on G/R/Y/B/O",
+                                    fontSize = 10.5.sp,
+                                    color = if (recordingTaps) ChColors.Cyan else Color(0xFF94A3B8),
+                                )
+                                if (recordedLaneTaps.isNotEmpty()) {
+                                    HeroGradientButton(
+                                        icon = Icons.Rounded.CheckCircle,
+                                        text = "Stamp ${recordedLaneTaps.size} 5-Lane Taps as Draft B",
+                                        colors = listOf(Color(0xFF06B6D4), Color(0xFF3B82F6)),
+                                        contentColor = Color.White,
+                                        enabled = !quickEditBusy && !jobRunning,
+                                        height = 44.dp,
+                                        onClick = { runInstantEdit("stamp_5lane", laneTaps = recordedLaneTaps) },
                                     )
                                 }
-                            }
-                            if (recordedTapsMs.isNotEmpty()) {
-                                HeroGradientButton(
-                                    icon = Icons.Rounded.CheckCircle,
-                                    text = "Stamp ${recordedTapsMs.size} Taps as Draft B",
-                                    colors = listOf(Color(0xFF06B6D4), Color(0xFF3B82F6)),
-                                    contentColor = Color.White,
-                                    enabled = !quickEditBusy && !jobRunning,
-                                    height = 44.dp,
-                                    onClick = { runInstantEdit("stamp_taps", taps = recordedTapsMs) },
-                                )
+                            } else {
+                                Surface(
+                                    color = if (recordingTaps) ChColors.Cyan.copy(alpha = 0.24f) else ChColors.SurfaceHigh,
+                                    border = BorderStroke(1.dp, if (recordingTaps) ChColors.Cyan else ChColors.Border),
+                                    shape = RoundedCornerShape(14.dp),
+                                    onClick = {
+                                        val nowMs = player.currentPosition.coerceAtLeast(secStartMs)
+                                        recordedTapsMs = recordedTapsMs + nowMs
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(64.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            if (recordingTaps) "TAP HERE TO THE BEAT  (${recordedTapsMs.size} taps)"
+                                            else if (recordedTapsMs.isNotEmpty()) "${recordedTapsMs.size} taps ready — tap Stamp below"
+                                            else "Tap Record Taps above, then tap here",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (recordingTaps) Color.White else ChColors.Cyan,
+                                        )
+                                    }
+                                }
+                                if (recordedTapsMs.isNotEmpty()) {
+                                    HeroGradientButton(
+                                        icon = Icons.Rounded.CheckCircle,
+                                        text = "Stamp ${recordedTapsMs.size} Taps as Draft B",
+                                        colors = listOf(Color(0xFF06B6D4), Color(0xFF3B82F6)),
+                                        contentColor = Color.White,
+                                        enabled = !quickEditBusy && !jobRunning,
+                                        height = 44.dp,
+                                        onClick = { runInstantEdit("stamp_taps", taps = recordedTapsMs) },
+                                    )
+                                }
                             }
 
                             HorizontalDivider(color = Color(0xFF262D40))
@@ -2318,6 +2432,21 @@ fun ChartPreviewDialog(
             song = song,
             initialChart = displayedChart,
             initialDiff = selectedDiff,
+            initialTakeId = if (viewingDraft && draftTake != null) draftTake!!.id else "live",
+            onTunedTakeCreated = { newTakeId ->
+                scope.launch {
+                    try {
+                        refreshTakes(activeBase)
+                        val info = takes.firstOrNull { it.id == newTakeId }
+                        if (info != null) {
+                            loadDraftTake(activeBase, info)
+                            viewingDraft = true
+                            jobMsg = "Loaded tuned run (${info.label}) as Draft B for A/B compare!"
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            },
             onDismiss = { playGameOpen = false },
         )
     }

@@ -100,20 +100,40 @@ const {
   assert(/= S 2 \d+/.test(withSynth), "Failed to synthesize S 2 phrase");
 }
 
-// 5b. Diagonal Rainfall cascade & auto-promoted HOPO runs (keeps note 1 strum anchor)
+// 5b. Diagonal Rainfall cascade & accurate HOPO force-flag handling:
+//   - N 5 is a FORCE TOGGLE in .chart format: dt <= 65 different-fret notes are ALREADY natural HOPOs
+//     so autoHopoRuns must NOT emit N 5 on them (which would invert them to forced strums!).
+//   - runLen >= 3 with dt in (65, 128] and step <= 2 SHOULD receive N 5 (force HOPO).
+//   - Same-fret fast repeated note cascades forward cleanly.
 {
   const runBody = [
     "192 = N 0 0",
-    "288 = N 1 0",
-    "384 = N 1 0",
-    "480 = N 2 0",
+    "240 = N 1 0", // dt=48, natural HOPO -> must NOT get N 5 toggle
+    "288 = N 1 0", // dt=48, repeat -> cascades to 2, natural HOPO -> must NOT get N 5 toggle
+    "384 = N 3 0", // dt=96, runLen=4, step=1 -> NOT natural HOPO -> SHOULD get N 5 force HOPO
+    "576 = N 3 0", // dt=192 -> slow repeated strum, must NOT be rewritten
   ].join("\n");
   const res = sanitizeTrackBody(runBody, "ExpertSingle", { cascadeHopo: true, knobHopos: "6" });
   const lines = res.text.split("\n").map((l) => l.trim());
   assert(!lines.some((l) => l.startsWith("192 = N 5")), "First note of phrase must stay a strum anchor");
-  assert(lines.some((l) => l.startsWith("288 = N 5")), "Note 2 of fast run should be promoted to Forced HOPO");
-  assert(lines.some((l) => l.startsWith("384 = N 2")), "Same-fret repeated note should cascade forward to fret 2");
-  assert(lines.some((l) => l.startsWith("384 = N 5")), "Note 3 of fast run should be Forced HOPO");
+  assert(!lines.some((l) => l.startsWith("240 = N 5")), "Natural 16th-note HOPO (dt=48) must NOT get N 5 toggle");
+  assert(lines.some((l) => l.startsWith("288 = N 2")), "Same-fret fast note should cascade forward to fret 2");
+  assert(!lines.some((l) => l.startsWith("288 = N 5")), "Cascaded fast different-fret note (dt=48) must stay natural HOPO");
+  assert(lines.some((l) => l.startsWith("384 = N 5")), "Note in 3+ note melodic run at dt=96 should be forced HOPO");
+  assert(lines.some((l) => l.startsWith("576 = N 3")), "Slow repeated note (dt=192) must NOT be cascaded");
+}
+
+// 5c. autoHopoRuns does NOT force N 5 on a 2-note pair or a wide 3+ fret jump
+{
+  const body = [
+    "192 = N 0 0",
+    "288 = N 1 0", // dt=96, only 2nd note of pair -> do NOT force HOPO
+    "384 = N 4 0", // dt=96, 3-fret jump (1 -> 4) -> do NOT force HOPO
+  ].join("\n");
+  const res = sanitizeTrackBody(body, "ExpertSingle", { knobHopos: "6" });
+  const lines = res.text.split("\n").map((l) => l.trim());
+  assert(!lines.some((l) => l.startsWith("288 = N 5")), "2-note pair must not be forced HOPO");
+  assert(!lines.some((l) => l.startsWith("384 = N 5")), "Wide 3-fret jump must not be forced HOPO");
 }
 
 // 6. replaceChartSection preserves extra instrument sections & Events lyrics when inpainting ExpertSingle
@@ -147,6 +167,7 @@ const {
 }
 
 // 7. cascadeHopo ("Rainfall Flow") eliminates same-fret double HOPOs into diagonal cascades
+//    and strips N 5 toggle on moved fast notes (dt <= 65) so Clone Hero plays them as natural HOPOs.
 {
   const repeatedHopos = [
     "192 = N 2 0",
@@ -159,15 +180,17 @@ const {
     "336 = N 5 0",
   ].join("\n");
   const res = sanitizeTrackBody(repeatedHopos, "ExpertSingle", { cascadeHopo: true });
+  const lines = res.text.split("\n").map((l) => l.trim());
   const singleFrets = [];
-  for (const line of res.text.split("\n")) {
-    const m = line.trim().match(/^(\d+)\s*=\s*N\s+([0-4])\s+\d+$/);
+  for (const line of lines) {
+    const m = line.match(/^(\d+)\s*=\s*N\s+([0-4])\s+\d+$/);
     if (m) singleFrets.push(Number(m[2]));
   }
   assert.strictEqual(singleFrets.length, 4);
   for (let i = 1; i < singleFrets.length; i += 1) {
     assert.notStrictEqual(singleFrets[i], singleFrets[i - 1], `Same-fret double HOPO survived cascadeHopo: ${singleFrets}`);
   }
+  assert(!lines.some((l) => /^(240|288|336) = N 5/.test(l)), "Moved fast note must strip N 5 so it stays a natural HOPO");
 }
 
 console.log("ALL AUTOCHART SANITIZE TESTS PASSED");

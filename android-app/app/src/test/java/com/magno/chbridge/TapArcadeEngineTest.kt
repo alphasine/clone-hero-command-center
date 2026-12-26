@@ -158,4 +158,41 @@ class TapArcadeEngineTest {
             personalBestKeys("SongA", "expert", h2).first,
         )
     }
+
+    @Test
+    fun telemetryRecordsSignedDtPartialChordsMissesAndResetsCleanly() {
+        val notes = listOf(
+            TapNote(ms = 1000L, durMs = 0L, mask = 1, flags = 0),
+            TapNote(ms = 2000L, durMs = 0L, mask = 2, flags = 0),
+            TapNote(ms = 3000L, durMs = 0L, mask = (1 shl 0) or (1 shl 1), flags = 0),
+            TapNote(ms = 4000L, durMs = 0L, mask = 4, flags = 0),
+        )
+        val session = TapArcadeSession(notes)
+        // Tap 1: 20ms EARLY (signedDt = +20)
+        session.onLaneTap(0, 980L)
+        // Tap 2: 40ms LATE (signedDt = -40)
+        session.onLaneTap(1, 2040L)
+        // Note 3: partial chord only (lane 0), then expires -> miss + partial logged
+        session.onLaneTap(0, 3000L)
+        session.tick(3250L, pressedLanesMask = 0)
+        // Note 4: completely missed
+        session.tick(4250L, pressedLanesMask = 0)
+        // Overtap
+        session.onLaneTap(4, 4600L)
+
+        val tel = session.exportTelemetry()
+        assertEquals(4, tel.totalNotes)
+        assertEquals(-10L, tel.medianSignedDtMs) // median of (+20, -40)
+        assertTrue(tel.partialChordNoteIndices.contains(2))
+        assertEquals(listOf(2, 3), tel.missedNoteIndices)
+        assertTrue(tel.taps.any { it.kind == TapJudgementKind.OVERTAP && it.lane == 4 })
+        assertTrue(tel.taps.any { it.kind == TapJudgementKind.CHORD_PARTIAL && it.noteIndex == 2 })
+
+        session.reset()
+        val afterReset = session.exportTelemetry()
+        assertTrue(afterReset.taps.isEmpty())
+        assertTrue(afterReset.missedNoteIndices.isEmpty())
+        assertTrue(afterReset.partialChordNoteIndices.isEmpty())
+        assertEquals(0L, afterReset.medianSignedDtMs)
+    }
 }

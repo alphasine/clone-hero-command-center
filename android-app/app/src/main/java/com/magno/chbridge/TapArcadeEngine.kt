@@ -40,6 +40,22 @@ data class TapEvent(
     val chordComplete: Boolean,
 )
 
+data class TapRecordEntry(
+    val ms: Long,
+    val lane: Int,
+    val kind: TapJudgementKind,
+    val noteIndex: Int,
+    val signedDtMs: Long,
+)
+
+data class PlaySessionTelemetry(
+    val taps: List<TapRecordEntry>,
+    val missedNoteIndices: List<Int>,
+    val partialChordNoteIndices: List<Int>,
+    val medianSignedDtMs: Long,
+    val totalNotes: Int,
+)
+
 data class TapScoreSnapshot(
     val score: Long,
     val combo: Int,
@@ -159,10 +175,32 @@ class TapArcadeSession(val notes: List<TapNote>) {
 
     private var lastSustainTickMs: Long = 0L
     private var lastPlayheadMs: Long = 0L
+    private val recordedTaps = mutableListOf<TapRecordEntry>()
+    private val missedNoteLog = linkedSetOf<Int>()
+    private val partialChordNoteLog = linkedSetOf<Int>()
 
     fun isNoteHit(index: Int): Boolean = index in hitIndices.indices && hitIndices[index]
 
     fun isNoteMissed(index: Int): Boolean = index in missedIndices.indices && missedIndices[index]
+
+    fun exportTelemetry(): PlaySessionTelemetry {
+        val hitDts = recordedTaps
+            .filter { it.kind == TapJudgementKind.PERFECT || it.kind == TapJudgementKind.GREAT || it.kind == TapJudgementKind.GOOD }
+            .map { it.signedDtMs }
+            .sorted()
+        val medianDt = when {
+            hitDts.isEmpty() -> 0L
+            hitDts.size % 2 == 1 -> hitDts[hitDts.size / 2]
+            else -> (hitDts[hitDts.size / 2 - 1] + hitDts[hitDts.size / 2]) / 2L
+        }
+        return PlaySessionTelemetry(
+            taps = recordedTaps.toList(),
+            missedNoteIndices = missedNoteLog.toList(),
+            partialChordNoteIndices = partialChordNoteLog.toList(),
+            medianSignedDtMs = medianDt,
+            totalNotes = notes.size,
+        )
+    }
 
     fun reset() {
         hitIndices.fill(false)
@@ -186,6 +224,9 @@ class TapArcadeSession(val notes: List<TapNote>) {
         activeSustainMask = 0
         lastSustainTickMs = 0L
         lastPlayheadMs = 0L
+        recordedTaps.clear()
+        missedNoteLog.clear()
+        partialChordNoteLog.clear()
     }
 
     fun snapshot(): TapScoreSnapshot = TapScoreSnapshot(
@@ -273,6 +314,7 @@ class TapArcadeSession(val notes: List<TapNote>) {
             }
             overtap += 1
             combo = 0
+            recordedTaps.add(TapRecordEntry(ms = nowMs, lane = lane, kind = TapJudgementKind.OVERTAP, noteIndex = -1, signedDtMs = 0L))
             return TapEvent(
                 kind = TapJudgementKind.OVERTAP,
                 noteIndex = -1,
@@ -305,6 +347,8 @@ class TapArcadeSession(val notes: List<TapNote>) {
             partialChordWorstAbsDt[bestIdx] = max(partialChordWorstAbsDt[bestIdx], bestAbsDt)
             partialChordLastSignedDt[bestIdx] = bestSignedDt
             if ((partialChordMask[bestIdx] and reqMask) != reqMask) {
+                partialChordNoteLog.add(bestIdx)
+                recordedTaps.add(TapRecordEntry(ms = nowMs, lane = lane, kind = TapJudgementKind.CHORD_PARTIAL, noteIndex = bestIdx, signedDtMs = bestSignedDt))
                 return TapEvent(
                     kind = TapJudgementKind.CHORD_PARTIAL,
                     noteIndex = bestIdx,
@@ -348,6 +392,7 @@ class TapArcadeSession(val notes: List<TapNote>) {
             val gain = if (isSp) 0.095f else 0.042f
             starEnergy = (starEnergy + gain).coerceAtMost(1f)
         }
+        recordedTaps.add(TapRecordEntry(ms = nowMs, lane = lane, kind = kind, noteIndex = bestIdx, signedDtMs = evalSignedDt))
         return TapEvent(
             kind = kind,
             noteIndex = bestIdx,
@@ -387,6 +432,8 @@ class TapArcadeSession(val notes: List<TapNote>) {
             if (hitIndices[i] || missedIndices[i]) continue
             if (nowMs - n.ms > TAP_MISS_AFTER_MS) {
                 missedIndices[i] = true
+                if (partialChordMask[i] != 0) partialChordNoteLog.add(i)
+                missedNoteLog.add(i)
                 partialChordMask[i] = 0
                 partialChordFirstTapMs[i] = 0L
                 partialChordWorstAbsDt[i] = 0L

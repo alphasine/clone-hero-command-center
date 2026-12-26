@@ -76,15 +76,15 @@ data class SunoSongRow(
 
 data class ChartStyleControls(
     val preset: String = "tight",    // tight | standard | wild (tight = best audio/beat lock)
-    val recipeId: String = "hybrid_flow",
+    val recipeId: String = "classic",
     val nps: Float? = null,          // null = auto, else 1.0..12.0 (step 0.5)
-    val chords: Int? = 2,            // null = auto, else 0..6
-    val hopos: Int? = 5,
-    val taps: Int? = 2,
-    val movement: Int? = 4,
-    val guidanceScale: Float? = 2.5f, // calibrated to Fretformer 3 DEFAULT_GUIDANCE_SCALE=2.0
-    val forceSolo: Boolean = true,
-    val cascadeHopo: Boolean = true,
+    val chords: Int? = null,         // null = auto (natural Fretformer 3 balance)
+    val hopos: Int? = null,
+    val taps: Int? = null,
+    val movement: Int? = null,
+    val guidanceScale: Float? = 2.0f, // calibrated to Fretformer 3 DEFAULT_GUIDANCE_SCALE=2.0
+    val forceSolo: Boolean = false,
+    val cascadeHopo: Boolean = false,
     val audioEnhance: Boolean = true,
     val randomSeed: Boolean = true,
     val fixedSeed: String = "",
@@ -149,47 +149,47 @@ data class ChartRecipe(
 
 val CHART_RECIPES = listOf(
     ChartRecipe(
+        id = "classic",
+        label = "Classic GH",
+        shortLabel = "Classic GH",
+        tagline = "Recommended default: pure, tight Fretformer 3 strums, chords & natural HOPOs.",
+        applyTo = { c ->
+            c.copy(recipeId = "classic", preset = "tight", chords = null, hopos = null, taps = null, movement = null, guidanceScale = 2.0f, forceSolo = false, cascadeHopo = false)
+        },
+    ),
+    ChartRecipe(
         id = "hybrid_flow",
         label = "Hybrid Flow",
         shortLabel = "Hybrid",
-        tagline = "Recommended default: tight beat lock + punchy chords + auto-promoted HOPO runs.",
+        tagline = "Tight beat lock with balanced chords and lightly boosted melodic runs.",
         applyTo = { c ->
             c.copy(
                 recipeId = "hybrid_flow",
                 preset = "tight",
-                chords = 2,
-                hopos = 5,
-                taps = 2,
-                movement = 4,
-                guidanceScale = 2.5f,
-                forceSolo = true,
-                cascadeHopo = true,
+                chords = null,
+                hopos = 3,
+                taps = 1,
+                movement = 2,
+                guidanceScale = 2.0f,
+                forceSolo = false,
+                cascadeHopo = false,
             )
-        },
-    ),
-    ChartRecipe(
-        id = "classic",
-        label = "Classic GH",
-        shortLabel = "Classic GH",
-        tagline = "Tight, balanced strums, chords & hammer-ons locked to the audio.",
-        applyTo = { c ->
-            c.copy(recipeId = "classic", preset = "tight", chords = null, hopos = null, taps = null, movement = null, guidanceScale = 2.0f, forceSolo = false, cascadeHopo = false)
         },
     ),
     ChartRecipe(
         id = "rainfall",
         label = "Rainfall HOPO",
         shortLabel = "Rainfall",
-        tagline = "Tight beat-locked diagonal HOPO waterfalls — zero random notes or double same-fret HOPOs.",
+        tagline = "Opt-in solo style: diagonal HOPO waterfalls without same-fret double HOPOs.",
         applyTo = { c ->
             c.copy(
                 recipeId = "rainfall",
                 preset = "tight",
                 chords = 0,
-                hopos = 6,
+                hopos = 5,
                 taps = 1,
-                movement = 5,
-                guidanceScale = 2.5f,
+                movement = 4,
+                guidanceScale = 2.0f,
                 forceSolo = true,
                 cascadeHopo = true,
             )
@@ -199,16 +199,16 @@ val CHART_RECIPES = listOf(
         id = "hopo_solo",
         label = "HOPO Solo",
         shortLabel = "HOPO Solo",
-        tagline = "Tight, accurate progressive hammer-on runs locked to the real melody.",
+        tagline = "Opt-in solo style: progressive hammer-on runs locked to the melody.",
         applyTo = { c ->
             c.copy(
                 recipeId = "hopo_solo",
                 preset = "tight",
                 chords = 0,
-                hopos = 6,
+                hopos = 5,
                 taps = 2,
-                movement = 4,
-                guidanceScale = 2.5f,
+                movement = 3,
+                guidanceScale = 2.0f,
                 forceSolo = true,
                 cascadeHopo = true,
             )
@@ -218,16 +218,16 @@ val CHART_RECIPES = listOf(
         id = "tap_shred",
         label = "Tap Shred",
         shortLabel = "Tap Shred",
-        tagline = "On-beat two-hand tap arpeggios & melodic solos without CFG drift.",
+        tagline = "Opt-in solo style: two-hand tap arpeggios & melodic solos.",
         applyTo = { c ->
             c.copy(
                 recipeId = "tap_shred",
                 preset = "standard",
                 chords = 0,
                 hopos = 4,
-                taps = 6,
-                movement = 4,
-                guidanceScale = 2.5f,
+                taps = 5,
+                movement = 3,
+                guidanceScale = 2.0f,
                 forceSolo = true,
                 cascadeHopo = true,
             )
@@ -237,9 +237,9 @@ val CHART_RECIPES = listOf(
         id = "shred",
         label = "Shred",
         shortLabel = "Shred",
-        tagline = "Fast hammer-ons, taps & wide solos locked to the track.",
+        tagline = "Opt-in intense lead: fast hammer-ons, taps & wide solos.",
         applyTo = { c ->
-            c.copy(recipeId = "shred", preset = "standard", chords = null, hopos = 5, taps = 4, movement = 4, guidanceScale = 2.5f, forceSolo = true, cascadeHopo = true)
+            c.copy(recipeId = "shred", preset = "standard", chords = null, hopos = 4, taps = 3, movement = 3, guidanceScale = 2.0f, forceSolo = true, cascadeHopo = true)
         },
     ),
     ChartRecipe(
@@ -276,6 +276,40 @@ private val PART_ORDER = listOf("guitar", "bass", "drums", "vocals")
 fun formatOneDec(v: Float): String {
     val rounded = (v * 2f).roundToInt() / 2f
     return if (rounded % 1f == 0f) "${rounded.toInt()}" else "$rounded"
+}
+
+data class PlayTuneResult(
+    val ok: Boolean,
+    val takeId: String?,
+    val takeLabel: String,
+    val summary: String,
+    val timingShiftMs: Int,
+    val hotspotsFixed: Int,
+    val mirBackend: String,
+    val jobId: String? = null,
+)
+
+data class PlayerProfileInfo(
+    val runsCount: Int = 0,
+    val takePicksCount: Int = 0,
+    val globalTimingBiasMs: Double = 0.0,
+    val timingHint: String = "On beat",
+    val recommendedRecipeId: String = "classic",
+    val recommendedChords: Int? = null,
+    val recommendedHopos: Int? = null,
+    val recommendedMovement: Int? = null,
+    val recommendedNps: Float? = null,
+    val basicPitchOnnx: Boolean = false,
+) {
+    fun applyTo(base: ChartStyleControls): ChartStyleControls {
+        val rec = CHART_RECIPES.firstOrNull { it.id == recommendedRecipeId }?.applyTo(base) ?: base
+        return rec.copy(
+            chords = recommendedChords ?: rec.chords,
+            hopos = recommendedHopos ?: rec.hopos,
+            movement = recommendedMovement ?: rec.movement,
+            nps = recommendedNps ?: rec.nps,
+        )
+    }
 }
 
 data class ModelPartInfo(
@@ -1007,6 +1041,8 @@ class SunoApi {
         baseTake: String = "live",
         deltaMs: Int = 0,
         tapTimestampsMs: List<Long> = emptyList(),
+        laneTaps: List<Pair<Long, Int>> = emptyList(),
+        snapToAudio: Boolean = true,
         hopoMode: Boolean = true,
         noteMs: Long = startMs,
         noteAction: String = "",
@@ -1023,6 +1059,7 @@ class SunoApi {
             .put("base_take", baseTake)
             .put("delta_ms", deltaMs)
             .put("hopo_mode", hopoMode)
+            .put("snap_to_audio", snapToAudio)
             .put("note_ms", noteMs)
             .put("note_action", noteAction)
         if (regionBars.isNotEmpty()) {
@@ -1030,6 +1067,13 @@ class SunoApi {
         }
         if (tapTimestampsMs.isNotEmpty()) {
             payload.put("tap_timestamps_ms", JSONArray(tapTimestampsMs))
+        }
+        if (laneTaps.isNotEmpty()) {
+            val arr = JSONArray()
+            laneTaps.forEach { (ms, lane) ->
+                arr.put(JSONObject().put("ms", ms).put("lane", lane))
+            }
+            payload.put("lane_taps", arr)
         }
         if (fret != null) payload.put("fret", fret)
         if (label.isNotBlank()) payload.put("label", label)
@@ -1045,6 +1089,95 @@ class SunoApi {
             }
             parseTakeInfo(JSONObject(txt).optJSONObject("take"))
         }
+    }
+
+    suspend fun tuneFromPlay(
+        base: String,
+        folder: String,
+        part: String,
+        difficulty: String,
+        telemetry: PlaySessionTelemetry,
+        baseTake: String = "live",
+        mode: String = "auto_tune",
+    ): PlayTuneResult = withContext(Dispatchers.IO) {
+        val url = "$base/api/songs/${encodeFolderSegment(folder)}/tune-from-play"
+        val tapsArr = JSONArray()
+        telemetry.taps.forEach { t ->
+            tapsArr.put(
+                JSONObject()
+                    .put("ms", t.ms)
+                    .put("lane", t.lane)
+                    .put("kind", t.kind.name)
+                    .put("note_index", t.noteIndex)
+                    .put("signed_dt_ms", t.signedDtMs)
+            )
+        }
+        val payload = JSONObject()
+            .put("mode", mode)
+            .put("base_take", baseTake)
+            .put("part", part)
+            .put("difficulty", difficulty)
+            .put("taps", tapsArr)
+            .put("missed_note_indices", JSONArray(telemetry.missedNoteIndices))
+            .put("partial_chord_note_indices", JSONArray(telemetry.partialChordNoteIndices))
+        val body = payload.toString().toRequestBody("application/json".toMediaType())
+        client.newCall(Request.Builder().url(url).post(body).build()).execute().use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val detail = runCatching { JSONObject(txt).optString("detail") }.getOrNull()
+                if (r.code == 404 && (detail.isNullOrBlank() || detail.equals("Not Found", ignoreCase = true))) {
+                    throw IllegalStateException("Auto-Tune needs the latest server on this PC — tap Update PCs on the Play tab.")
+                }
+                throw IllegalStateException(detail?.ifBlank { null } ?: "Auto-Tune failed (HTTP ${r.code})")
+            }
+            val j = JSONObject(txt)
+            val takeObj = j.optJSONObject("take")
+            PlayTuneResult(
+                ok = j.optBoolean("ok", true),
+                takeId = j.optString("take_id").ifBlank { takeObj?.optString("id") },
+                takeLabel = takeObj?.optString("label").orEmpty(),
+                summary = j.optString("summary", ""),
+                timingShiftMs = j.optInt("timing_shift_ms", 0),
+                hotspotsFixed = j.optInt("hotspots_fixed", 0),
+                mirBackend = j.optString("mir_backend", ""),
+                jobId = j.optString("job_id").ifBlank { null },
+            )
+        }
+    }
+
+    suspend fun getPlayerProfile(base: String): PlayerProfileInfo? = withContext(Dispatchers.IO) {
+        val url = "$base/api/player-profile"
+        runCatching {
+            client.newCall(Request.Builder().url(url).get().build()).execute().use { r ->
+                if (!r.isSuccessful) return@use null
+                val j = JSONObject(r.body?.string().orEmpty())
+                val p = j.optJSONObject("profile") ?: return@use null
+                val rc = j.optJSONObject("recommended_controls") ?: JSONObject()
+                val mir = j.optJSONObject("mir_capabilities") ?: JSONObject()
+                PlayerProfileInfo(
+                    runsCount = p.optInt("runs_count", 0),
+                    takePicksCount = p.optInt("take_picks_count", 0),
+                    globalTimingBiasMs = p.optDouble("global_timing_bias_ms", 0.0),
+                    timingHint = rc.optString("timing_hint", "On beat"),
+                    recommendedRecipeId = rc.optString("recipe_id", "classic"),
+                    recommendedChords = if (rc.has("chords") && !rc.isNull("chords")) rc.optInt("chords") else null,
+                    recommendedHopos = if (rc.has("hopos") && !rc.isNull("hopos")) rc.optInt("hopos") else null,
+                    recommendedMovement = if (rc.has("movement") && !rc.isNull("movement")) rc.optInt("movement") else null,
+                    recommendedNps = if (rc.has("nps") && !rc.isNull("nps")) rc.optDouble("nps").toFloat() else null,
+                    basicPitchOnnx = mir.optBoolean("basic_pitch_onnx", false),
+                )
+            }
+        }.getOrNull()
+    }
+
+    suspend fun resetPlayerProfile(base: String): PlayerProfileInfo? = withContext(Dispatchers.IO) {
+        val url = "$base/api/player-profile"
+        runCatching {
+            client.newCall(Request.Builder().url(url).delete().build()).execute().use { r ->
+                if (!r.isSuccessful) return@use null
+                getPlayerProfile(base)
+            }
+        }.getOrNull()
     }
 
     suspend fun rerollSong(
@@ -2082,12 +2215,19 @@ fun SunoChSection(
                     if (styleExpanded) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            var playerProfile by remember(base, serverOk) { mutableStateOf<PlayerProfileInfo?>(null) }
+                            LaunchedEffect(base, serverOk) {
+                                if (serverOk && base.isNotBlank()) {
+                                    playerProfile = api.getPlayerProfile(base)
+                                }
+                            }
                             ChartStyleControlsEditor(
                                 controls = controls,
                                 modelsStatus = modelsStatus,
                                 onChange = { controls = it },
                                 onReset = { controls = ChartStyleControls() },
                                 showSeedControls = true,
+                                playerProfile = playerProfile,
                             )
                             val missingPacks = controls.parts.mapNotNull { part ->
                                 val info = modelsStatus.parts[part]
@@ -2725,9 +2865,46 @@ fun ChartStyleControlsEditor(
     currentSongNps: Double? = null,
     startFineTuneExpanded: Boolean = false,
     showVibeHeader: Boolean = true,
+    playerProfile: PlayerProfileInfo? = null,
 ) {
     var fineTuneExpanded by remember { mutableStateOf(startFineTuneExpanded) }
     var showLingoGuide by remember { mutableStateOf(false) }
+
+    if (playerProfile != null && playerProfile.runsCount > 0) {
+        Surface(
+            color = Color(0xFF172033),
+            border = BorderStroke(1.dp, ChColors.Cyan.copy(alpha = 0.4f)),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    val mirLabel = if (playerProfile.basicPitchOnnx) "Basic Pitch ONNX" else "Spectral"
+                    Text(
+                        "My Play Profile · ${playerProfile.runsCount} run${if (playerProfile.runsCount == 1) "" else "s"}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ChColors.Cyan,
+                    )
+                    Text(
+                        "${playerProfile.timingHint} · $mirLabel",
+                        fontSize = 10.sp,
+                        color = Color(0xFF94A3B8),
+                    )
+                }
+                TextButton(
+                    onClick = { onChange(playerProfile.applyTo(controls)) },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text("Apply My Style", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = ChColors.Green)
+                }
+            }
+        }
+    }
 
     // 1. One-tap Musical Recipes (Material vector icons — zero emoji mismatch)
     if (showVibeHeader) {

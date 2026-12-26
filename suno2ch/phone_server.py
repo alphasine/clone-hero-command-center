@@ -33,6 +33,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import chart_editor
 import chart_inspector
+import mir_analyzer
+import player_tuner
 import recording_splitter
 import suno2ch
 import takes_store
@@ -804,6 +806,7 @@ def api_health() -> dict[str, Any]:
         "song_count": len(_list_charted_songs()),
         "engine": "v3-fretformer3" if suno2ch.autochart_available() else "v2-python",
         "autochart_ready": suno2ch.autochart_available(),
+        "mir_capabilities": mir_analyzer.get_mir_capabilities(),
     }
 
 
@@ -921,6 +924,11 @@ async def api_apply_take(folder: str, take_id: str, request: Request) -> JSONRes
             applied = takes_store.apply_take(song_dir, take_id)
             suno2ch.update_song_ini_for_chart(song_dir, song_dir / "notes.chart")
             post_val = validate_chart.validate_package(song_dir)
+            try:
+                if isinstance(applied.get("summary"), dict):
+                    player_tuner.record_take_preference(SONGS_DIR, applied["summary"])
+            except Exception:
+                pass
             return applied, post_val
 
     try:
@@ -1153,7 +1161,8 @@ async def api_song_edit_section(folder: str, request: Request) -> JSONResponse:
     def _run_edit() -> dict[str, Any]:
         tmp_out = song_dir / f".edit_{os.getpid()}_{uuid.uuid4().hex[:8]}.notes.chart"
         try:
-            _, label = chart_editor.apply_chart_edit(src_chart_p, tmp_out, body)
+            audio_p = mir_analyzer.pick_song_audio_for_mir(song_dir)
+            _, label = chart_editor.apply_chart_edit(src_chart_p, tmp_out, body, audio_path=audio_p)
             val = validate_chart.validate_package(song_dir, chart_path_override=tmp_out)
             if not val.get("ok"):
                 errs = "; ".join(val.get("errors") or ["validation failed"])
@@ -1182,6 +1191,248 @@ async def api_song_edit_section(folder: str, request: Request) -> JSONResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return JSONResponse({"ok": True, "take_id": take["id"], "take": take})
+
+
+@app.get("/api/player-profile")
+def api_get_player_profile() -> dict[str, Any]:
+    prof = player_tuner.load_player_profile(SONGS_DIR)
+    return {
+        "ok": True,
+        "profile": prof,
+        "recommended_controls": player_tuner.recommended_studio_controls(prof),
+        "mir_capabilities": mir_analyzer.get_mir_capabilities(),
+    }
+
+
+@app.delete("/api/player-profile")
+def api_reset_player_profile() -> dict[str, Any]:
+    prof = player_tuner.reset_player_profile(SONGS_DIR)
+    return {
+        "ok": True,
+        "profile": prof,
+        "recommended_controls": player_tuner.recommended_studio_controls(prof),
+        "mir_capabilities": mir_analyzer.get_mir_capabilities(),
+    }
+
+
+@app.post("/api/songs/{folder}/tune-from-play")
+async def api_song_tune_from_play(folder: str, request: Request) -> JSONResponse:
+    """Analyze Tap Play telemetry and optionally auto-tune or Best-of-3 rerank a song as a Draft Take."""
+    from starlette.concurrency import run_in_threadpool
+
+    song_dir = _safe_song_dir(folder)
+    if not song_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Song not found")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    mode = str(body.get("mode") or "auto_tune").strip().lower()
+    base_take = str(body.get("base_take") or "live").strip() or "live"
+    part = str(body.get("part") or "guitar").strip().lower()
+    diff = str(body.get("difficulty") or "expert").strip().lower()
+    try:
+        src_chart_p = takes_store.resolve_take_chart_path(song_dir, base_take)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError:
+        src_chart_p = song_dir / "notes.chart"
+    if not src_chart_p.is_file():
+        raise HTTPException(status_code=404, detail="notes.chart not found")
+
+    if mode == "analyze_only":
+        def _analyze_only() -> dict[str, Any]:
+            txt = src_chart_p.read_text(encoding="utf-8-sig", errors="replace")
+            analysis = player_tuner.analyze_play_session(txt, part, diff, body)
+            prof = player_tuner.load_player_profile(SONGS_DIR)
+            return {
+                "ok": True,
+                "analysis": analysis,
+                "profile": prof,
+                "recommended_controls": player_tuner.recommended_studio_controls(prof),
+                "mir_capabilities": mir_analyzer.get_mir_capabilities(),
+            }
+
+        return JSONResponse(await run_in_threadpool(_analyze_only))
+
+    if mode == "rerank_inpaint":
+        job_id = _create_job(f"AI Best-of-3 rerank for {folder}...")
+
+        def _rerank_worker() -> None:
+            tmp_files: list[Path] = []
+            try:
+                with _worker_lock:
+                    _update_job(job_id, status="running", stage="analyzing", pct=10, message="Analyzing missed hotspots & Basic Pitch contour...")
+                    txt = src_chart_p.read_text(encoding="utf-8-sig", errors="replace")
+                    analysis = player_tuner.analyze_play_session(txt, part, diff, body)
+                    profile = player_tuner.update_profile_from_play(SONGS_DIR, analysis)
+                    mir_data = mir_analyzer.analyze_song_mir(song_dir)
+                    hotspots = analysis.get("hotspots") or []
+                    if not hotspots:
+                        raise RuntimeError("No missed hotspots found to rerank — try Auto-Tune instead.")
+                    worst = max(hotspots, key=lambda h: int(h.get("miss_count", 0)) + int(h.get("partial_chord_count", 0)))
+                    s_ms = int(worst["start_ms"])
+                    e_ms = int(worst["end_ms"])
+                    b_start = int(worst["bar_start"])
+                    b_end = int(worst["bar_end"])
+
+                    sections = chart_editor._parse_chart_text(txt)
+                    timeline = chart_inspector.ChartTimeline.from_sections(sections)
+                    s_tick = chart_editor.ms_to_tick(timeline, s_ms)
+                    e_tick = max(s_tick + timeline.resolution, chart_editor.ms_to_tick(timeline, e_ms))
+
+                    tdir = song_dir / takes_store.TAKES_DIRNAME
+                    tdir.mkdir(parents=True, exist_ok=True)
+                    candidates: list[tuple[float, dict[str, Any], Path, str]] = []
+
+                    # Candidate 1: Basic Pitch + Ergonomic Viterbi (fast, pitch-locked)
+                    _update_job(job_id, stage="scoring", pct=28, message=f"Scoring Viterbi pitch-locked candidate (bars {b_start}-{b_end})...")
+                    cand_v = tdir / f".rerank_vit_{job_id}.chart"
+                    tmp_files.append(cand_v)
+                    tune_res = player_tuner.tune_chart_from_play(
+                        song_dir, src_chart_p, cand_v, body, SONGS_DIR, mir_data_override=mir_data,
+                    )
+                    val_v = validate_chart.validate_package(song_dir, chart_path_override=cand_v)
+                    if val_v.get("ok"):
+                        sc_v = player_tuner.score_candidate_chart(
+                            cand_v.read_text(encoding="utf-8-sig", errors="replace"),
+                            part, diff, s_ms, e_ms, mir_data=mir_data, analysis=analysis, profile=profile,
+                        )
+                        candidates.append((sc_v["total"], sc_v, cand_v, "Viterbi Pitch-Locked"))
+
+                    # Candidates 2 & 3: Fretformer 3 inpaint with varied seeds
+                    if suno2ch.autochart_available():
+                        for idx, (label_s, pct_s) in enumerate([("Fretformer Tight #1", 52), ("Fretformer Tight #2", 76)], start=1):
+                            _update_job(job_id, stage="inpainting", pct=pct_s, message=f"Generating {label_s} for bars {b_start}-{b_end}...")
+                            cand_f = tdir / f".rerank_f3_{idx}_{job_id}.chart"
+                            tmp_files.append(cand_f)
+                            try:
+                                suno2ch.inpaint_existing_song(
+                                    song_dir,
+                                    inpaint_spec={
+                                        "part": part,
+                                        "difficulties": [diff],
+                                        "regions": [{"startTick": s_tick, "endTick": e_tick}],
+                                        "tries": 2,
+                                    },
+                                    gen_options={"preset": "tight", "guidanceScale": 2.0, "seedMode": "random"},
+                                    out_chart_path=cand_f,
+                                )
+                                val_f = validate_chart.validate_package(song_dir, chart_path_override=cand_f)
+                                if val_f.get("ok"):
+                                    sc_f = player_tuner.score_candidate_chart(
+                                        cand_f.read_text(encoding="utf-8-sig", errors="replace"),
+                                        part, diff, s_ms, e_ms, mir_data=mir_data, analysis=analysis, profile=profile,
+                                    )
+                                    candidates.append((sc_f["total"], sc_f, cand_f, label_s))
+                            except Exception:
+                                continue
+
+                    if not candidates:
+                        raise RuntimeError("No valid candidate chart passed validation.")
+                    candidates.sort(key=lambda c: c[0], reverse=True)
+                    best_score, best_breakdown, best_path, best_name = candidates[0]
+                    takes_store.ensure_original_take(song_dir)
+                    take = takes_store.save_draft_take(
+                        song_dir,
+                        best_path,
+                        label=f"AI Best-of-{len(candidates)}: {best_name} ({int(round(best_score))}pts)",
+                        kind="auto_tune",
+                        part=part,
+                        difficulty=diff,
+                        region_bars=[b_start, b_end],
+                        region_ms=[s_ms, e_ms],
+                        recipe="rerank_inpaint",
+                    )
+                    _update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        pct=100,
+                        message=f"Winner: {best_name} ({best_score:.1f}/100)",
+                        result={
+                            "ok": True,
+                            "take_id": take["id"],
+                            "take": take,
+                            "winner": best_name,
+                            "score": best_score,
+                            "breakdown": best_breakdown,
+                            "candidates_tested": len(candidates),
+                            "mir_backend": tune_res.get("mir_backend"),
+                            "timing_shift_ms": tune_res.get("timing_shift_ms", 0),
+                            "hotspots_fixed": len(hotspots),
+                        },
+                    )
+            except Exception as exc:
+                _update_job(job_id, status="error", stage="error", pct=0, message=str(exc), error=str(exc))
+            finally:
+                for tf in tmp_files:
+                    try:
+                        if tf.exists():
+                            tf.unlink()
+                    except OSError:
+                        pass
+
+        threading.Thread(target=_rerank_worker, daemon=True).start()
+        return JSONResponse({"ok": True, "job_id": job_id, "mode": "rerank_inpaint"})
+
+    def _run_auto_tune() -> dict[str, Any]:
+        tdir = song_dir / takes_store.TAKES_DIRNAME
+        tdir.mkdir(parents=True, exist_ok=True)
+        tmp_out = tdir / f".tune_{os.getpid()}_{uuid.uuid4().hex[:8]}.notes.chart"
+        try:
+            takes_store.ensure_original_take(song_dir)
+            res = player_tuner.tune_chart_from_play(
+                song_dir, src_chart_p, tmp_out, body, SONGS_DIR,
+            )
+            val = validate_chart.validate_package(song_dir, chart_path_override=tmp_out)
+            if not val.get("ok"):
+                errs = "; ".join(val.get("errors") or ["validation failed"])
+                raise ValueError(f"Tuned chart failed validation: {errs}")
+            hotspots = (res.get("analysis") or {}).get("hotspots") or []
+            region_bars = None
+            region_ms = None
+            if hotspots:
+                region_bars = [hotspots[0]["bar_start"], hotspots[-1]["bar_end"]]
+                region_ms = [hotspots[0]["start_ms"], hotspots[-1]["end_ms"]]
+            take = takes_store.save_draft_take(
+                song_dir,
+                tmp_out,
+                label=res["label"],
+                kind="auto_tune",
+                part=part,
+                difficulty=diff,
+                region_bars=region_bars,
+                region_ms=region_ms,
+                recipe="auto_tune",
+            )
+            return {
+                "ok": True,
+                "take_id": take["id"],
+                "take": take,
+                "summary": res["summary"],
+                "timing_shift_ms": res["timing_shift_ms"],
+                "hotspots_fixed": res["hotspots_fixed"],
+                "mir_backend": res["mir_backend"],
+                "analysis": res["analysis"],
+                "profile": res["profile"],
+                "recommended_controls": player_tuner.recommended_studio_controls(res["profile"]),
+            }
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+
+    try:
+        out = await run_in_threadpool(_run_auto_tune)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return JSONResponse(out)
 
 
 @app.post("/api/songs/{folder}/inpaint")

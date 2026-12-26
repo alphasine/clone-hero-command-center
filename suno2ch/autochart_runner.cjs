@@ -502,6 +502,7 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
   let noteTickIdx = 0;
   let eventCount = 0;
   let prevSingleFret = null;
+  let prevOrigSingleFret = null;
   let prevPrevSingleFret = null;
   let prevSingleTick = -999999;
   let cascadeDir = 1;
@@ -515,12 +516,20 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
       const maxOrigSustain = playFrets.reduce((mx, f) => Math.max(mx, fmap.get(f) || 0), 0);
       let kept = clampChordToAllowed(playFrets, maxFret);
       const dt = tk - prevSingleTick;
+      const naturalHopoMaxDt = 65; // Clone Hero / Moonscraper native HOPO threshold at Resolution=192
+      const origSingleFret = kept.length === 1 ? kept[0] : null;
+      let wasMovedFromRepeat = false;
+      const origHadForce = modFrets.includes(5);
+      const origIsTap = modFrets.includes(6);
       if (cascadeHopo && kept.length === 1) {
         let curFret = kept[0];
         const origFret = curFret;
-        if (prevSingleFret !== null && curFret === prevSingleFret && dt <= 192) {
-          const isHopoOrFast = modFrets.includes(5) || modFrets.includes(6) || dt <= 96;
-          if (isHopoOrFast && maxFret >= 1) {
+        if (prevSingleFret !== null && curFret === prevSingleFret && dt <= 96) {
+          // Only cascade genuine fast HOPOs/taps (not forced-strum alternate picking or quarter notes).
+          const isFastForcedHopo = origHadForce && !origIsTap; // same-fret + N 5 => forced HOPO
+          const isFastTap = origIsTap;
+          const isFastUnflagged = !origHadForce && !origIsTap && dt <= naturalHopoMaxDt;
+          if ((isFastForcedHopo || isFastTap || isFastUnflagged) && maxFret >= 1) {
             let nextFret = curFret + cascadeDir;
             if (nextFret > maxFret || nextFret < 0) {
               cascadeDir = -cascadeDir;
@@ -537,8 +546,7 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
             }
             curFret = Math.max(0, Math.min(maxFret, nextFret));
             kept = [curFret];
-          } else {
-            modFrets = modFrets.filter((m) => m !== 5);
+            wasMovedFromRepeat = curFret !== origFret;
           }
         }
         if (prevSingleFret !== null && curFret !== prevSingleFret) {
@@ -550,12 +558,34 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
           fmap.set(kept[0], origLen);
         }
       }
-      // Track fast single-note phrases and promote notes 2..N of 3+ note runs to Forced HOPO (N 5 0)
+      // In .chart format, N 5 is a FORCE TOGGLE (not "always HOPO"):
+      //   different fret & dt <= 65 ticks -> ALREADY a natural HOPO (N 5 would flip it to a STRUM!).
+      //   If cascading changed the relation from same-fret forced HOPO (N 5) to different-fret at
+      //   dt <= 65 (either this note moved or the previous note moved), strip N 5 so Clone Hero plays
+      //   it as a natural HOPO instead of inverting it to a strum.
+      const wasSameFretForcedHopo =
+        prevOrigSingleFret !== null && origSingleFret === prevOrigSingleFret && origHadForce && !origIsTap && dt <= naturalHopoMaxDt;
+      if ((wasMovedFromRepeat || wasSameFretForcedHopo) && kept.length === 1 && prevSingleFret !== null && kept[0] !== prevSingleFret && origHadForce && !origIsTap && dt <= naturalHopoMaxDt) {
+        modFrets = modFrets.filter((m) => m !== 5);
+        fmap.delete(5);
+      }
+      // Track fast single-note phrases and promote notes 3..N of tight melodic runs to HOPO.
       if (kept.length === 1) {
         const curFret = kept[0];
-        if (prevSingleFret !== null && dt <= 144) {
+        const fretStep = prevSingleFret !== null ? Math.abs(curFret - prevSingleFret) : 99;
+        const isNowNaturalHopo = prevSingleFret !== null && curFret !== prevSingleFret && dt <= naturalHopoMaxDt;
+        if (prevSingleFret !== null && dt <= 128) {
           runLen += 1;
-          if (autoHopoRuns && runLen >= 2 && curFret !== prevSingleFret && !modFrets.includes(5) && !modFrets.includes(6)) {
+          if (
+            autoHopoRuns &&
+            runLen >= 3 &&
+            curFret !== prevSingleFret &&
+            fretStep <= 2 &&
+            !isNowNaturalHopo &&
+            !modFrets.includes(5) &&
+            !modFrets.includes(6)
+          ) {
+            // Only add N 5 toggle when the note is NOT already a natural HOPO (dt > 65 ticks).
             modFrets.push(5);
             fmap.set(5, 0);
           }
@@ -564,10 +594,12 @@ function sanitizeTrackBody(body, sectionName = "ExpertSingle", opts = {}) {
         }
         prevPrevSingleFret = prevSingleFret;
         prevSingleFret = curFret;
+        prevOrigSingleFret = origSingleFret;
         prevSingleTick = tk;
       } else {
         prevPrevSingleFret = null;
         prevSingleFret = null;
+        prevOrigSingleFret = null;
         prevSingleTick = -999999;
         runLen = 0;
       }
